@@ -4,7 +4,16 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::mpsc;
 
-pub fn run_server(socket: Arc<UdpSocket>, intent_tx: mpsc::Sender<(SocketAddr, ClientIntent)>) {
+/// Inbound client intent paired with its originating UDP `GamePacket.sequence_id`
+/// and sender address for authoritative response correlation (Issue #15).
+#[derive(Debug, Clone)]
+pub struct InboundClientPacket {
+    pub addr: SocketAddr,
+    pub sequence_id: u64,
+    pub intent: ClientIntent,
+}
+
+pub fn run_server(socket: Arc<UdpSocket>, intent_tx: mpsc::Sender<InboundClientPacket>) {
     let mut buf = [0u8; 2048];
 
     loop {
@@ -17,7 +26,11 @@ pub fn run_server(socket: Arc<UdpSocket>, intent_tx: mpsc::Sender<(SocketAddr, C
                 match GamePacket::decode(received_data) {
                     Ok(packet) => {
                         if let Some(intent) = packet.intent {
-                            let _ = intent_tx.send((src_addr, intent));
+                            let _ = intent_tx.send(InboundClientPacket {
+                                addr: src_addr,
+                                sequence_id: packet.sequence_id,
+                                intent,
+                            });
                         }
                     }
                     Err(e) => {

@@ -1447,3 +1447,431 @@ fn test_fast_projectile_wall_occlusion_and_piercing_no_snag() {
         proj_after.position.x.to_num::<f64>()
     );
 }
+
+#[test]
+fn test_set_collider_radius_api_snapshot_and_validation() {
+    use loci2d::world::entity::{Entity, EntityType};
+    use loci2d::world::physics::ColliderShape;
+
+    let mut instance = Instance::new(1, 30, 10, 42);
+    let addr = "127.0.0.1:12360".parse().unwrap();
+    let player_id = instance.handle_join(addr, "Tank".to_string());
+
+    let ghost_id = instance.allocate_entity_id();
+    let mut ghost_ent = Entity::new(ghost_id, "Ghost".to_string(), EntityType::Prop);
+    ghost_ent.position = DeterministicVector2::from_f32(5.0, 5.0);
+    instance.add_entity(ghost_ent);
+
+    let aabb_id = instance.allocate_entity_id();
+    let mut aabb_ent = Entity::new(aabb_id, "CrateProp".to_string(), EntityType::Prop)
+        .with_aabb_collider(DeterministicVector2::from_f32(2.0, 2.0));
+    aabb_ent.position = DeterministicVector2::from_f32(-5.0, 5.0);
+    instance.add_entity(aabb_ent);
+
+    let script = r#"
+        INITIAL_RADIUS = nil
+        INITIAL_ENTITY_RADIUS = nil
+        MISSING_RADIUS = "unset"
+        GHOST_RADIUS = "unset"
+        GHOST_ENTITY_RADIUS = "unset"
+        UPDATED_RADIUS = nil
+        UPDATED_ENTITY_RADIUS = nil
+        INVALID_CALLS_FAILED = false
+
+        function inspect_initial(pid, gid)
+            INITIAL_RADIUS = Loci.get_entity_radius(pid)
+            INITIAL_ENTITY_RADIUS = Loci.get_entity(pid).radius
+            MISSING_RADIUS = Loci.get_entity_radius(999999)
+            GHOST_RADIUS = Loci.get_entity_radius(gid)
+            GHOST_ENTITY_RADIUS = Loci.get_entity(gid).radius
+        end
+
+        function update_radius(pid, r)
+            Loci.Commands.set_collider_radius(pid, r)
+        end
+
+        function inspect_updated(pid)
+            UPDATED_RADIUS = Loci.get_entity_radius(pid)
+            UPDATED_ENTITY_RADIUS = Loci.get_entity(pid).radius
+        end
+
+        function test_invalid_radii(pid)
+            local invalid = { 0, -1.5, 0/0, 1/0, 40000, 1e-9, "invalid", {} }
+            for _, r in ipairs(invalid) do
+                local ok_set = pcall(Loci.Commands.set_collider_radius, pid, r)
+                assert(not ok_set, "set_collider_radius should reject invalid radius")
+                local ok_spawn = pcall(Loci.Commands.spawn_entity, {
+                    blueprint = "bad",
+                    position = { x = 0, y = 0 },
+                    radius = r
+                })
+                assert(not ok_spawn, "spawn_entity should reject invalid radius")
+            end
+            INVALID_CALLS_FAILED = true
+        end
+    "#;
+    instance.load_script(script).unwrap();
+
+    let mut cmd_buf = CommandBuffer::new();
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("inspect_initial")?;
+        f.call::<()>((player_id, ghost_id))
+    })
+    .unwrap();
+
+    let globals = instance.script_engine.lua().globals();
+    assert_eq!(globals.get::<f64>("INITIAL_RADIUS").unwrap(), 2.0);
+    assert_eq!(globals.get::<f64>("INITIAL_ENTITY_RADIUS").unwrap(), 2.0);
+    assert!(globals.get::<mlua::Value>("MISSING_RADIUS").unwrap().is_nil());
+    assert!(globals.get::<mlua::Value>("GHOST_RADIUS").unwrap().is_nil());
+    assert!(globals.get::<mlua::Value>("GHOST_ENTITY_RADIUS").unwrap().is_nil());
+
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("update_radius")?;
+        f.call::<()>((player_id, 2.4))
+    })
+    .unwrap();
+    cmd_buf.flush_and_apply(&mut instance);
+
+    let expected_fp = I16F16::from_num(2.4);
+    assert_eq!(
+        instance.get_entity(player_id).unwrap().collider_radius(),
+        Some(expected_fp)
+    );
+
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("inspect_updated")?;
+        f.call::<()>(player_id)
+    })
+    .unwrap();
+    assert_eq!(
+        globals.get::<f64>("UPDATED_RADIUS").unwrap(),
+        expected_fp.to_num::<f64>()
+    );
+    assert_eq!(
+        globals.get::<f64>("UPDATED_ENTITY_RADIUS").unwrap(),
+        expected_fp.to_num::<f64>()
+    );
+
+    let snap = instance.create_snapshot(1);
+    let snap_player = snap.entities.iter().find(|e| e.id == player_id).unwrap();
+    let snap_ghost = snap.entities.iter().find(|e| e.id == ghost_id).unwrap();
+    assert_eq!(snap_player.radius_bits, expected_fp.to_bits());
+    assert_eq!(snap_ghost.radius_bits, 0);
+
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("test_invalid_radii")?;
+        f.call::<()>(player_id)
+    })
+    .unwrap();
+    assert!(globals.get::<bool>("INVALID_CALLS_FAILED").unwrap());
+
+    // Direct Rust defensive guard ignores non-positive radius without panicking
+    cmd_buf.push(Command::SetColliderRadius {
+        entity_id: player_id,
+        radius: I16F16::ZERO,
+    });
+    cmd_buf.flush_and_apply(&mut instance);
+    assert_eq!(
+        instance.get_entity(player_id).unwrap().collider_radius(),
+        Some(expected_fp)
+    );
+
+    // Non-circle colliders (None and AABB) must be ignored without changing shape or position
+    cmd_buf.push(Command::SetColliderRadius {
+        entity_id: ghost_id,
+        radius: I16F16::from_num(3.0),
+    });
+    cmd_buf.push(Command::SetColliderRadius {
+        entity_id: aabb_id,
+        radius: I16F16::from_num(3.0),
+    });
+    cmd_buf.flush_and_apply(&mut instance);
+    let ghost_after = instance.get_entity(ghost_id).unwrap();
+    assert!(ghost_after.collider.is_none());
+    assert_eq!(ghost_after.position, DeterministicVector2::from_f32(5.0, 5.0));
+    let aabb_after = instance.get_entity(aabb_id).unwrap();
+    assert!(matches!(aabb_after.collider, Some(ColliderShape::AABB(_))));
+    assert_eq!(aabb_after.position, DeterministicVector2::from_f32(-5.0, 5.0));
+}
+
+#[test]
+fn test_set_collider_radius_next_tick_depenetrates_static_obstacle() {
+    let mut instance = Instance::new(1, 30, 10, 42);
+    let addr = "127.0.0.1:12367".parse().unwrap();
+    let player_id = instance.handle_join(addr, "Tank".to_string());
+    instance.entities.get_mut(&player_id).unwrap().position =
+        DeterministicVector2::from_f32(8.0, 0.0);
+
+    let script = r#"
+        function on_init()
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "wall",
+                position = { x = 12, y = 0 },
+                width = 4.0,
+                height = 20.0,
+                collision_type = "solid"
+            })
+        end
+
+        function grow(pid)
+            Loci.Commands.set_collider_radius(pid, 4.0)
+        end
+    "#;
+    instance.load_script(script).unwrap();
+
+    let mut cmd_buf = CommandBuffer::new();
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("grow")?;
+        f.call::<()>(player_id)
+    })
+    .unwrap();
+    cmd_buf.flush_and_apply(&mut instance);
+
+    // Immediate re-clamp applies to MapBounds only; position stays at 8.0 until next tick
+    assert_eq!(
+        instance.get_entity(player_id).unwrap().position,
+        DeterministicVector2::from_f32(8.0, 0.0)
+    );
+
+    // Next simulation tick cleanly depenetrates against wall left face (x = 10 - 4 = 6.0)
+    instance.tick(1).unwrap();
+    assert_eq!(
+        instance.get_entity(player_id).unwrap().position,
+        DeterministicVector2::from_f32(6.0, 0.0)
+    );
+}
+
+#[test]
+fn test_set_collider_radius_reclamps_map_bounds() {
+    use loci2d::world::physics::MapBounds;
+
+    let mut instance = Instance::new(1, 30, 10, 42);
+    instance.set_map_bounds(MapBounds::new(
+        DeterministicVector2::from_i32(-20, -20),
+        DeterministicVector2::from_i32(20, 20),
+    ));
+
+    let addr1 = "127.0.0.1:12361".parse().unwrap();
+    let edge_id = instance.handle_join(addr1, "EdgePlayer".to_string());
+    instance.entities.get_mut(&edge_id).unwrap().position =
+        DeterministicVector2::from_f32(18.0, 0.0);
+
+    let addr2 = "127.0.0.1:12362".parse().unwrap();
+    let corner_id = instance.handle_join(addr2, "CornerPlayer".to_string());
+    instance.entities.get_mut(&corner_id).unwrap().position =
+        DeterministicVector2::from_f32(-18.0, -18.0);
+
+    let script = r#"
+        function grow(eid, cid)
+            Loci.Commands.set_collider_radius(eid, 5.0)
+            Loci.Commands.set_collider_radius(cid, 6.0)
+        end
+    "#;
+    instance.load_script(script).unwrap();
+
+    let mut cmd_buf = CommandBuffer::new();
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("grow")?;
+        f.call::<()>((edge_id, corner_id))
+    })
+    .unwrap();
+    cmd_buf.flush_and_apply(&mut instance);
+
+    // Re-clamped immediately without needing a physics tick
+    assert_eq!(
+        instance.get_entity(edge_id).unwrap().position,
+        DeterministicVector2::from_f32(15.0, 0.0)
+    );
+    assert_eq!(
+        instance.get_entity(corner_id).unwrap().position,
+        DeterministicVector2::from_f32(-14.0, -14.0)
+    );
+}
+
+#[test]
+fn test_runtime_collider_radius_static_obstacles_aabb_and_circle() {
+    let mut instance = Instance::new(1, 30, 10, 42);
+    let addr1 = "127.0.0.1:12363".parse().unwrap();
+    let aabb_player = instance.handle_join(addr1, "AabbTank".to_string());
+
+    let addr2 = "127.0.0.1:12364".parse().unwrap();
+    let circle_player = instance.handle_join(addr2, "CircleTank".to_string());
+    instance.entities.get_mut(&circle_player).unwrap().position =
+        DeterministicVector2::from_f32(0.0, 0.0);
+
+    let script = r#"
+        function on_init()
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "aabb_wall",
+                position = { x = 15, y = 0 },
+                width = 2.0,
+                height = 20.0,
+                collision_type = "solid"
+            })
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "circle_pillar",
+                shape = "circle",
+                position = { x = 0, y = 15 },
+                radius = 2.0,
+                collision_type = "solid"
+            })
+        end
+
+        function setup_tanks(p1, p2)
+            Loci.Commands.set_collider_radius(p1, 4.0)
+            Loci.Commands.set_velocity(p1, { x = 12, y = 0 })
+            Loci.Commands.set_collider_radius(p2, 4.0)
+            Loci.Commands.set_velocity(p2, { x = 0, y = 12 })
+        end
+    "#;
+    instance.load_script(script).unwrap();
+
+    let mut cmd_buf = CommandBuffer::new();
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("setup_tanks")?;
+        f.call::<()>((aabb_player, circle_player))
+    })
+    .unwrap();
+    cmd_buf.flush_and_apply(&mut instance);
+
+    instance.tick(1).unwrap();
+
+    // AABB wall left face is at x = 14.0 -> radius 4.0 stops at x = 10.0
+    let p1 = instance.get_entity(aabb_player).unwrap();
+    assert_eq!(p1.position.x, I16F16::from_num(10.0));
+
+    // Circle pillar center is at y = 15.0 with radius 2.0 -> radius 4.0 stops at y = 9.0
+    let p2 = instance.get_entity(circle_player).unwrap();
+    assert_eq!(p2.position.y, I16F16::from_num(9.0));
+}
+
+#[test]
+fn test_runtime_collider_radius_projectile_swept_ccd() {
+    let run_case = |custom_radius: Option<f64>| -> bool {
+        let mut instance = Instance::new(1, 30, 10, 42);
+        let addr = "127.0.0.1:12365".parse().unwrap();
+        let player_id = instance.handle_join(addr, "Target".to_string());
+        instance.entities.get_mut(&player_id).unwrap().position =
+            DeterministicVector2::from_f32(15.0, 0.0);
+
+        let script = r#"
+            PLAYER_HIT = false
+            PROJ_ID = nil
+
+            function setup(pid, custom_r)
+                if custom_r then
+                    Loci.Commands.set_collider_radius(pid, custom_r)
+                end
+                PROJ_ID = Loci.Commands.spawn_entity({
+                    blueprint = "bolt",
+                    entity_type = "Projectile",
+                    position = { x = 0, y = 4.5 },
+                    velocity = { x = 30, y = 0 },
+                    radius = 1.0
+                })
+            end
+
+            function on_collision(id_a, id_b)
+                if id_a == PROJ_ID or id_b == PROJ_ID then
+                    PLAYER_HIT = true
+                end
+            end
+        "#;
+        instance.load_script(script).unwrap();
+
+        let mut cmd_buf = CommandBuffer::new();
+        with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+            let f: mlua::Function = instance.script_engine.lua().globals().get("setup")?;
+            f.call::<()>((player_id, custom_radius))
+        })
+        .unwrap();
+        cmd_buf.flush_and_apply(&mut instance);
+
+        instance.tick(1).unwrap();
+        instance
+            .script_engine
+            .lua()
+            .globals()
+            .get::<bool>("PLAYER_HIT")
+            .unwrap()
+    };
+
+    // Default radius 2.0 + projectile 1.0 = 3.0 < 4.5 => misses
+    assert!(!run_case(None));
+    // Enlarged radius 4.0 + projectile 1.0 = 5.0 > 4.5 => swept CCD hits
+    assert!(run_case(Some(4.0)));
+}
+
+#[test]
+fn test_get_entities_in_radius_include_collider_radius() {
+    use loci2d::world::entity::{Entity, EntityType};
+
+    let mut instance = Instance::new(1, 30, 10, 42);
+    let addr = "127.0.0.1:12366".parse().unwrap();
+    let circle_id = instance.handle_join(addr, "BigCircle".to_string());
+    {
+        let ent = instance.entities.get_mut(&circle_id).unwrap();
+        ent.position = DeterministicVector2::from_f32(10.0, 0.0);
+        ent.set_circle_collider(I16F16::from_num(3.0));
+    }
+
+    let aabb_id = instance.allocate_entity_id();
+    let mut aabb_ent = Entity::new(aabb_id, "BoxProp".to_string(), EntityType::Prop)
+        .with_aabb_collider(DeterministicVector2::from_f32(2.0, 2.0));
+    aabb_ent.position = DeterministicVector2::from_f32(40.0, 0.0);
+    instance.add_entity(aabb_ent);
+
+    let ghost_id = instance.allocate_entity_id();
+    let mut ghost_ent = Entity::new(ghost_id, "Ghost".to_string(), EntityType::Prop);
+    ghost_ent.position = DeterministicVector2::from_f32(10.0, 0.0);
+    instance.add_entity(ghost_ent);
+
+    let script = r#"
+        RESULTS = {}
+        VALIDATION_OK = false
+
+        function run_queries(cid, aid, gid)
+            local origin = Loci.Vector2(0, 0)
+            local r_compat = Loci.get_entities_in_radius(origin, 7.0)
+            local r_false = Loci.get_entities_in_radius(origin, 7.0, false)
+            local r_true_exact = Loci.get_entities_in_radius(origin, 7.0, true)
+            local r_true_miss = Loci.get_entities_in_radius(origin, 6.9, true)
+            local r_aabb = Loci.get_entities_in_radius(Loci.Vector2(35, 0), 3.0, true)
+
+            RESULTS.compat_len = #r_compat
+            RESULTS.false_len = #r_false
+            RESULTS.exact_len = #r_true_exact
+            RESULTS.exact_first = r_true_exact[1]
+            RESULTS.miss_len = #r_true_miss
+            RESULTS.aabb_len = #r_aabb
+            RESULTS.aabb_first = r_aabb[1]
+
+            local ok_neg = pcall(Loci.get_entities_in_radius, origin, -1.0, true)
+            local ok_nan = pcall(Loci.get_entities_in_radius, origin, 0/0, true)
+            assert(not ok_neg and not ok_nan)
+            VALIDATION_OK = true
+        end
+    "#;
+    instance.load_script(script).unwrap();
+
+    let mut cmd_buf = CommandBuffer::new();
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("run_queries")?;
+        f.call::<()>((circle_id, aabb_id, ghost_id))
+    })
+    .unwrap();
+
+    let globals = instance.script_engine.lua().globals();
+    let res: mlua::Table = globals.get("RESULTS").unwrap();
+    assert_eq!(res.get::<usize>("compat_len").unwrap(), 0);
+    assert_eq!(res.get::<usize>("false_len").unwrap(), 0);
+    // Only circle_id matches (ghost_id has no collider, so distance 10 > 7)
+    assert_eq!(res.get::<usize>("exact_len").unwrap(), 1);
+    assert_eq!(res.get::<u64>("exact_first").unwrap(), circle_id);
+    assert_eq!(res.get::<usize>("miss_len").unwrap(), 0);
+    // AABB at x=20 with half_extents=2 (x in [18,22]) is distance 3 from x=15
+    assert_eq!(res.get::<usize>("aabb_len").unwrap(), 1);
+    assert_eq!(res.get::<u64>("aabb_first").unwrap(), aabb_id);
+    assert!(globals.get::<bool>("VALIDATION_OK").unwrap());
+}

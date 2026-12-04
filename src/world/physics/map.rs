@@ -241,18 +241,30 @@ impl MapBounds {
         center: DeterministicVector2,
         radius: I16F16,
     ) -> DeterministicVector2 {
-        let (min_x, max_x) = if self.max.x - self.min.x <= radius * 2 {
-            let mid = (self.min.x + self.max.x) / 2;
+        let diameter_bits = (radius.to_bits() as i64) * 2;
+        let width_bits = (self.max.x.to_bits() as i64) - (self.min.x.to_bits() as i64);
+        let height_bits = (self.max.y.to_bits() as i64) - (self.min.y.to_bits() as i64);
+
+        let (min_x, max_x) = if width_bits <= diameter_bits {
+            let mid_bits = ((self.min.x.to_bits() as i64) + (self.max.x.to_bits() as i64)) / 2;
+            let mid = I16F16::from_bits(mid_bits as i32);
             (mid, mid)
         } else {
-            (self.min.x + radius, self.max.x - radius)
+            (
+                self.min.x.saturating_add(radius),
+                self.max.x.saturating_sub(radius),
+            )
         };
 
-        let (min_y, max_y) = if self.max.y - self.min.y <= radius * 2 {
-            let mid = (self.min.y + self.max.y) / 2;
+        let (min_y, max_y) = if height_bits <= diameter_bits {
+            let mid_bits = ((self.min.y.to_bits() as i64) + (self.max.y.to_bits() as i64)) / 2;
+            let mid = I16F16::from_bits(mid_bits as i32);
             (mid, mid)
         } else {
-            (self.min.y + radius, self.max.y - radius)
+            (
+                self.min.y.saturating_add(radius),
+                self.max.y.saturating_sub(radius),
+            )
         };
 
         DeterministicVector2::new(center.x.clamp(min_x, max_x), center.y.clamp(min_y, max_y))

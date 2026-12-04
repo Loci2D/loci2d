@@ -28,6 +28,24 @@ fn extract_vector2(value: mlua::Value) -> LuaResult<DeterministicVector2> {
     }
 }
 
+fn parse_positive_radius(fn_name: &str, radius: f64) -> LuaResult<I16F16> {
+    if !radius.is_finite() || radius <= 0.0 || radius > I16F16::MAX.to_num::<f64>() {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{}: radius must be finite, > 0, and <= {}",
+            fn_name,
+            I16F16::MAX.to_num::<f64>()
+        )));
+    }
+    let radius_fp = I16F16::from_num(radius);
+    if radius_fp <= I16F16::ZERO {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{}: radius quantizes to 0 in fixed-point",
+            fn_name
+        )));
+    }
+    Ok(radius_fp)
+}
+
 fn extract_properties(props_table: mlua::Table) -> LuaResult<BTreeMap<String, String>> {
     let mut properties = BTreeMap::new();
     for pair in props_table.pairs::<String, mlua::Value>() {
@@ -279,25 +297,53 @@ where
         })?;
         loci_table.set("get_entity_position", get_entity_position)?;
 
-        // Loci.get_entities_in_radius(position, radius)
-        let get_entities_in_radius = scope.create_function(|lua, (pos_val, radius): (mlua::Value, f64)| {
-            let position = extract_vector2(pos_val)?;
-            let radius_fp = fixed::types::I16F16::from_num(radius);
-            
-            let mut ids = Vec::new();
-            for entity in instance.entities.values() {
-                if entity.position.distance(position) <= radius_fp {
-                    ids.push(entity.id);
+        // Loci.get_entities_in_radius(position, radius, [include_collider_radius])
+        let get_entities_in_radius = scope.create_function(
+            |lua, (pos_val, radius, include_collider_radius): (mlua::Value, f64, Option<bool>)| {
+                if !radius.is_finite() || radius < 0.0 {
+                    return Err(mlua::Error::RuntimeError(
+                        "get_entities_in_radius: radius must be finite and >= 0".to_string(),
+                    ));
                 }
-            }
-            
-            let table = lua.create_table()?;
-            for (i, id) in ids.into_iter().enumerate() {
-                table.set(i + 1, id)?;
-            }
-            
-            Ok(table)
-        })?;
+                let position = extract_vector2(pos_val)?;
+                let radius_fp = I16F16::saturating_from_num(radius);
+                let include_collider = include_collider_radius.unwrap_or(false);
+
+                let mut ids = Vec::new();
+                for entity in instance.entities.values() {
+                    let is_hit = if include_collider {
+                        match entity.collider {
+                            Some(ColliderShape::Circle(circle)) => {
+                                entity.position.distance(position)
+                                    <= radius_fp.saturating_add(circle.radius)
+                            }
+                            Some(ColliderShape::AABB(aabb)) => {
+                                let world_aabb = aabb.at_position(entity.position);
+                                let closest = DeterministicVector2::new(
+                                    position.x.clamp(world_aabb.min.x, world_aabb.max.x),
+                                    position.y.clamp(world_aabb.min.y, world_aabb.max.y),
+                                );
+                                position.distance(closest) <= radius_fp
+                            }
+                            None => entity.position.distance(position) <= radius_fp,
+                        }
+                    } else {
+                        entity.position.distance(position) <= radius_fp
+                    };
+
+                    if is_hit {
+                        ids.push(entity.id);
+                    }
+                }
+
+                let table = lua.create_table()?;
+                for (i, id) in ids.into_iter().enumerate() {
+                    table.set(i + 1, id)?;
+                }
+
+                Ok(table)
+            },
+        )?;
         loci_table.set("get_entities_in_radius", get_entities_in_radius)?;
 
         // Loci.get_velocity(id)
@@ -363,6 +409,9 @@ where
             vel_tbl.set("y", entity.velocity.y.to_num::<f64>())?;
             tbl.set("velocity", vel_tbl)?;
             tbl.set("is_sensor", entity.is_sensor)?;
+            if let Some(radius) = entity.collider_radius() {
+                tbl.set("radius", radius.to_num::<f64>())?;
+            }
             if let Some(ticks) = entity.remaining_lifetime_ticks {
                 tbl.set("lifetime_ticks", ticks)?;
             }
@@ -374,6 +423,15 @@ where
             Ok(Some(tbl))
         })?;
         loci_table.set("get_entity", get_entity)?;
+
+        // Loci.get_entity_radius(id)
+        let get_entity_radius = scope.create_function(|_, id: u64| {
+            Ok(instance
+                .get_entity(id)
+                .and_then(|e| e.collider_radius())
+                .map(|r| r.to_num::<f64>()))
+        })?;
+        loci_table.set("get_entity_radius", get_entity_radius)?;
 
         // Loci.get_entity_type(id)
         let get_entity_type = scope.create_function(|_, id: u64| {
@@ -469,7 +527,11 @@ where
 
             let entity_type: String = args.get("entity_type").unwrap_or_else(|_| "Prop".to_string());
             let move_speed: f64 = args.get("move_speed").unwrap_or(1.0);
-            let radius: f64 = args.get("radius").unwrap_or(2.0);
+            let default_radius = crate::world::entity::Entity::DEFAULT_COLLIDER_RADIUS.to_num::<f64>();
+            let radius: f64 = args
+                .get::<Option<f64>>("radius")?
+                .unwrap_or(default_radius);
+            let radius_fp = parse_positive_radius("spawn_entity", radius)?;
             let is_sensor: Option<bool> = args.get("is_sensor")?;
             let raw_lifetime: Option<i64> = args.get("lifetime_ticks")?;
             let lifetime_ticks = raw_lifetime.and_then(|t| if t > 0 { u32::try_from(t).ok() } else { None });
@@ -490,7 +552,7 @@ where
                 velocity,
                 entity_type,
                 move_speed: fixed::types::I16F16::from_num(move_speed),
-                radius: fixed::types::I16F16::from_num(radius),
+                radius: radius_fp,
                 is_sensor,
                 lifetime_ticks,
                 collision_layer,
@@ -556,6 +618,20 @@ where
                 Ok(())
             })?;
         commands_table.set("set_move_speed", set_move_speed)?;
+
+        let cmd_buf_set_radius = Rc::clone(&cmd_buffer_rc);
+        let set_collider_radius =
+            scope.create_function(move |_, (id, radius): (u64, f64)| {
+                let radius_fp = parse_positive_radius("set_collider_radius", radius)?;
+                cmd_buf_set_radius
+                    .borrow_mut()
+                    .push(Command::SetColliderRadius {
+                        entity_id: id,
+                        radius: radius_fp,
+                    });
+                Ok(())
+            })?;
+        commands_table.set("set_collider_radius", set_collider_radius)?;
 
         let cmd_buf_set_prop = Rc::clone(&cmd_buffer_rc);
         let set_property =

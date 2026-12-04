@@ -96,25 +96,28 @@ fn spawn_console_listener(running: Arc<AtomicBool>) {
         let mut line = String::new();
         while running.load(Ordering::Relaxed) {
             line.clear();
-            if stdin.read_line(&mut line).is_ok() {
-                let trimmed = line.trim();
-                if trimmed.eq_ignore_ascii_case("quit")
-                    || trimmed.eq_ignore_ascii_case("stop")
-                    || trimmed.eq_ignore_ascii_case("exit")
-                    || trimmed.eq_ignore_ascii_case("q")
-                {
-                    log_info!(
-                        "Server",
-                        "Shutdown command received ('{}'); stopping gracefully...",
-                        trimmed
-                    );
-                    running.store(false, Ordering::Relaxed);
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    // EOF or closed stdin (e.g. /dev/null in background mode): stop polling
+                    // without busy-spinning and without terminating the running server.
                     break;
                 }
-            } else {
-                // EOF on stdin (e.g. piped input or Ctrl+D)
-                running.store(false, Ordering::Relaxed);
-                break;
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.eq_ignore_ascii_case("quit")
+                        || trimmed.eq_ignore_ascii_case("stop")
+                        || trimmed.eq_ignore_ascii_case("exit")
+                        || trimmed.eq_ignore_ascii_case("q")
+                    {
+                        log_info!(
+                            "Server",
+                            "Shutdown command received ('{}'); stopping gracefully...",
+                            trimmed
+                        );
+                        running.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                }
             }
         }
     });

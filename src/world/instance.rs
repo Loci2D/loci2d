@@ -98,6 +98,7 @@ pub struct Instance {
     pub active_solid_collisions: BTreeSet<(u64, u64)>,
     pub active_dynamic_collisions: BTreeSet<(u64, u64)>,
     pub logging_enabled: bool,
+    pub(crate) simulation_buffers: super::simulation::SimulationBuffers,
     // Phase 6 Additions:
     pub script_engine: ScriptEngine,
     pub script_hash: String,
@@ -156,6 +157,7 @@ impl Instance {
             active_solid_collisions: BTreeSet::new(),
             active_dynamic_collisions: BTreeSet::new(),
             logging_enabled: false,
+            simulation_buffers: super::simulation::SimulationBuffers::default(),
             script_engine: ScriptEngine::new(seed).expect("Failed to initialize ScriptEngine"),
             script_hash: String::new(),
             script_payload: String::new(),
@@ -304,6 +306,17 @@ impl Instance {
         addr: SocketAddr,
         intent: ClientIntent,
     ) -> ApplyIntentResult {
+        self.apply_intent_with_seq(addr, 0, intent)
+    }
+
+    /// Handles an incoming client intent paired with its originating UDP `sequence_id`,
+    /// echoing that `sequence_id` on any generated `ServerResponse` (Issue #15).
+    pub fn apply_intent_with_seq(
+        &mut self,
+        addr: SocketAddr,
+        sequence_id: u64,
+        intent: ClientIntent,
+    ) -> ApplyIntentResult {
         let inner_intent = match intent.intent.as_ref() {
             Some(i) => i,
             None => return ApplyIntentResult::Ok(None),
@@ -370,7 +383,7 @@ impl Instance {
                     self.pending_responses.push((
                         addr,
                         ServerResponse {
-                            sequence_id: 0,
+                            sequence_id,
                             status: if res.is_resume() {
                                 "resumed".to_string()
                             } else {
@@ -510,7 +523,7 @@ impl Instance {
         );
         let entity = Entity::new(entity_id, player_name.clone(), EntityType::Player)
             .with_default_navigation(I16F16::from_num(1), I16F16::from_num(1))
-            .with_circle_collider(I16F16::from_num(2));
+            .with_circle_collider(Entity::DEFAULT_COLLIDER_RADIUS);
 
         self.entities.insert(entity_id, entity);
         self.sessions.insert(addr, session);
@@ -725,6 +738,7 @@ impl Instance {
                         value: v.clone(),
                     })
                     .collect(),
+                radius_bits: e.collider_radius().map_or(0, I16F16::to_bits),
             })
             .collect();
 
@@ -1453,5 +1467,46 @@ mod tests {
 
         let res_ping = instance.apply_intent(addr, ping_intent);
         assert!(matches!(res_ping, ApplyIntentResult::Ok(None)));
+    }
+
+    #[test]
+    fn test_apply_intent_with_seq_sets_join_and_resume_response_sequence_id() {
+        let mut instance = Instance::new(1, 30, 10, 42).with_grace_period_secs(30);
+        let addr1: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        let join_pkt = ClientIntent {
+            intent: Some(client_intent::Intent::Join(JoinIntent {
+                player_name: "Alice".to_string(),
+                schema_version: SCHEMA_VERSION,
+                session_token: String::new(),
+            })),
+        };
+        let res = instance.apply_intent_with_seq(addr1, 42, join_pkt);
+        assert!(matches!(res, ApplyIntentResult::Ok(Some(_))));
+
+        let responses = instance.drain_pending_responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].0, addr1);
+        assert_eq!(responses[0].1.sequence_id, 42);
+        assert_eq!(responses[0].1.status, "joined");
+        let token = responses[0].1.session_token.clone();
+        assert!(!token.is_empty());
+
+        let resume_pkt = ClientIntent {
+            intent: Some(client_intent::Intent::Join(JoinIntent {
+                player_name: "Alice".to_string(),
+                schema_version: SCHEMA_VERSION,
+                session_token: token,
+            })),
+        };
+        let resume_res = instance.apply_intent_with_seq(addr2, 99, resume_pkt);
+        assert!(matches!(resume_res, ApplyIntentResult::Ok(Some(_))));
+
+        let resume_responses = instance.drain_pending_responses();
+        assert_eq!(resume_responses.len(), 1);
+        assert_eq!(resume_responses[0].0, addr2);
+        assert_eq!(resume_responses[0].1.sequence_id, 99);
+        assert_eq!(resume_responses[0].1.status, "resumed");
     }
 }

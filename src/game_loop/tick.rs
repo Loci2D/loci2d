@@ -1,8 +1,9 @@
-use crate::network::packets::{ClientIntent, ServerPacket, server_packet};
+use crate::network::InboundClientPacket;
+use crate::network::packets::{ServerPacket, server_packet};
 use crate::replay::{CsvTelemetryWriter, ReplayRecorder};
 use crate::world::instance::Instance;
 use prost::Message;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +24,7 @@ impl GameLoop {
     pub fn new(tick_rate: u32) -> Self {
         Self {
             tick_rate,
-            running: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(AtomicBool::new(true)),
             recorder: None,
             record_path: None,
             csv_writer: None,
@@ -75,10 +76,9 @@ impl GameLoop {
     pub fn start(
         &mut self,
         mut instance: Instance,
-        intent_rx: mpsc::Receiver<(SocketAddr, ClientIntent)>,
+        intent_rx: mpsc::Receiver<InboundClientPacket>,
         socket: Arc<UdpSocket>,
     ) {
-        self.running.store(true, Ordering::Relaxed);
         let tick_duration = Duration::from_secs_f64(1.0 / self.tick_rate as f64);
         let max_accumulator = tick_duration * 5; // Spiral-of-death protection clamp
         let mut accumulator = Duration::ZERO;
@@ -97,8 +97,8 @@ impl GameLoop {
                 let mut tick_entries = Vec::new();
 
                 // 1. Drain the intent queue (non-blocking) for this fixed tick
-                while let Ok((addr, intent)) = intent_rx.try_recv() {
-                    match instance.apply_intent(addr, intent) {
+                while let Ok(pkt) = intent_rx.try_recv() {
+                    match instance.apply_intent_with_seq(pkt.addr, pkt.sequence_id, pkt.intent) {
                         crate::world::instance::ApplyIntentResult::Ok(Some(entry)) => {
                             if self.recorder.is_some() {
                                 tick_entries.push(entry);
@@ -108,17 +108,17 @@ impl GameLoop {
                         crate::world::instance::ApplyIntentResult::Rejected(reason) => {
                             let response_packet = server_packet::Payload::Response(
                                 crate::network::packets::ServerResponse {
-                                    sequence_id: 0,
+                                    sequence_id: pkt.sequence_id,
                                     status: format!("rejected: {}", reason),
                                     session_token: String::new(),
                                 },
                             );
                             let packet = ServerPacket {
-                                sequence_id: 0, // Server packets might not need strict sequential ordering for responses yet
+                                sequence_id: pkt.sequence_id,
                                 payload: Some(response_packet),
                             };
                             let buf = packet.encode_to_vec();
-                            let _ = socket.send_to(&buf, addr);
+                            let _ = socket.send_to(&buf, pkt.addr);
                         }
                         crate::world::instance::ApplyIntentResult::FatalError(e) => {
                             crate::log_error!(
