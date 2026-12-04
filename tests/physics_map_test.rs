@@ -285,3 +285,36 @@ fn test_instance_multi_entity_boundary_clamping_simulation() {
     assert_eq!(updated_p2.position.x, I16F16::from_num(-285));
     assert_eq!(updated_p2.position.y, I16F16::from_num(285));
 }
+
+#[test]
+fn test_clamp_circle_large_radius_no_overflow() {
+    let default_bounds = MapBounds::default_arena();
+
+    // radius * 2 = 40000 > I16F16::MAX must center safely without overflowing
+    assert_eq!(
+        default_bounds.clamp_circle(
+            DeterministicVector2::from_i32(400, -400),
+            I16F16::from_num(20000),
+        ),
+        DeterministicVector2::ZERO
+    );
+
+    // I16F16::MAX radius must also center safely
+    assert_eq!(
+        default_bounds.clamp_circle(DeterministicVector2::from_i32(400, -400), I16F16::MAX),
+        DeterministicVector2::ZERO
+    );
+
+    // Wide arena whose span (60000) exceeds I16F16::MAX must clamp cleanly without panic
+    let wide_bounds = MapBounds::new(
+        DeterministicVector2::from_i32(-30000, -30000),
+        DeterministicVector2::from_i32(30000, 30000),
+    );
+    assert_eq!(
+        wide_bounds.clamp_circle(
+            DeterministicVector2::from_i32(29500, -29500),
+            I16F16::from_num(1000),
+        ),
+        DeterministicVector2::from_i32(29000, -29000)
+    );
+}

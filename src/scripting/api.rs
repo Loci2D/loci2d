@@ -528,7 +528,9 @@ where
             let entity_type: String = args.get("entity_type").unwrap_or_else(|_| "Prop".to_string());
             let move_speed: f64 = args.get("move_speed").unwrap_or(1.0);
             let default_radius = crate::world::entity::Entity::DEFAULT_COLLIDER_RADIUS.to_num::<f64>();
-            let radius: f64 = args.get("radius").unwrap_or(default_radius);
+            let radius: f64 = args
+                .get::<Option<f64>>("radius")?
+                .unwrap_or(default_radius);
             let radius_fp = parse_positive_radius("spawn_entity", radius)?;
             let is_sensor: Option<bool> = args.get("is_sensor")?;
             let raw_lifetime: Option<i64> = args.get("lifetime_ticks")?;

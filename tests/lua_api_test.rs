@@ -1451,13 +1451,22 @@ fn test_fast_projectile_wall_occlusion_and_piercing_no_snag() {
 #[test]
 fn test_set_collider_radius_api_snapshot_and_validation() {
     use loci2d::world::entity::{Entity, EntityType};
+    use loci2d::world::physics::ColliderShape;
 
     let mut instance = Instance::new(1, 30, 10, 42);
     let addr = "127.0.0.1:12360".parse().unwrap();
     let player_id = instance.handle_join(addr, "Tank".to_string());
 
     let ghost_id = instance.allocate_entity_id();
-    instance.add_entity(Entity::new(ghost_id, "Ghost".to_string(), EntityType::Prop));
+    let mut ghost_ent = Entity::new(ghost_id, "Ghost".to_string(), EntityType::Prop);
+    ghost_ent.position = DeterministicVector2::from_f32(5.0, 5.0);
+    instance.add_entity(ghost_ent);
+
+    let aabb_id = instance.allocate_entity_id();
+    let mut aabb_ent = Entity::new(aabb_id, "CrateProp".to_string(), EntityType::Prop)
+        .with_aabb_collider(DeterministicVector2::from_f32(2.0, 2.0));
+    aabb_ent.position = DeterministicVector2::from_f32(-5.0, 5.0);
+    instance.add_entity(aabb_ent);
 
     let script = r#"
         INITIAL_RADIUS = nil
@@ -1487,7 +1496,7 @@ fn test_set_collider_radius_api_snapshot_and_validation() {
         end
 
         function test_invalid_radii(pid)
-            local invalid = { 0, -1.5, 0/0, 1/0, 40000, 1e-9 }
+            local invalid = { 0, -1.5, 0/0, 1/0, 40000, 1e-9, "invalid", {} }
             for _, r in ipairs(invalid) do
                 local ok_set = pcall(Loci.Commands.set_collider_radius, pid, r)
                 assert(not ok_set, "set_collider_radius should reject invalid radius")
@@ -1566,6 +1575,70 @@ fn test_set_collider_radius_api_snapshot_and_validation() {
     assert_eq!(
         instance.get_entity(player_id).unwrap().collider_radius(),
         Some(expected_fp)
+    );
+
+    // Non-circle colliders (None and AABB) must be ignored without changing shape or position
+    cmd_buf.push(Command::SetColliderRadius {
+        entity_id: ghost_id,
+        radius: I16F16::from_num(3.0),
+    });
+    cmd_buf.push(Command::SetColliderRadius {
+        entity_id: aabb_id,
+        radius: I16F16::from_num(3.0),
+    });
+    cmd_buf.flush_and_apply(&mut instance);
+    let ghost_after = instance.get_entity(ghost_id).unwrap();
+    assert!(ghost_after.collider.is_none());
+    assert_eq!(ghost_after.position, DeterministicVector2::from_f32(5.0, 5.0));
+    let aabb_after = instance.get_entity(aabb_id).unwrap();
+    assert!(matches!(aabb_after.collider, Some(ColliderShape::AABB(_))));
+    assert_eq!(aabb_after.position, DeterministicVector2::from_f32(-5.0, 5.0));
+}
+
+#[test]
+fn test_set_collider_radius_next_tick_depenetrates_static_obstacle() {
+    let mut instance = Instance::new(1, 30, 10, 42);
+    let addr = "127.0.0.1:12367".parse().unwrap();
+    let player_id = instance.handle_join(addr, "Tank".to_string());
+    instance.entities.get_mut(&player_id).unwrap().position =
+        DeterministicVector2::from_f32(8.0, 0.0);
+
+    let script = r#"
+        function on_init()
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "wall",
+                position = { x = 12, y = 0 },
+                width = 4.0,
+                height = 20.0,
+                collision_type = "solid"
+            })
+        end
+
+        function grow(pid)
+            Loci.Commands.set_collider_radius(pid, 4.0)
+        end
+    "#;
+    instance.load_script(script).unwrap();
+
+    let mut cmd_buf = CommandBuffer::new();
+    with_scoped_api(instance.script_engine.lua(), &instance, &mut cmd_buf, || {
+        let f: mlua::Function = instance.script_engine.lua().globals().get("grow")?;
+        f.call::<()>(player_id)
+    })
+    .unwrap();
+    cmd_buf.flush_and_apply(&mut instance);
+
+    // Immediate re-clamp applies to MapBounds only; position stays at 8.0 until next tick
+    assert_eq!(
+        instance.get_entity(player_id).unwrap().position,
+        DeterministicVector2::from_f32(8.0, 0.0)
+    );
+
+    // Next simulation tick cleanly depenetrates against wall left face (x = 10 - 4 = 6.0)
+    instance.tick(1).unwrap();
+    assert_eq!(
+        instance.get_entity(player_id).unwrap().position,
+        DeterministicVector2::from_f32(6.0, 0.0)
     );
 }
 

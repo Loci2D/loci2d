@@ -269,6 +269,16 @@ impl CommandBuffer {
                         continue;
                     }
                     if let Some(entity) = instance.entities.get_mut(&entity_id) {
+                        if !matches!(entity.collider, Some(ColliderShape::Circle(_))) {
+                            if instance.logging_enabled {
+                                crate::log_warn!(
+                                    "CommandBuffer",
+                                    "Ignoring SetColliderRadius for entity {} without a circle collider",
+                                    entity_id
+                                );
+                            }
+                            continue;
+                        }
                         entity.position = instance.map_bounds.clamp_circle(entity.position, radius);
                         entity.set_circle_collider(radius);
                         if instance.logging_enabled {
