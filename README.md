@@ -8,7 +8,7 @@ Ever shelved a co-op or PvP game idea because "the networking is too hard"? That
 
 **Why loci2d?**
 - **Bring your own engine.** loci2d speaks Protobuf over UDP, so it doesn't care whether your client is Godot, Love2D, Python, or something else — build the game feel in whatever tool you already know. *(Official SDKs: [Love2D Client SDK](https://github.com/Loci2D/sdk-love2d))*
-- **You don't write netcode.** Clients send *intentions* ("move this way", "use ability 1"); the authoritative server handles all physics, collision, and state sync. No client-side prediction or reconciliation to debug.
+- **You don't write netcode.** Clients send *intentions* ("move this way", "use ability 1"); the server stays 100% authoritative while official client SDKs (such as [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d)) handle client-side prediction and snapshot interpolation transparently.
 - **Game rules live in a sandboxed Lua script, not in the server.** The Rust core stays generic — health, teams, abilities, and win conditions are defined by you in Lua, without touching Rust or recompiling the server.
 - **Deterministic by design.** Every match runs on fixed-point math, so the exact same match replays bit-for-bit on a different machine — enabling live spectating, verifiable replays, and tournament-grade trust in results.
 
@@ -47,6 +47,7 @@ sequenceDiagram
 - **Protocol Definition (`proto/game_packets.proto`)**: Authoritative `.proto` schema defining envelopes (`GamePacket`, `ServerPacket`), outbound snapshots (`WorldState`, `EntityState`), responses (`ServerResponse`), and extensible client intents (`MoveIntent`, `MoveToPositionIntent`, `ActionIntent`, `PingIntent`, `JoinIntent`, `DisconnectIntent`).
 - **Rust Code Generation**: Handled automatically at build time via `build.rs`, `prost-build`, and `protoc-bin-vendored` (no manual `protoc` installation required).
 - **Architectural Decision Records**: See [ADR 0005: Cross-Language Binary Serialization](docs/adr/en/0005-cross-language-binary-serialization.md) and [ADR 0006: Two-Thread Network/Game-Loop Separation](docs/adr/en/0006-two-thread-network-gameloop-separation.md) for full design rationale.
+- **Server Lua Scripting API**: See [docs/lua-scripting-api.md](docs/lua-scripting-api.md) for the authoritative `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*`, and lifecycle callback reference.
 - **Project Roadmap**: See [docs/roadmap.md](docs/roadmap.md) for planned milestones and development stages.
 
 ---
@@ -120,6 +121,11 @@ Run the verification script to check if your machine has all required dependenci
 
 The primary development workflow runs the **Rust server** alongside the **Love2D client**:
 
+> **Prerequisite (Client SDK):** Before running `examples/love2d` or `./tools/run_dev.sh`, clone [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) next to this repository (or extract a release bundle into `examples/love2d/loci2d/`):
+> ```bash
+> git clone https://github.com/Loci2D/sdk-love2d.git ../sdk-love2d
+> ```
+
 ### Method 1: Step-by-Step (2 Terminals)
 
 #### Terminal 1 — Start the Server
@@ -148,7 +154,7 @@ To launch both the server and the Love2D client together:
 
 Cross-language client integration examples are available in the [`examples/`](examples/) directory:
 
-- **[Love2D Example (Primary)](examples/love2d/README.md)**: Love2D Lua client using `lua-protobuf` rendering 2D multi-entity movement and spectator mode in real time.
+- **[Love2D Example (Primary)](examples/love2d/README.md)**: Love2D Lua client powered by the official [Love2D Client SDK (`sdk-love2d`)](https://github.com/Loci2D/sdk-love2d) rendering 2D multi-entity movement and spectator mode in real time.
 - **[Python Example](examples/python/README.md)**: Python UDP client using standard `protobuf` decoding real-time `WorldState` snapshots.
 - **[Godot Example](examples/godot/README.md)**: Godot 4 GDScript example using `PacketPeerUDP` and GDScript Protobuf for spatial synchronization.
 

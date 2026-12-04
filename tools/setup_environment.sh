@@ -5,6 +5,8 @@
 
 set -e
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
 echo "============================================="
 echo "   loci2d - Environment Verification Script   "
 echo "============================================="
@@ -18,7 +20,7 @@ fi
 MISSING_DEPS=0
 
 # 1. Check C Compiler (Required for vendored Lua 5.4 build via mlua)
-echo -n "[1/4] Checking C compiler (gcc/clang)... "
+echo -n "[1/5] Checking C compiler (gcc/clang)... "
 if command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
     CC_VER=$(gcc --version 2>/dev/null | head -n 1 || clang --version 2>/dev/null | head -n 1)
     echo "OK ($CC_VER)"
@@ -29,7 +31,7 @@ else
 fi
 
 # 2. Check Rust & Cargo
-echo -n "[2/4] Checking Rust & Cargo... "
+echo -n "[2/5] Checking Rust & Cargo... "
 if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
     RUST_VER=$(rustc --version)
     echo "OK ($RUST_VER)"
@@ -47,7 +49,7 @@ else
 fi
 
 # 3. Check pkg-config
-echo -n "[3/4] Checking pkg-config... "
+echo -n "[3/5] Checking pkg-config... "
 if command -v pkg-config >/dev/null 2>&1; then
     echo "OK"
 else
@@ -55,7 +57,7 @@ else
 fi
 
 # 4. Check Love2D
-echo -n "[4/4] Checking Love2D (love)... "
+echo -n "[4/5] Checking Love2D (love)... "
 if command -v love >/dev/null 2>&1; then
     LOVE_VER=$(love --version 2>/dev/null || echo "Installed")
     echo "OK ($LOVE_VER)"
@@ -63,6 +65,21 @@ else
     echo "MISSING!"
     echo "      -> Love2D is required to run the client example in 'examples/love2d'."
     MISSING_DEPS=1
+fi
+
+# 5. Check Love2D Client SDK (Loci2D/sdk-love2d)
+echo -n "[5/5] Checking Love2D Client SDK (sdk-love2d)... "
+if [ -n "${LOCI_SDK_DIR:-}" ] && [ -f "$LOCI_SDK_DIR/loci_client.lua" ]; then
+    echo "OK ($LOCI_SDK_DIR)"
+elif [ -f "$ROOT_DIR/../sdk-love2d/loci_client.lua" ]; then
+    echo "OK ($ROOT_DIR/../sdk-love2d)"
+elif [ -f "$ROOT_DIR/examples/love2d/loci2d/loci_client.lua" ]; then
+    echo "OK ($ROOT_DIR/examples/love2d/loci2d)"
+else
+    echo "WARNING (not found)"
+    echo "      -> Required to run 'examples/love2d' or './tools/run_dev.sh' (not needed for server-only Rust work)."
+    echo "         Clone sibling repo: git clone https://github.com/Loci2D/sdk-love2d.git \"$ROOT_DIR/../sdk-love2d\""
+    echo "         Or extract a release bundle from https://github.com/Loci2D/sdk-love2d/releases into 'examples/love2d/loci2d/'."
 fi
 
 echo ""

@@ -8,7 +8,7 @@ Já engavetou uma ideia de jogo cooperativo ou PvP porque "a parte de rede é co
 
 **Por que o loci2d?**
 - **Use a engine que quiser.** O loci2d fala Protobuf sobre UDP, então não importa se seu cliente é Godot, Love2D, Python ou qualquer outra coisa — construa a experiência do jogo na ferramenta que você já domina. *(SDKs Oficiais: [SDK de Cliente Love2D](https://github.com/Loci2D/sdk-love2d))*
-- **Você não escreve netcode.** Os clientes enviam *intenções* (ex: "mover nessa direção", "usar habilidade 1"); o servidor autoritativo cuida de toda a física, colisão e sincronização de estado. Nenhum cliente precisa prever ou reconciliar nada.
+- **Você não escreve netcode.** Os clientes enviam *intenções* (ex: "mover nessa direção", "usar habilidade 1"); o servidor permanece 100% autoritativo enquanto os SDKs oficiais de cliente (como o [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d)) cuidam de predição no cliente e interpolação de snapshots de forma transparente.
 - **As regras do jogo vivem num script Lua sandboxed, não no servidor.** O núcleo em Rust permanece genérico — vida, times, habilidades e condições de vitória são definidas por você em Lua, sem tocar em Rust nem recompilar o servidor.
 - **Determinístico por design.** Toda partida roda em matemática de ponto fixo, então a mesma partida pode ser reproduzida byte a byte em outra máquina — habilitando espectadores ao vivo, replays verificáveis e confiança de nível competitivo nos resultados.
 
@@ -47,6 +47,7 @@ sequenceDiagram
 - **Definição de Protocolo (`proto/game_packets.proto`)**: Esquema `.proto` autoritativo definindo envelopes (`GamePacket`, `ServerPacket`), snapshots de saída (`WorldState`, `EntityState`), respostas (`ServerResponse`) e intenções extensíveis de cliente (`MoveIntent`, `MoveToPositionIntent`, `ActionIntent`, `PingIntent`, `JoinIntent`, `DisconnectIntent`).
 - **Geração de Código Rust**: Executada automaticamente no tempo de compilação via `build.rs`, `prost-build` e `protoc-bin-vendored` (sem necessidade de instalação manual do `protoc`).
 - **Registros de Decisão de Arquitetura (ADRs)**: Veja a [ADR 0005: Serialização Binária Multilinguagem](docs/adr/pt/0005-serializacao-binaria-multilinguagem.md) e [ADR 0006: Separação Duas Threads Rede/GameLoop](docs/adr/pt/0006-separacao-duas-threads-rede-gameloop.md) para a justificativa do design.
+- **API de Scripting Lua do Servidor**: Veja [docs/lua-scripting-api.pt-BR.md](docs/lua-scripting-api.pt-BR.md) para a referência autoritativa de `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*` e callbacks de ciclo de vida.
 - **Roadmap do Projeto**: Veja [docs/roadmap.pt-BR.md](docs/roadmap.pt-BR.md) para os marcos planejados e etapas de desenvolvimento.
 
 ---
@@ -120,6 +121,11 @@ Você pode rodar o script utilitário para checar se todas as dependências est�
 
 O fluxo padrão de desenvolvimento consiste em rodar o **servidor Rust** e o **cliente Love2D**:
 
+> **Pré-requisito (Client SDK):** Antes de executar `examples/love2d` ou `./tools/run_dev.sh`, clone o [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) ao lado deste repositório (ou extraia um pacote de release em `examples/love2d/loci2d/`):
+> ```bash
+> git clone https://github.com/Loci2D/sdk-love2d.git ../sdk-love2d
+> ```
+
 ### Método 1: Passo a Passo (2 Terminais)
 
 #### Terminal 1 — Iniciar o Servidor
@@ -148,7 +154,7 @@ Para iniciar o servidor e abrir o cliente Love2D automaticamente com um único c
 
 Exemplos de integração de clientes em diferentes linguagens estão disponíveis no diretório [`examples/`](examples/):
 
-- **[Exemplo em Love2D (Principal)](examples/love2d/README.md)**: Cliente em Lua para Love2D utilizando `lua-protobuf` renderizando movimentação 2D, estados e modo espectador em tempo real.
+- **[Exemplo em Love2D (Principal)](examples/love2d/README.md)**: Cliente em Lua para Love2D utilizando o [SDK oficial de Cliente Love2D (`sdk-love2d`)](https://github.com/Loci2D/sdk-love2d) renderizando movimentação 2D, estados e modo espectador em tempo real.
 - **[Exemplo em Python](examples/python/README.md)**: Cliente UDP em Python utilizando a biblioteca padrão `protobuf` decodificando snapshots de `WorldState` em tempo real.
 - **[Exemplo em Godot](examples/godot/README.md)**: Exemplo em GDScript para Godot 4 utilizando `PacketPeerUDP` e GDScript Protobuf para sincronização espacial.
 

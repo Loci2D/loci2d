@@ -4,6 +4,9 @@
 
 set -e
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
 if [ -f "$HOME/.cargo/env" ]; then
     . "$HOME/.cargo/env"
 fi
@@ -16,6 +19,16 @@ fi
 if ! command -v love >/dev/null 2>&1; then
     echo "❌ Love2D ('love') command is not found in PATH."
     echo "Please install Love2D (e.g. 'sudo apt install love' or 'brew install --cask love')."
+    exit 1
+fi
+
+if ! ( { [ -n "${LOCI_SDK_DIR:-}" ] && [ -f "$LOCI_SDK_DIR/loci_client.lua" ]; } || \
+       [ -f "$ROOT_DIR/../sdk-love2d/loci_client.lua" ] || \
+       [ -f "$ROOT_DIR/examples/love2d/loci2d/loci_client.lua" ] ); then
+    echo "❌ Love2D Client SDK (sdk-love2d) not found."
+    echo "Clone it next to this repository:"
+    echo "  git clone https://github.com/Loci2D/sdk-love2d.git \"$ROOT_DIR/../sdk-love2d\""
+    echo "Or set LOCI_SDK_DIR=/path/to/sdk-love2d, or extract a release bundle into examples/love2d/loci2d/."
     exit 1
 fi
 

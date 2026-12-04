@@ -98,8 +98,8 @@ This document details the sub-milestones for Phase 6.5 of the **loci2d** project
 
 * [ ] **Quickstart Tutorial:**
   - Author a "15-Minute First Multiplayer Game" tutorial (e.g., a simple 2D Arena or Tag game).
-* [ ] **Lua API Reference:**
-  - Create a comprehensive, copy-paste-ready Lua scripting API reference guide with clear use cases for every engine callback.
+* [x] **Lua API Reference:**
+  - Create a comprehensive, copy-paste-ready Lua scripting API reference guide with clear use cases for every engine callback ([lua-scripting-api.md](lua-scripting-api.md)).
 
 ---
 

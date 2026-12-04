@@ -1,8 +1,13 @@
 -- Love2D Client Example for loci2d using loci_client.lua SDK
 -- Supports both Player Mode and Spectator Mode (Free Cam & Entity Follow)
 
+local sdk_dir = os.getenv("LOCI_SDK_DIR")
+if sdk_dir and sdk_dir ~= "" then
+    package.path = sdk_dir .. "/?.lua;" .. sdk_dir .. "/lib/?.lua;" .. package.path
+    package.cpath = sdk_dir .. "/lib/?.so;" .. sdk_dir .. "/lib/?.dylib;" .. sdk_dir .. "/lib/?.dll;" .. package.cpath
+end
 package.path = package.path .. ";../sdk-love2d/?.lua;../sdk-love2d/lib/?.lua;../../sdk-love2d/?.lua;../../sdk-love2d/lib/?.lua;./loci2d/?.lua;./loci2d/lib/?.lua;./?.lua;./lib/?.lua"
-package.cpath = package.cpath .. ";../sdk-love2d/lib/?.so;../../sdk-love2d/lib/?.so;./loci2d/lib/?.so;./?.so;./lib/?.so"
+package.cpath = package.cpath .. ";../sdk-love2d/lib/?.so;../sdk-love2d/lib/?.dylib;../sdk-love2d/lib/?.dll;../../sdk-love2d/lib/?.so;../../sdk-love2d/lib/?.dylib;../../sdk-love2d/lib/?.dll;./loci2d/lib/?.so;./loci2d/lib/?.dylib;./loci2d/lib/?.dll;./?.so;./lib/?.so"
 local loci = require("loci_client")
 
 local last_status = "Connecting to server..."

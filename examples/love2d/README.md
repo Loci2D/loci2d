@@ -29,8 +29,15 @@ If you ran the root verification script (`./tools/setup_environment.sh`), all de
   winget install LOVE.LOVE
   ```
 
-### 2. Protobuf Library (`lua-protobuf`)
-The dynamic proto compiler `protoc.lua` and pre-compiled schemas are located in `sdks/love2d/lib/`. For binary Protobuf serialization, ensure `lua-protobuf` is installed (e.g. `luarocks install lua-protobuf`) or place `pb.so` (Linux) / `pb.dll` (Windows) in `lib/`.
+### 2. Love2D Client SDK (`Loci2D/sdk-love2d`)
+Per [ADR-0020](../../docs/adr/en/0020-client-sdks-decoupling-and-extraction.md), the official Love2D client SDK (`loci_client.lua`, `loci/`, and pre-compiled `lua-protobuf` binaries `pb.so` / `pb.dylib` / `pb.dll`) is hosted in [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d). Choose one of:
+
+1. **Sibling clone (recommended for local development):**
+   ```bash
+   git clone https://github.com/Loci2D/sdk-love2d.git ../sdk-love2d
+   ```
+   *(Or point `LOCI_SDK_DIR=/path/to/sdk-love2d` to an existing checkout.)*
+2. **Release bundle:** Download the latest `loci2d-sdk-love2d.zip` from [Loci2D/sdk-love2d Releases](https://github.com/Loci2D/sdk-love2d/releases) and extract it into `examples/love2d/loci2d/`.
 
 ---
 
@@ -59,7 +66,7 @@ You can start both the server and the client with a single command from the repo
 ./tools/run_dev.sh
 ```
 
-### Manual Launch (2 Terminais)
+### Manual Launch (2 Terminals)
 
 #### 1. Start the Server:
 ```bash

@@ -1,7 +1,7 @@
 # Demand Spec: [Docs / DX] Post-SDK-Extraction Cleanup and Authoritative Server Lua API Reference
 
 **Issue:** [`Loci2D/loci2d#54`](https://github.com/Loci2D/loci2d/issues/54) (superseding server-side scope of `#17`)  
-**Status:** Ready to Implement  
+**Status:** Implemented  
 **Reference ADRs:** [ADR-0014](../adr/en/0014-embedded-lua-scripting-and-command-buffer.md) · [ADR-0015](../adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md) · [ADR-0016](../adr/en/0016-data-driven-entity-properties-and-engine-agnosticism.md) · [ADR-0020](../adr/en/0020-client-sdks-decoupling-and-extraction.md) · [ADR-0021](../adr/en/0021-physical-projectiles-ccd-and-sensor-collisions.md)
 
 ---
@@ -44,10 +44,10 @@ Both `docs/lua-scripting-api.md` (English) and `docs/lua-scripting-api.pt-BR.md`
    - `Loci.Vector2(x, y)` (`x_float()`, `y_float()`, `distance_to(other)`, `length()`, `normalize()`, `+`, `-`), plus `{ x = ..., y = ... }` table acceptance.
    - `Loci.Log.info(msg)`, `Loci.Log.warn(msg)`, `Loci.Log.error(msg)`.
 3. **Read Queries (`Loci.*`):**
-   - Entities: `get_entity`, `get_entity_by_name`, `get_entity_name`, `get_entity_type`, `get_entity_position`, `get_velocity`, `get_move_speed`, `get_entity_property`, `get_entities_in_radius`.
+   - Entities: `get_entity`, `get_entity_by_name`, `get_entity_name`, `get_entity_type`, `get_entity_position`, `get_velocity`, `get_move_speed`, `get_entity_radius` *(PR #58)*, `get_entity_property`, `get_entities_in_radius(position, radius, [include_collider_radius])`.
    - Globals & Obstacles: `get_global`, `get_obstacle`, `get_obstacle_position`, `get_obstacle_property`, `get_obstacles_by_blueprint`.
 4. **Commands (`Loci.Commands.*`):**
-   - Entities & Projectiles: `spawn_entity(opts) -> entity_id` (documenting `"Projectile"`, `velocity`, `is_sensor`, `lifetime_ticks`, `collision_layer`, `collision_mask`, `properties`), `destroy_entity`, `set_position`, `set_velocity`, `set_navigation_target`, `set_move_speed`, `set_property`, `set_collision_filter`, `set_sensor`, `set_lifetime`.
+   - Entities & Projectiles: `spawn_entity(opts) -> entity_id` (documenting `"Projectile"`, `velocity`, `is_sensor`, `lifetime_ticks`, `collision_layer`, `collision_mask`, `properties`), `destroy_entity`, `set_position`, `set_velocity`, `set_navigation_target`, `set_move_speed`, `set_collider_radius` *(PR #58)*, `set_property`, `set_collision_filter`, `set_sensor`, `set_lifetime`.
    - Match, Globals & Timers: `set_global`, `send_event`, `start_match`, `pause_match`, `end_match`, `start_timer`.
    - Map & Obstacles: `spawn_static_obstacle(opts) -> obstacle_id`, `destroy_static_obstacle`, `set_obstacle_property`, `set_map_bounds`.
 5. **Physics Queries & Collision Layers (`Loci.Physics.*`):**
@@ -63,11 +63,11 @@ Both `docs/lua-scripting-api.md` (English) and `docs/lua-scripting-api.pt-BR.md`
 
 ## 4. Implementation Checklist
 
-- [ ] Update `examples/love2d/README.md` and `examples/love2d/main.lua`.
-- [ ] Update `tools/setup_environment.sh` and `tools/run_dev.sh` with `sdk-love2d` checks.
-- [ ] Update `README.md` and `README.pt-BR.md`.
-- [ ] Author `docs/lua-scripting-api.md` and `docs/lua-scripting-api.pt-BR.md`.
-- [ ] Update `docs/phase6.5-roadmap.md` and `docs/phase6.5-roadmap.pt-BR.md`.
+- [x] Update `examples/love2d/README.md` and `examples/love2d/main.lua`.
+- [x] Update `tools/setup_environment.sh` and `tools/run_dev.sh` with `sdk-love2d` checks.
+- [x] Update `README.md` and `README.pt-BR.md`.
+- [x] Author `docs/lua-scripting-api.md` and `docs/lua-scripting-api.pt-BR.md`.
+- [x] Update `docs/phase6.5-roadmap.md` and `docs/phase6.5-roadmap.pt-BR.md`.
 
 ---
 
