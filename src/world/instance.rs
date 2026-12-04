@@ -510,7 +510,7 @@ impl Instance {
         );
         let entity = Entity::new(entity_id, player_name.clone(), EntityType::Player)
             .with_default_navigation(I16F16::from_num(1), I16F16::from_num(1))
-            .with_circle_collider(I16F16::from_num(2));
+            .with_circle_collider(Entity::DEFAULT_COLLIDER_RADIUS);
 
         self.entities.insert(entity_id, entity);
         self.sessions.insert(addr, session);
@@ -725,6 +725,7 @@ impl Instance {
                         value: v.clone(),
                     })
                     .collect(),
+                radius_bits: e.collider_radius().map_or(0, I16F16::to_bits),
             })
             .collect();
 

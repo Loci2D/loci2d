@@ -39,7 +39,7 @@ pub fn apply_resolved_intent(
             } else {
                 let entity = Entity::new(entity_id, final_name, EntityType::Player)
                     .with_default_navigation(I16F16::from_num(1), I16F16::from_num(1))
-                    .with_circle_collider(I16F16::from_num(2));
+                    .with_circle_collider(Entity::DEFAULT_COLLIDER_RADIUS);
                 instance.entities.insert(entity_id, entity);
             }
 

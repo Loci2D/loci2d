@@ -102,6 +102,14 @@ pub fn compute_canonical_state_hash(instance: &Instance, tick: u64) -> [u8; 32] 
             hasher.update([0x4C]);
             hasher.update(ticks.to_be_bytes());
         }
+
+        // Hash non-default circle collider radius (tag-prefixed for backwards compatibility)
+        if let Some(radius) = entity.collider_radius()
+            && radius != crate::world::entity::Entity::DEFAULT_COLLIDER_RADIUS
+        {
+            hasher.update([0x52]);
+            hasher.update(radius.to_bits().to_be_bytes());
+        }
     }
 
     // 7. Hash MapBounds when customized (preserves backwards-compatible hashes for default arenas)
@@ -210,5 +218,46 @@ mod tests {
         let _ = inst.tick(2); // Position advances by velocity
         let hash3 = compute_canonical_state_hash(&inst, 2);
         assert_ne!(hash2, hash3);
+    }
+
+    #[test]
+    fn test_canonical_state_hash_changes_on_custom_collider_radius() {
+        use fixed::types::I16F16;
+
+        let mut inst = Instance::new(1, 30, 10, 42);
+        let e_no_collider = Entity::new(1, "Alice".to_string(), EntityType::Player);
+        inst.add_entity(e_no_collider);
+        let hash_none = compute_canonical_state_hash(&inst, 1);
+
+        inst.entities
+            .get_mut(&1)
+            .unwrap()
+            .set_circle_collider(Entity::DEFAULT_COLLIDER_RADIUS);
+        let hash_default = compute_canonical_state_hash(&inst, 1);
+        assert_eq!(
+            hash_none, hash_default,
+            "Default 2.0 collider radius must preserve legacy canonical hash"
+        );
+
+        inst.entities
+            .get_mut(&1)
+            .unwrap()
+            .set_circle_collider(I16F16::from_num(2.4));
+        let hash_24 = compute_canonical_state_hash(&inst, 1);
+        assert_ne!(hash_default, hash_24);
+
+        inst.entities
+            .get_mut(&1)
+            .unwrap()
+            .set_circle_collider(I16F16::from_num(3.0));
+        let hash_30 = compute_canonical_state_hash(&inst, 1);
+        assert_ne!(hash_24, hash_30);
+
+        inst.entities
+            .get_mut(&1)
+            .unwrap()
+            .set_circle_collider(Entity::DEFAULT_COLLIDER_RADIUS);
+        let hash_reverted = compute_canonical_state_hash(&inst, 1);
+        assert_eq!(hash_default, hash_reverted);
     }
 }

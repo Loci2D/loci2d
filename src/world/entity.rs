@@ -27,6 +27,9 @@ pub struct Entity {
 }
 
 impl Entity {
+    /// Default circle collider radius for newly joined players and spawned entities (2.0 world units).
+    pub const DEFAULT_COLLIDER_RADIUS: I16F16 = I16F16::from_bits(2 << 16);
+
     pub fn new(id: u64, name: String, entity_type: EntityType) -> Self {
         let collision_filter = if entity_type == EntityType::Projectile {
             CollisionFilter::default_projectile()
@@ -101,6 +104,22 @@ impl Entity {
     /// Returns the entity's collider shape translated to its current position.
     pub fn current_collider(&self) -> Option<ColliderShape> {
         self.collider.map(|shape| shape.at_position(self.position))
+    }
+
+    /// Returns the active circle collider radius, or `None` if the entity has no circle collider.
+    pub fn collider_radius(&self) -> Option<I16F16> {
+        match self.collider {
+            Some(ColliderShape::Circle(circle)) => Some(circle.radius),
+            _ => None,
+        }
+    }
+
+    /// Sets or replaces the entity's collider with a circle collider of the given radius.
+    pub fn set_circle_collider(&mut self, radius: I16F16) {
+        self.collider = Some(ColliderShape::Circle(DeterministicCircle::new(
+            self.position,
+            radius,
+        )));
     }
 }
 
