@@ -121,10 +121,7 @@ Run the verification script to check if your machine has all required dependenci
 
 The primary development workflow runs the **Rust server** alongside the **Love2D client**:
 
-> **Prerequisite (Client SDK):** Before running `examples/love2d` or `./tools/run_dev.sh`, clone [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) next to this repository (or extract a release bundle into `examples/love2d/loci2d/`):
-> ```bash
-> git clone https://github.com/Loci2D/sdk-love2d.git ../sdk-love2d
-> ```
+> **Prerequisite (Client SDK):** Before running `examples/love2d` or `./tools/run_dev.sh`, either extract `loci2d-sdk-love2d.zip` from [Loci2D/sdk-love2d Releases](https://github.com/Loci2D/sdk-love2d/releases) into `examples/love2d/` (which creates `examples/love2d/loci2d/` with pre-built `pb` binaries), or clone [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) next to this repository (`git clone https://github.com/Loci2D/sdk-love2d.git ../sdk-love2d` — see [examples/love2d/README.md](examples/love2d/README.md) for building `lib/pb.so` from source).
 
 ### Method 1: Step-by-Step (2 Terminals)
 

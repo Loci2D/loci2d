@@ -121,10 +121,7 @@ Você pode rodar o script utilitário para checar se todas as dependências est�
 
 O fluxo padrão de desenvolvimento consiste em rodar o **servidor Rust** e o **cliente Love2D**:
 
-> **Pré-requisito (Client SDK):** Antes de executar `examples/love2d` ou `./tools/run_dev.sh`, clone o [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) ao lado deste repositório (ou extraia um pacote de release em `examples/love2d/loci2d/`):
-> ```bash
-> git clone https://github.com/Loci2D/sdk-love2d.git ../sdk-love2d
-> ```
+> **Pré-requisito (Client SDK):** Antes de executar `examples/love2d` ou `./tools/run_dev.sh`, extraia `loci2d-sdk-love2d.zip` de [Loci2D/sdk-love2d Releases](https://github.com/Loci2D/sdk-love2d/releases) dentro de `examples/love2d/` (criando `examples/love2d/loci2d/` com os binários `pb` pré-compilados), ou clone [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) ao lado deste repositório (`git clone https://github.com/Loci2D/sdk-love2d.git ../sdk-love2d` — veja [examples/love2d/README.md](examples/love2d/README.md) para compilar `lib/pb.so` a partir do código-fonte).
 
 ### Método 1: Passo a Passo (2 Terminais)
 

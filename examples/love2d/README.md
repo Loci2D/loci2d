@@ -30,14 +30,17 @@ If you ran the root verification script (`./tools/setup_environment.sh`), all de
   ```
 
 ### 2. Love2D Client SDK (`Loci2D/sdk-love2d`)
-Per [ADR-0020](../../docs/adr/en/0020-client-sdks-decoupling-and-extraction.md), the official Love2D client SDK (`loci_client.lua`, `loci/`, and pre-compiled `lua-protobuf` binaries `pb.so` / `pb.dylib` / `pb.dll`) is hosted in [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d). Choose one of:
+Per [ADR-0020](../../docs/adr/en/0020-client-sdks-decoupling-and-extraction.md), the official Love2D client SDK (`loci_client.lua`, `loci/`, and `lua-protobuf`) is hosted in [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d). Choose one of:
 
-1. **Sibling clone (recommended for local development):**
+1. **Release bundle (recommended for zero-compile setup):** Download `loci2d-sdk-love2d.zip` from [Loci2D/sdk-love2d Releases](https://github.com/Loci2D/sdk-love2d/releases) and extract it into `examples/love2d/` (the archive already contains a top-level `loci2d/` folder with pre-compiled `pb.so` / `pb.dylib` / `pb.dll`).
+2. **Sibling clone (for local SDK development):**
    ```bash
    git clone https://github.com/Loci2D/sdk-love2d.git ../sdk-love2d
    ```
-   *(Or point `LOCI_SDK_DIR=/path/to/sdk-love2d` to an existing checkout.)*
-2. **Release bundle:** Download the latest `loci2d-sdk-love2d.zip` from [Loci2D/sdk-love2d Releases](https://github.com/Loci2D/sdk-love2d/releases) and extract it into `examples/love2d/loci2d/`.
+   *(Or set `LOCI_SDK_DIR=/path/to/sdk-love2d`.)*  
+   A clean git checkout includes the C source (`lib/src/pb.c`) without pre-compiled binaries. Either download the standalone `pb-*` binary from Releases into `../sdk-love2d/lib/` or compile it locally:
+   - **Linux:** `gcc -O2 -shared -fPIC -I../sdk-love2d/lib/src/include ../sdk-love2d/lib/src/pb.c -o ../sdk-love2d/lib/pb.so`
+   - **macOS:** `clang -O2 -bundle -undefined dynamic_lookup -I../sdk-love2d/lib/src/include ../sdk-love2d/lib/src/pb.c -o ../sdk-love2d/lib/pb.dylib`
 
 ---
 

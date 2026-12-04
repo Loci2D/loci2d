@@ -67,19 +67,50 @@ else
     MISSING_DEPS=1
 fi
 
-# 5. Check Love2D Client SDK (Loci2D/sdk-love2d)
+# 5. Check Love2D Client SDK (Loci2D/sdk-love2d) & native lua-protobuf binary
 echo -n "[5/5] Checking Love2D Client SDK (sdk-love2d)... "
+SDK_DIR=""
 if [ -n "${LOCI_SDK_DIR:-}" ] && [ -f "$LOCI_SDK_DIR/loci_client.lua" ]; then
-    echo "OK ($LOCI_SDK_DIR)"
-elif [ -f "$ROOT_DIR/../sdk-love2d/loci_client.lua" ]; then
-    echo "OK ($ROOT_DIR/../sdk-love2d)"
+    SDK_DIR="$LOCI_SDK_DIR"
 elif [ -f "$ROOT_DIR/examples/love2d/loci2d/loci_client.lua" ]; then
-    echo "OK ($ROOT_DIR/examples/love2d/loci2d)"
-else
+    SDK_DIR="$ROOT_DIR/examples/love2d/loci2d"
+elif [ -f "$ROOT_DIR/../sdk-love2d/loci_client.lua" ]; then
+    SDK_DIR="$ROOT_DIR/../sdk-love2d"
+fi
+
+case "$(uname -s)" in
+    Darwin) PB_LIB="pb.dylib" ;;
+    MINGW*|MSYS*|CYGWIN*) PB_LIB="pb.dll" ;;
+    *) PB_LIB="pb.so" ;;
+esac
+
+has_pb_native() {
+    local sdk="$1"
+    if [ -f "$sdk/lib/$PB_LIB" ] || [ -f "$sdk/$PB_LIB" ]; then
+        return 0
+    fi
+    if command -v luajit >/dev/null 2>&1 && luajit -e 'require("pb")' >/dev/null 2>&1; then
+        return 0
+    fi
+    if command -v lua5.1 >/dev/null 2>&1 && lua5.1 -e 'require("pb")' >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+if [ -z "$SDK_DIR" ]; then
     echo "WARNING (not found)"
     echo "      -> Required to run 'examples/love2d' or './tools/run_dev.sh' (not needed for server-only Rust work)."
-    echo "         Clone sibling repo: git clone https://github.com/Loci2D/sdk-love2d.git \"$ROOT_DIR/../sdk-love2d\""
-    echo "         Or extract a release bundle from https://github.com/Loci2D/sdk-love2d/releases into 'examples/love2d/loci2d/'."
+    echo "         Option 1 (Release bundle): extract loci2d-sdk-love2d.zip into 'examples/love2d/' (creates 'examples/love2d/loci2d/')."
+    echo "         Option 2 (Sibling clone): git clone https://github.com/Loci2D/sdk-love2d.git \"$ROOT_DIR/../sdk-love2d\""
+elif ! has_pb_native "$SDK_DIR"; then
+    echo "WARNING ($SDK_DIR found, but native lua-protobuf binary lib/$PB_LIB is missing)"
+    echo "      -> Clean git clones include C source (lib/src/pb.c) without pre-compiled binaries."
+    echo "         Option 1: Extract loci2d-sdk-love2d.zip (pre-built binaries included) into 'examples/love2d/'."
+    echo "         Option 2 (Linux): gcc -O2 -shared -fPIC -I\"$SDK_DIR/lib/src/include\" \"$SDK_DIR/lib/src/pb.c\" -o \"$SDK_DIR/lib/pb.so\""
+    echo "         Option 2 (macOS): clang -O2 -bundle -undefined dynamic_lookup -I\"$SDK_DIR/lib/src/include\" \"$SDK_DIR/lib/src/pb.c\" -o \"$SDK_DIR/lib/pb.dylib\""
+else
+    echo "OK ($SDK_DIR)"
 fi
 
 echo ""
