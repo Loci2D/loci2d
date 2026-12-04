@@ -231,6 +231,16 @@ cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --sp
 cargo run --bin loci2d -- --replay match_01.loci --export-csv match_01.csv
 ```
 
+### Verificação E2E e Cross-Architecture de Replays
+
+Para testar o binário `loci2d` de ponta a ponta (iniciando o servidor com `--record`, scripts VFS multi-arquivo, clientes UDP reais, encerramento gracioso e `--replay --verify` a partir do payload VFS embutido):
+
+```bash
+cargo test --test cli_e2e_replay_test
+```
+
+Também é possível exportar o arquivo `.loci` gerado para validá-lo em outra arquitetura de CPU (`LOCI_E2E_ARTIFACT_OUT=match.loci cargo test --test cli_e2e_replay_test`); o GitHub Actions executa a verificação bidirecional `x86_64` ↔ `arm64` automaticamente em [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
 ---
 
 ## Configuração do Servidor & Opções de CLI

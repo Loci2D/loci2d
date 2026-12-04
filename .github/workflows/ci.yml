@@ -28,7 +28,22 @@ jobs:
     - name: Build
       run: cargo build --verbose
     - name: Run All Tests (includes determinism + iterator safety)
+      env:
+        LOCI_E2E_ARTIFACT_OUT: ${{ github.workspace }}/e2e_x86_64.loci
       run: cargo test --verbose
+    - name: Stage x86_64 E2E replay & binary artifact
+      run: |
+        test -s e2e_x86_64.loci
+        test -x target/debug/loci2d
+        mkdir -p ci_artifacts
+        cp e2e_x86_64.loci ci_artifacts/e2e_x86_64.loci
+        cp target/debug/loci2d ci_artifacts/loci2d
+    - name: Upload x86_64 E2E replay & binary
+      uses: actions/upload-artifact@v4
+      with:
+        name: e2e-replay-x86_64
+        path: ci_artifacts/
+        retention-days: 1
       
   test_arm64:
     runs-on: ubuntu-24.04-arm
@@ -49,4 +64,57 @@ jobs:
     - name: Build
       run: cargo build --verbose
     - name: Run All Tests (includes determinism + iterator safety)
+      env:
+        LOCI_E2E_ARTIFACT_OUT: ${{ github.workspace }}/e2e_arm64.loci
       run: cargo test --verbose
+    - name: Stage arm64 E2E replay & binary artifact
+      run: |
+        test -s e2e_arm64.loci
+        test -x target/debug/loci2d
+        mkdir -p ci_artifacts
+        cp e2e_arm64.loci ci_artifacts/e2e_arm64.loci
+        cp target/debug/loci2d ci_artifacts/loci2d
+    - name: Upload arm64 E2E replay & binary
+      uses: actions/upload-artifact@v4
+      with:
+        name: e2e-replay-arm64
+        path: ci_artifacts/
+        retention-days: 1
+
+  verify_x86_64_on_arm64:
+    needs: [test_x86_64, test_arm64]
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - name: Download x86_64 replay artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: e2e-replay-x86_64
+        path: x86_64
+    - name: Download arm64 loci2d binary
+      uses: actions/download-artifact@v4
+      with:
+        name: e2e-replay-arm64
+        path: arm64
+    - name: Verify x86_64 .loci replay on ARM64
+      run: |
+        chmod +x arm64/loci2d
+        ./arm64/loci2d --replay x86_64/e2e_x86_64.loci --verify
+
+  verify_arm64_on_x86_64:
+    needs: [test_x86_64, test_arm64]
+    runs-on: ubuntu-latest
+    steps:
+    - name: Download arm64 replay artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: e2e-replay-arm64
+        path: arm64
+    - name: Download x86_64 loci2d binary
+      uses: actions/download-artifact@v4
+      with:
+        name: e2e-replay-x86_64
+        path: x86_64
+    - name: Verify ARM64 .loci replay on x86_64
+      run: |
+        chmod +x x86_64/loci2d
+        ./x86_64/loci2d --replay arm64/e2e_arm64.loci --verify

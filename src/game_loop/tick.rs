@@ -24,7 +24,7 @@ impl GameLoop {
     pub fn new(tick_rate: u32) -> Self {
         Self {
             tick_rate,
-            running: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(AtomicBool::new(true)),
             recorder: None,
             record_path: None,
             csv_writer: None,
@@ -79,7 +79,6 @@ impl GameLoop {
         intent_rx: mpsc::Receiver<InboundClientPacket>,
         socket: Arc<UdpSocket>,
     ) {
-        self.running.store(true, Ordering::Relaxed);
         let tick_duration = Duration::from_secs_f64(1.0 / self.tick_rate as f64);
         let max_accumulator = tick_duration * 5; // Spiral-of-death protection clamp
         let mut accumulator = Duration::ZERO;
