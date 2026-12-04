@@ -702,3 +702,152 @@ fn test_projectiles_ccd_and_ricochet_replay_determinism() {
     assert_eq!(report.total_ticks, total_ticks);
     assert_eq!(report.verified_checkpoints, 4);
 }
+
+#[test]
+fn test_runtime_collider_radius_replay_determinism() {
+    use loci2d::network::ActionIntent;
+    use std::process::Command;
+
+    let tick_rate = 30u32;
+    let total_ticks = 40u64;
+    let checkpoint_interval = 10u64;
+
+    let script = r#"
+        function on_init()
+            Loci.Commands.set_map_bounds({ x = -30, y = -30 }, { x = 30, y = 30 })
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "wall",
+                position = { x = 18, y = 0 },
+                width = 4,
+                height = 20,
+                collision_type = "solid"
+            })
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "pillar",
+                shape = "circle",
+                position = { x = 0, y = 18 },
+                radius = 2.0,
+                collision_type = "solid"
+            })
+        end
+
+        function on_player_join(entity_id)
+            Loci.Commands.set_collider_radius(entity_id, 3.5)
+        end
+
+        function on_move_intent(entity_id, dx, dy)
+            Loci.Commands.set_velocity(entity_id, { x = dx, y = dy })
+        end
+
+        function on_action(entity_id, ability_id, dir_x, dir_y)
+            Loci.Commands.set_collider_radius(entity_id, 4.5)
+            Loci.Commands.spawn_entity({
+                blueprint = "bolt",
+                entity_type = "Projectile",
+                position = { x = -15, y = 0 },
+                velocity = { x = 35, y = 0 },
+                radius = 1.0,
+                lifetime_ticks = 10
+            })
+        end
+
+        function on_collision(id_a, id_b)
+            local a = Loci.get_entity(id_a)
+            local b = Loci.get_entity(id_b)
+            if a and a.entity_type == "Projectile" then
+                Loci.Commands.destroy_entity(id_a)
+            elseif b and b.entity_type == "Projectile" then
+                Loci.Commands.destroy_entity(id_b)
+            end
+        end
+    "#;
+
+    let mut author_instance = Instance::new(1, tick_rate, 60, 42);
+    author_instance.load_script(script).unwrap();
+
+    let mut recorder = ReplayRecorder::new(
+        1,
+        tick_rate,
+        42,
+        "collider_radius_arena".to_string(),
+        checkpoint_interval,
+        author_instance.script_hash.clone(),
+        author_instance.script_payload.clone(),
+    );
+
+    let addr = "127.0.0.1:16003".parse().unwrap();
+
+    for tick in 1..=total_ticks {
+        let mut tick_entries = Vec::new();
+        if tick == 1 {
+            let join = ClientIntent {
+                intent: Some(client_intent::Intent::Join(JoinIntent {
+                    player_name: "Juggernaut".to_string(),
+                    schema_version: 1,
+                    session_token: String::new(),
+                })),
+            };
+            if let loci2d::world::instance::ApplyIntentResult::Ok(Some(entry)) =
+                author_instance.apply_intent(addr, join)
+            {
+                tick_entries.push(entry);
+            }
+        } else if tick == 5 {
+            let mv = ClientIntent {
+                intent: Some(client_intent::Intent::Move(MoveIntent {
+                    direction: Some(DeterministicVector2::from_f32(3.0, 0.0).to_proto()),
+                })),
+            };
+            if let loci2d::world::instance::ApplyIntentResult::Ok(Some(entry)) =
+                author_instance.apply_intent(addr, mv)
+            {
+                tick_entries.push(entry);
+            }
+        } else if tick == 20 {
+            let act = ClientIntent {
+                intent: Some(client_intent::Intent::Action(ActionIntent {
+                    ability_id: 1,
+                    target_direction: None,
+                })),
+            };
+            if let loci2d::world::instance::ApplyIntentResult::Ok(Some(entry)) =
+                author_instance.apply_intent(addr, act)
+            {
+                tick_entries.push(entry);
+            }
+        }
+
+        recorder.record_tick(tick, tick_entries);
+        author_instance.tick(tick).unwrap();
+        recorder.maybe_record_checkpoint(tick, &author_instance);
+    }
+
+    assert_eq!(recorder.checkpoint_count(), 4);
+
+    let bytes = recorder.to_bytes().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let replay_path = temp_dir.path().join("collider_radius_match.loci");
+    std::fs::write(&replay_path, &bytes).unwrap();
+
+    let mut player = ReplayPlayer::load_from_file(&replay_path).unwrap();
+    let mut verify_instance = Instance::new(1, tick_rate, 60, 42);
+    verify_instance.load_script(script).unwrap();
+
+    let report = player
+        .verify_determinism_with_instance(&mut verify_instance)
+        .expect("Replay with runtime collider radius changes must verify cleanly");
+    assert_eq!(report.total_ticks, total_ticks);
+    assert_eq!(report.verified_checkpoints, 4);
+
+    // End-to-end CLI --verify check
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+    let output = Command::new(bin)
+        .args(["--replay", replay_path.to_str().unwrap(), "--verify"])
+        .output()
+        .expect("Failed to execute loci2d --verify");
+    assert!(
+        output.status.success(),
+        "loci2d --verify failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

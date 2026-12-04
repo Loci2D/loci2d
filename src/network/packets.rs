@@ -134,6 +134,7 @@ mod tests {
                         }),
                         entity_type: EntityType::Player as i32,
                         properties: vec![],
+                        radius_bits: (2.5f32 * 65536.0) as i32,
                     },
                     EntityState {
                         id: 2,
@@ -148,6 +149,7 @@ mod tests {
                         }),
                         entity_type: EntityType::Npc as i32,
                         properties: vec![],
+                        radius_bits: 0,
                     },
                 ],
                 actions: vec![ActionBroadcast {
@@ -210,6 +212,7 @@ mod tests {
                 assert_eq!(e1.id, 1);
                 assert_eq!(e1.name, "Arthur");
                 assert_eq!(e1.entity_type, EntityType::Player as i32);
+                assert_eq!(e1.radius_bits, (2.5f32 * 65536.0) as i32);
                 let pos1 = e1.position.as_ref().unwrap();
                 assert_eq!(pos1.x_bits, (10.5f32 * 65536.0) as i32);
                 assert_eq!(pos1.y_bits, (-20.0f32 * 65536.0) as i32);
@@ -218,6 +221,7 @@ mod tests {
                 assert_eq!(e2.id, 2);
                 assert_eq!(e2.name, "Goblin");
                 assert_eq!(e2.entity_type, EntityType::Npc as i32);
+                assert_eq!(e2.radius_bits, 0);
             }
             _ => panic!("Expected WorldState payload"),
         }

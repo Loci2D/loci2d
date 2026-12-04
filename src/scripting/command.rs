@@ -42,6 +42,10 @@ pub enum Command {
         entity_id: u64,
         speed: I16F16,
     },
+    SetColliderRadius {
+        entity_id: u64,
+        radius: I16F16,
+    },
     SetNavigationTarget {
         entity_id: u64,
         target: DeterministicVector2,
@@ -251,6 +255,43 @@ impl CommandBuffer {
                         && let Some(ref mut nav) = entity.navigation {
                             nav.move_speed = speed;
                         }
+                }
+                Command::SetColliderRadius { entity_id, radius } => {
+                    if radius <= I16F16::ZERO {
+                        if instance.logging_enabled {
+                            crate::log_warn!(
+                                "CommandBuffer",
+                                "Ignoring SetColliderRadius for entity {} with non-positive radius {}",
+                                entity_id,
+                                radius.to_num::<f64>()
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(entity) = instance.entities.get_mut(&entity_id) {
+                        if !matches!(entity.collider, Some(ColliderShape::Circle(_))) {
+                            if instance.logging_enabled {
+                                crate::log_warn!(
+                                    "CommandBuffer",
+                                    "Ignoring SetColliderRadius for entity {} without a circle collider",
+                                    entity_id
+                                );
+                            }
+                            continue;
+                        }
+                        entity.position = instance.map_bounds.clamp_circle(entity.position, radius);
+                        entity.set_circle_collider(radius);
+                        if instance.logging_enabled {
+                            crate::log_debug!(
+                                "CommandBuffer",
+                                "SetColliderRadius entity={} radius={} pos=({}, {})",
+                                entity_id,
+                                radius.to_num::<f64>(),
+                                entity.position.x.to_num::<f64>(),
+                                entity.position.y.to_num::<f64>()
+                            );
+                        }
+                    }
                 }
                 Command::SetEntityProperty {
                     entity_id,

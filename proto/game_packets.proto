@@ -79,6 +79,7 @@ message EntityState {
   Vector2 velocity = 4;
   EntityType entity_type = 5;
   repeated Property properties = 6;
+  sint32 radius_bits = 7; // I16F16 raw bits for circle collider radius (0 = unset / legacy server)
 }
 
 enum MatchLifecycleState {
