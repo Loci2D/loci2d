@@ -2,9 +2,10 @@
 
 use super::csv::{CsvExportReport, CsvTelemetryWriter};
 use super::hash::compute_canonical_state_hash;
+use crate::network::InboundClientPacket;
 use crate::network::packets::{
-    ClientIntent, ReplayCheckpoint, ReplayFile, ReplayHeader, ReplayTickFrame, ServerPacket,
-    client_intent, server_packet,
+    ReplayCheckpoint, ReplayFile, ReplayHeader, ReplayTickFrame, ServerPacket, client_intent,
+    server_packet,
 };
 use crate::world::instance::Instance;
 use prost::Message;
@@ -278,7 +279,7 @@ impl ReplayPlayer {
     pub fn broadcast_live(
         &mut self,
         socket: Arc<UdpSocket>,
-        intent_rx: mpsc::Receiver<(SocketAddr, ClientIntent)>,
+        intent_rx: mpsc::Receiver<InboundClientPacket>,
         speed: f32,
         max_spectators: usize,
         running: Arc<AtomicBool>,
@@ -359,7 +360,9 @@ impl ReplayPlayer {
 
             while accumulator >= tick_duration && tick_count <= end_tick {
                 // 1. Drain incoming spectator intents & register/refresh spectator sessions
-                while let Ok((addr, intent)) = intent_rx.try_recv() {
+                while let Ok(pkt) = intent_rx.try_recv() {
+                    let addr = pkt.addr;
+                    let intent = pkt.intent;
                     let now = Instant::now();
                     if spectators.contains_key(&addr) {
                         spectators.insert(addr, now);

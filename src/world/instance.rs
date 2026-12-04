@@ -306,6 +306,17 @@ impl Instance {
         addr: SocketAddr,
         intent: ClientIntent,
     ) -> ApplyIntentResult {
+        self.apply_intent_with_seq(addr, 0, intent)
+    }
+
+    /// Handles an incoming client intent paired with its originating UDP `sequence_id`,
+    /// echoing that `sequence_id` on any generated `ServerResponse` (Issue #15).
+    pub fn apply_intent_with_seq(
+        &mut self,
+        addr: SocketAddr,
+        sequence_id: u64,
+        intent: ClientIntent,
+    ) -> ApplyIntentResult {
         let inner_intent = match intent.intent.as_ref() {
             Some(i) => i,
             None => return ApplyIntentResult::Ok(None),
@@ -372,7 +383,7 @@ impl Instance {
                     self.pending_responses.push((
                         addr,
                         ServerResponse {
-                            sequence_id: 0,
+                            sequence_id,
                             status: if res.is_resume() {
                                 "resumed".to_string()
                             } else {
@@ -1456,5 +1467,46 @@ mod tests {
 
         let res_ping = instance.apply_intent(addr, ping_intent);
         assert!(matches!(res_ping, ApplyIntentResult::Ok(None)));
+    }
+
+    #[test]
+    fn test_apply_intent_with_seq_sets_join_and_resume_response_sequence_id() {
+        let mut instance = Instance::new(1, 30, 10, 42).with_grace_period_secs(30);
+        let addr1: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        let join_pkt = ClientIntent {
+            intent: Some(client_intent::Intent::Join(JoinIntent {
+                player_name: "Alice".to_string(),
+                schema_version: SCHEMA_VERSION,
+                session_token: String::new(),
+            })),
+        };
+        let res = instance.apply_intent_with_seq(addr1, 42, join_pkt);
+        assert!(matches!(res, ApplyIntentResult::Ok(Some(_))));
+
+        let responses = instance.drain_pending_responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].0, addr1);
+        assert_eq!(responses[0].1.sequence_id, 42);
+        assert_eq!(responses[0].1.status, "joined");
+        let token = responses[0].1.session_token.clone();
+        assert!(!token.is_empty());
+
+        let resume_pkt = ClientIntent {
+            intent: Some(client_intent::Intent::Join(JoinIntent {
+                player_name: "Alice".to_string(),
+                schema_version: SCHEMA_VERSION,
+                session_token: token,
+            })),
+        };
+        let resume_res = instance.apply_intent_with_seq(addr2, 99, resume_pkt);
+        assert!(matches!(resume_res, ApplyIntentResult::Ok(Some(_))));
+
+        let resume_responses = instance.drain_pending_responses();
+        assert_eq!(resume_responses.len(), 1);
+        assert_eq!(resume_responses[0].0, addr2);
+        assert_eq!(resume_responses[0].1.sequence_id, 99);
+        assert_eq!(resume_responses[0].1.status, "resumed");
     }
 }
