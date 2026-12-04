@@ -63,10 +63,10 @@ flowchart LR
      - `modules/movement.lua`
      - `modules/combat.lua`
    - Exercise sandboxed `require("modules.movement")` / `require("modules.combat")`, static obstacle spawning, player movement, projectile spawning/CCD, and custom properties.
-   - Pass `--scripts-dir <tmp>/scripts --map e2e_vfs_arena --record <tmp>/match.loci --checkpoint-interval 10`.
+   - Pass `--scripts-dir <tmp>/scripts --map e2e_vfs_arena --record <tmp>/match.loci --checkpoint-interval 20`.
 4. **Real Multi-Client UDP Lifecycle:**
    - Bind 2 real `UdpSocket` clients (`Alice`, `Bob`).
-   - Send `JoinIntent` (awaiting `"joined"` `ServerResponse`), `MoveIntent`, `ActionIntent` (spawning projectiles/combat state), and `DisconnectIntent` across at least 2 checkpoint intervals (`>= 25` ticks).
+   - Send `JoinIntent` (awaiting `"joined"` `ServerResponse`), `MoveIntent`, `ActionIntent` (spawning projectiles/combat state) until `>= 41` ticks (2 checkpoints), then send `DisconnectIntent` before the next checkpoint (`tick 60`) and assert the flushed replay contains the post-checkpoint `DisconnectIntent`.
 5. **Graceful Shutdown & Flush Coverage:**
    - **Cross-platform (`stop` command):** Write `"stop\n"` to child `stdin` (`spawn_console_listener` in `src/main.rs:93-121`), assert exit code `0`, and verify `<tmp>/match.loci` exists and is non-empty.
    - **Unix signal (`#[cfg(unix)]`, `SIGINT`):** Send `SIGINT` to the child PID (`ctrlc` handler in `src/main.rs:506-512`), assert exit code `0`, and verify the `.loci` file finalizes cleanly.

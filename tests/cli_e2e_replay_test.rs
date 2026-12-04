@@ -152,7 +152,7 @@ fn spawn_recording_server(scripts_dir: &Path, replay_path: &Path, seed: u64) -> 
         "--record",
         replay_path.to_str().unwrap(),
         "--checkpoint-interval",
-        "10",
+        "20",
         "--seed",
         &seed.to_string(),
     ])
@@ -348,7 +348,7 @@ fn run_two_client_session(server_addr: SocketAddr) {
         .send_to(&action_alice.encode_to_vec(), server_addr)
         .expect("send Alice action");
 
-    let ws_25 = wait_for_tick(&sock_alice, 25, Duration::from_secs(10));
+    let _ = wait_for_tick(&sock_alice, 41, Duration::from_secs(10));
 
     let dc_bob = GamePacket {
         sequence_id: 3,
@@ -363,7 +363,26 @@ fn run_two_client_session(server_addr: SocketAddr) {
         .send_to(&dc_bob.encode_to_vec(), server_addr)
         .expect("send Bob disconnect");
 
-    let _ = wait_for_tick(&sock_alice, ws_25.tick + 5, Duration::from_secs(10));
+    let dc_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < dc_deadline,
+            "Timed out waiting for Bob's disconnect to be reflected in WorldState"
+        );
+        if let Some(ServerPacket {
+            payload: Some(server_packet::Payload::WorldState(ws)),
+            ..
+        }) = recv_server_packet(&sock_alice, Duration::from_millis(50))
+            && ws.entities.iter().all(|e| e.name != "Bob")
+        {
+            assert!(
+                ws.tick < 60,
+                "Expected Bob disconnect before next checkpoint at tick 60, saw tick {}",
+                ws.tick
+            );
+            break;
+        }
+    }
 }
 
 fn wait_for_exit(proc: &mut ServerProcess, timeout: Duration) -> std::process::ExitStatus {
@@ -397,6 +416,8 @@ fn wait_for_exit(proc: &mut ServerProcess, timeout: Duration) -> std::process::E
 fn verify_embedded_replay_cli(replay_path: &Path) {
     let bin = env!("CARGO_BIN_EXE_loci2d");
     let output = Command::new(bin)
+        .env("LOCI_LOG", "info")
+        .env_remove("RUST_LOG")
         .env_remove("SCRIPT_PATH")
         .args(["--replay", replay_path.to_str().unwrap(), "--verify"])
         .output()
@@ -416,6 +437,52 @@ fn verify_embedded_replay_cli(replay_path: &Path) {
         stdout.contains("✅"),
         "Expected verification success marker in stdout, got:\n{stdout}"
     );
+}
+
+fn assert_recorded_replay_flushed_post_checkpoint(replay_path: &Path) -> ReplayPlayer {
+    let player = ReplayPlayer::load_from_file(replay_path).expect("load recorded replay");
+    assert_eq!(player.header().map_name, "e2e_vfs_arena");
+    assert!(
+        player.frames().len() >= 4,
+        "expected >= 4 recorded frames, got {}",
+        player.frames().len()
+    );
+    assert!(
+        player.checkpoints().len() >= 2,
+        "expected >= 2 recorded checkpoints, got {}",
+        player.checkpoints().len()
+    );
+
+    let last_checkpoint_tick = player
+        .checkpoints()
+        .iter()
+        .map(|c| c.tick)
+        .max()
+        .expect("at least one checkpoint");
+
+    let disconnect_tick = player
+        .frames()
+        .iter()
+        .find_map(|frame| {
+            frame.entries.iter().find_map(|entry| {
+                if let Some(ClientIntent {
+                    intent: Some(client_intent::Intent::Disconnect(dc)),
+                }) = &entry.intent
+                    && dc.reason == "match_finished"
+                {
+                    return Some(frame.tick);
+                }
+                None
+            })
+        })
+        .expect("finalized replay must contain Bob's post-checkpoint DisconnectIntent");
+
+    assert!(
+        disconnect_tick > last_checkpoint_tick,
+        "expected DisconnectIntent at tick {disconnect_tick} > last checkpoint tick {last_checkpoint_tick} to prove shutdown flush"
+    );
+
+    player
 }
 
 #[test]
@@ -438,18 +505,7 @@ fn test_cli_e2e_record_stop_and_verify_vfs() {
     assert!(status.success(), "server did not exit cleanly on 'stop'");
     assert!(replay_path.exists(), "recorded .loci file must exist");
 
-    let player = ReplayPlayer::load_from_file(&replay_path).expect("load recorded replay");
-    assert_eq!(player.header().map_name, "e2e_vfs_arena");
-    assert!(
-        player.frames().len() >= 4,
-        "expected >= 4 recorded frames, got {}",
-        player.frames().len()
-    );
-    assert!(
-        player.checkpoints().len() >= 2,
-        "expected >= 2 recorded checkpoints, got {}",
-        player.checkpoints().len()
-    );
+    let player = assert_recorded_replay_flushed_post_checkpoint(&replay_path);
 
     let vfs: BTreeMap<String, String> =
         serde_json::from_str(&player.header().script_payload).expect("parse VFS JSON payload");
@@ -494,6 +550,8 @@ fn test_cli_e2e_record_sigint_and_verify() {
     let status = wait_for_exit(&mut proc, Duration::from_secs(10));
     assert!(status.success(), "server did not exit cleanly on SIGINT");
     assert!(replay_path.exists(), "recorded .loci file must exist");
+
+    let _ = assert_recorded_replay_flushed_post_checkpoint(&replay_path);
 
     std::fs::remove_dir_all(&scripts_dir).expect("remove temporary scripts dir");
     verify_embedded_replay_cli(&replay_path);
