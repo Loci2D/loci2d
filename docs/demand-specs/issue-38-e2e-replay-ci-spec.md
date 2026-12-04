@@ -1,14 +1,14 @@
 # Demand Spec: [Testing/CI] End-to-End (E2E) Test Suite and Cross-Architecture Validation for the Replay System (`.loci`)
 
 **Issue:** [`Loci2D/loci2d#38`](https://github.com/Loci2D/loci2d/issues/38)  
-**Status:** Ready to Implement  
+**Status:** Implemented  
 **Reference ADRs:** [ADR-0006](../adr/en/0006-two-thread-network-gameloop-separation.md) · [ADR-0007](../adr/en/0007-deterministic-simulation-and-fixed-point.md) · [ADR-0010](../adr/en/0010-event-sourced-replay-format.md) · [ADR-0015](../adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md) · [ADR-0021](../adr/en/0021-physical-projectiles-ccd-and-sensor-collisions.md)
 
 ---
 
 ## 1. Overview & Current Gaps
 
-Currently, `loci2d` verifies replay determinism via in-memory integration tests (`tests/recording_integration_test.rs`, `tests/replay_determinism_test.rs`) and a standalone benchmark (`src/bin/benchmark.rs`). Meanwhile, `.github/workflows/ci.yml` executes `cargo test` independently on `ubuntu-latest` (`x86_64`) and `macos-latest` (`arm64`).
+Currently, `loci2d` verifies replay determinism via in-memory integration tests (`tests/recording_integration_test.rs`, `tests/replay_determinism_test.rs`) and a standalone benchmark (`src/bin/benchmark.rs`). Meanwhile, `.github/workflows/ci.yml` executes `cargo test` independently on `ubuntu-latest` (`x86_64`) and `ubuntu-24.04-arm` (`arm64`).
 
 Two validation gaps remain before Phase 6.5 sign-off:
 
@@ -25,17 +25,17 @@ Two validation gaps remain before Phase 6.5 sign-off:
 flowchart LR
     subgraph BuildTest ["Parallel Build & Test Jobs"]
         X64["test_x86_64 (ubuntu-latest): cargo test + E2E .loci"]
-        ARM["test_arm64 (macos-latest): cargo test + E2E .loci"]
+        ARM["test_arm64 (ubuntu-24.04-arm): cargo test + E2E .loci"]
     end
 
     subgraph Artifacts ["CI Artifacts"]
         A1["replay-x86_64 (e2e_x86_64.loci + loci2d linux)"]
-        A2["replay-arm64 (e2e_arm64.loci + loci2d macos)"]
+        A2["replay-arm64 (e2e_arm64.loci + loci2d arm64)"]
     end
 
     subgraph CrossVerify ["Fast Cross-Arch Verification (< 10s, No Recompile)"]
-        V1["verify_x86_64_replay_on_arm64 (macos-latest): ./loci2d --replay e2e_x86_64.loci --verify"]
-        V2["verify_arm64_replay_on_x86_64 (ubuntu-latest): ./loci2d --replay e2e_arm64.loci --verify"]
+        V1["verify_x86_64_on_arm64 (ubuntu-24.04-arm): ./loci2d --replay e2e_x86_64.loci --verify"]
+        V2["verify_arm64_on_x86_64 (ubuntu-latest): ./loci2d --replay e2e_arm64.loci --verify"]
     end
 
     X64 --> A1
@@ -77,13 +77,13 @@ flowchart LR
 
 ### 3.2 Bidirectional Cross-Architecture CI Workflow (`.github/workflows/ci.yml`)
 
-1. Keep `test_x86_64` (`ubuntu-latest`) and `test_arm64` (`macos-latest`) running in parallel, setting `LOCI_E2E_ARTIFACT_OUT` during `cargo test`.
+1. Keep `test_x86_64` (`ubuntu-latest`) and `test_arm64` (`ubuntu-24.04-arm`) running in parallel, setting `LOCI_E2E_ARTIFACT_OUT` during `cargo test`.
 2. Upload artifacts from each build/test job:
-   - `replay-x86_64`: `e2e_x86_64.loci` and `target/debug/loci2d`
-   - `replay-arm64`: `e2e_arm64.loci` and `target/debug/loci2d`
+   - `e2e-replay-x86_64`: `e2e_x86_64.loci` and `target/debug/loci2d`
+   - `e2e-replay-arm64`: `e2e_arm64.loci` and `target/debug/loci2d`
 3. Add two lightweight verification jobs (`needs: [test_x86_64, test_arm64]`):
-   - `verify_x86_64_replay_on_arm64` (`runs-on: macos-latest`): downloads `replay-x86_64` (for `.loci`) and `replay-arm64` (for `loci2d` binary), `chmod +x`, and runs `./loci2d --replay e2e_x86_64.loci --verify`.
-   - `verify_arm64_replay_on_x86_64` (`runs-on: ubuntu-latest`): downloads `replay-arm64` (for `.loci`) and `replay-x86_64` (for `loci2d` binary), `chmod +x`, and runs `./loci2d --replay e2e_arm64.loci --verify`.
+   - `verify_x86_64_on_arm64` (`runs-on: ubuntu-24.04-arm`): downloads `e2e-replay-x86_64` (for `.loci`) and `e2e-replay-arm64` (for `loci2d` binary), `chmod +x`, and runs `./arm64/loci2d --replay x86_64/e2e_x86_64.loci --verify`.
+   - `verify_arm64_on_x86_64` (`runs-on: ubuntu-latest`): downloads `e2e-replay-arm64` (for `.loci`) and `e2e-replay-x86_64` (for `loci2d` binary), `chmod +x`, and runs `./x86_64/loci2d --replay arm64/e2e_arm64.loci --verify`.
 
 ### 3.3 Documentation (`README.md` & `README.pt-BR.md`)
 
@@ -93,9 +93,9 @@ flowchart LR
 
 ## 4. Implementation Checklist
 
-- [ ] Add `tests/cli_e2e_replay_test.rs` covering `--record`, ephemeral `127.0.0.1:0`, multi-file VFS scripts, multi-client UDP intents, `stop` and `SIGINT` shutdowns, and `--replay --verify` without local script files.
-- [ ] Update `.github/workflows/ci.yml` to export `.loci` + binary artifacts and run bidirectional `x86_64` ↔ `arm64` verification jobs.
-- [ ] Document the E2E and cross-arch verification procedure in `README.md` and `README.pt-BR.md`.
+- [x] Add `tests/cli_e2e_replay_test.rs` covering `--record`, ephemeral `127.0.0.1:0`, multi-file VFS scripts, multi-client UDP intents, `stop` and `SIGINT` shutdowns, and `--replay --verify` without local script files.
+- [x] Update `.github/workflows/ci.yml` to export `.loci` + binary artifacts and run bidirectional `x86_64` ↔ `arm64` verification jobs.
+- [x] Document the E2E and cross-arch verification procedure in `README.md` and `README.pt-BR.md`.
 
 ---
 

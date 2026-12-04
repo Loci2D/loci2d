@@ -231,6 +231,16 @@ cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --sp
 cargo run --bin loci2d -- --replay match_01.loci --export-csv match_01.csv
 ```
 
+### E2E & Cross-Architecture Replay Verification
+
+To exercise the compiled `loci2d` CLI end-to-end (spawning the server with `--record`, multi-file VFS scripts, real UDP clients, graceful shutdown, and `--replay --verify` from the embedded VFS payload):
+
+```bash
+cargo test --test cli_e2e_replay_test
+```
+
+You can also export the generated `.loci` file to verify bit-exact determinism on another CPU architecture (`LOCI_E2E_ARTIFACT_OUT=match.loci cargo test --test cli_e2e_replay_test`); GitHub Actions runs bidirectional `x86_64` ↔ `arm64` replay verification automatically in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
 ---
 
 ## Server Configuration & CLI Options
