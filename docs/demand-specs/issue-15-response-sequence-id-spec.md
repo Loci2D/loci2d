@@ -1,7 +1,7 @@
 # Demand Spec: [CORE] Retain and Transmit Intent `sequence_id` in `ServerResponse` Packets
 
 **Issue:** [`Loci2D/loci2d#15`](https://github.com/Loci2D/loci2d/issues/15)  
-**Status:** Ready to Implement  
+**Status:** Implemented  
 **Reference ADRs:** [ADR-0004](../adr/en/0004-packet-serialization-format.md) · [ADR-0006](../adr/en/0006-two-thread-network-gameloop-separation.md) · [ADR-0010](../adr/en/0010-event-sourced-replay-format.md) · [ADR-0019](../adr/en/0019-authoritative-intent-rejection-feedback.md) · [ADR-0020](../adr/en/0020-client-sdks-decoupling-and-extraction.md)
 
 ---
@@ -113,12 +113,12 @@ Update existing `mpsc::channel()` + `run_server(...)` call sites in `src/main.rs
 
 ## 5. Implementation Checklist
 
-- [ ] Add `InboundClientPacket` in `src/network/server.rs` and re-export in `src/network/mod.rs`.
-- [ ] Update `run_server` to forward `packet.sequence_id`.
-- [ ] Add `Instance::apply_intent_with_seq` in `src/world/instance.rs` and delegate `apply_intent` to it.
-- [ ] Update `GameLoop::start` in `src/game_loop/tick.rs` to use `InboundClientPacket` and echo `pkt.sequence_id` on `Rejected` responses.
-- [ ] Update `ReplayPlayer::broadcast_live` in `src/replay/player.rs` to accept `mpsc::Receiver<InboundClientPacket>`.
-- [ ] Add unit and UDP integration tests.
+- [x] Add `InboundClientPacket` in `src/network/server.rs` and re-export in `src/network/mod.rs`.
+- [x] Update `run_server` to forward `packet.sequence_id`.
+- [x] Add `Instance::apply_intent_with_seq` in `src/world/instance.rs` and delegate `apply_intent` to it.
+- [x] Update `GameLoop::start` in `src/game_loop/tick.rs` to use `InboundClientPacket` and echo `pkt.sequence_id` on `Rejected` responses.
+- [x] Update `ReplayPlayer::broadcast_live` in `src/replay/player.rs` to accept `mpsc::Receiver<InboundClientPacket>`.
+- [x] Add unit and UDP integration tests.
 
 ---
 
