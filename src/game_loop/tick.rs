@@ -105,7 +105,15 @@ impl GameLoop {
                             }
                         }
                         crate::world::instance::ApplyIntentResult::Ok(None) => {}
-                        crate::world::instance::ApplyIntentResult::Rejected(reason) => {
+                        crate::world::instance::ApplyIntentResult::Rejected {
+                            reason,
+                            replay_entry,
+                        } => {
+                            if self.recorder.is_some()
+                                && let Some(entry) = replay_entry
+                            {
+                                tick_entries.push(entry);
+                            }
                             let response_packet = server_packet::Payload::Response(
                                 crate::network::packets::ServerResponse {
                                     sequence_id: pkt.sequence_id,
@@ -145,41 +153,57 @@ impl GameLoop {
                     break;
                 }
 
+                // 1.5. Sweep timeouts before simulation & recording so live and replay
+                // execute timeout disconnects and tick_running in identical order.
+                match instance.sweep_timeouts_for_loop() {
+                    Ok(timeout_entries) => {
+                        if self.recorder.is_some() {
+                            tick_entries.extend(timeout_entries);
+                        }
+                    }
+                    Err(e) => {
+                        crate::log_error!(
+                            "Server",
+                            "Script error during timeout sweep: {}; aborting instance",
+                            e
+                        );
+                        self.running.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                }
+
                 // 2. Record tick inputs if recording is enabled
                 if let Some(ref mut recorder) = self.recorder {
                     recorder.record_tick(tick_count, tick_entries);
                 }
 
-                // 3. Advance deterministic simulation physics & sweep timeouts
-                let timed_out = match instance.tick(tick_count) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        crate::log_error!(
-                            "Server",
-                            "Script error during tick: {}; aborting instance",
-                            e
-                        );
-                        self.running.store(false, Ordering::Relaxed);
-                        // Attempt to broadcast disconnect
-                        out_buf.clear();
-                        let packet = ServerPacket {
-                            sequence_id: tick_count,
-                            payload: Some(server_packet::Payload::Response(
-                                crate::network::packets::ServerResponse {
-                                    sequence_id: tick_count,
-                                    status: "Disconnect: Server Error".to_string(),
-                                    session_token: String::new(),
-                                },
-                            )),
-                        };
-                        if let Ok(()) = packet.encode(&mut out_buf) {
-                            for client_addr in instance.get_broadcast_addresses() {
-                                let _ = socket.send_to(&out_buf, client_addr);
-                            }
+                // 3. Advance deterministic simulation physics
+                if let Err(e) = instance.tick_without_timeouts(tick_count) {
+                    crate::log_error!(
+                        "Server",
+                        "Script error during tick: {}; aborting instance",
+                        e
+                    );
+                    self.running.store(false, Ordering::Relaxed);
+                    // Attempt to broadcast disconnect
+                    out_buf.clear();
+                    let packet = ServerPacket {
+                        sequence_id: tick_count,
+                        payload: Some(server_packet::Payload::Response(
+                            crate::network::packets::ServerResponse {
+                                sequence_id: tick_count,
+                                status: "Disconnect: Server Error".to_string(),
+                                session_token: String::new(),
+                            },
+                        )),
+                    };
+                    if let Ok(()) = packet.encode(&mut out_buf) {
+                        for client_addr in instance.get_broadcast_addresses() {
+                            let _ = socket.send_to(&out_buf, client_addr);
                         }
-                        break;
                     }
-                };
+                    break;
+                }
 
                 if let Some(ref mut csv) = self.csv_writer
                     && let Err(e) = csv.write_instance_tick(tick_count, &instance)
@@ -198,28 +222,6 @@ impl GameLoop {
                         );
                     }
                     self.running.store(false, Ordering::Relaxed);
-                }
-
-                // If any sessions timed out, record synthetic disconnects in the replay stream
-                if let Some(ref mut recorder) = self.recorder {
-                    for (entity_id, player_name) in timed_out {
-                        recorder.record_tick(
-                            tick_count,
-                            vec![crate::network::packets::ReplayIntentEntry {
-                                entity_id,
-                                player_name,
-                                intent: Some(crate::network::packets::ClientIntent {
-                                    intent: Some(
-                                        crate::network::packets::client_intent::Intent::Disconnect(
-                                            crate::network::packets::DisconnectIntent {
-                                                reason: "Inactivity timeout".to_string(),
-                                            },
-                                        ),
-                                    ),
-                                }),
-                            }],
-                        );
-                    }
                 }
 
                 // 4. Record state checkpoint if on checkpoint interval and auto-save incrementally

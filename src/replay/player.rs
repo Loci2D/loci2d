@@ -4,8 +4,8 @@ use super::csv::{CsvExportReport, CsvTelemetryWriter};
 use super::hash::compute_canonical_state_hash;
 use crate::network::InboundClientPacket;
 use crate::network::packets::{
-    ReplayCheckpoint, ReplayFile, ReplayHeader, ReplayTickFrame, ServerPacket, client_intent,
-    server_packet,
+    ReplayCheckpoint, ReplayFile, ReplayHeader, ReplayIntentEntry, ReplayTickFrame, ServerPacket,
+    client_intent, server_packet,
 };
 use crate::world::instance::Instance;
 use prost::Message;
@@ -139,8 +139,13 @@ impl ReplayPlayer {
             });
         }
 
-        let frames_by_tick: BTreeMap<u64, &ReplayTickFrame> =
-            self.replay.frames.iter().map(|f| (f.tick, f)).collect();
+        let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
+        for frame in &self.replay.frames {
+            entries_by_tick
+                .entry(frame.tick)
+                .or_default()
+                .extend(frame.entries.iter());
+        }
 
         let checkpoints_by_tick: BTreeMap<u64, &ReplayCheckpoint> = self
             .replay
@@ -149,7 +154,7 @@ impl ReplayPlayer {
             .map(|c| (c.tick, c))
             .collect();
 
-        let end_tick = frames_by_tick
+        let end_tick = entries_by_tick
             .keys()
             .next_back()
             .copied()
@@ -158,8 +163,8 @@ impl ReplayPlayer {
 
         for tick in 0..=end_tick {
             // 1. Apply recorded intents for this fixed tick
-            if let Some(frame) = frames_by_tick.get(&tick) {
-                for entry in &frame.entries {
+            if let Some(entries) = entries_by_tick.get(&tick) {
+                for entry in entries {
                     instance.apply_replay_entry(entry);
                 }
             }
@@ -237,9 +242,14 @@ impl ReplayPlayer {
             .into());
         }
 
-        let frames_by_tick: BTreeMap<u64, &ReplayTickFrame> =
-            self.replay.frames.iter().map(|f| (f.tick, f)).collect();
-        let end_tick = frames_by_tick
+        let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
+        for frame in &self.replay.frames {
+            entries_by_tick
+                .entry(frame.tick)
+                .or_default()
+                .extend(frame.entries.iter());
+        }
+        let end_tick = entries_by_tick
             .keys()
             .next_back()
             .copied()
@@ -255,8 +265,8 @@ impl ReplayPlayer {
 
         let mut csv = CsvTelemetryWriter::create(&output_path)?;
         for tick in 0..=end_tick {
-            if let Some(frame) = frames_by_tick.get(&tick) {
-                for entry in &frame.entries {
+            if let Some(entries) = entries_by_tick.get(&tick) {
+                for entry in entries {
                     instance.apply_replay_entry(entry);
                 }
             }
@@ -321,10 +331,15 @@ impl ReplayPlayer {
         let tick_duration = Duration::from_secs_f64(1.0 / base_tick_hz);
         let max_accumulator = tick_duration * 5;
 
-        let frames_by_tick: BTreeMap<u64, &ReplayTickFrame> =
-            self.replay.frames.iter().map(|f| (f.tick, f)).collect();
+        let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
+        for frame in &self.replay.frames {
+            entries_by_tick
+                .entry(frame.tick)
+                .or_default()
+                .extend(frame.entries.iter());
+        }
 
-        let end_tick = frames_by_tick.keys().next_back().copied().unwrap_or(0).max(
+        let end_tick = entries_by_tick.keys().next_back().copied().unwrap_or(0).max(
             self.replay
                 .checkpoints
                 .iter()
@@ -402,8 +417,8 @@ impl ReplayPlayer {
                 });
 
                 // 3. Apply recorded match intents for this fixed tick
-                if let Some(frame) = frames_by_tick.get(&tick_count) {
-                    for entry in &frame.entries {
+                if let Some(entries) = entries_by_tick.get(&tick_count) {
+                    for entry in entries {
                         instance.apply_replay_entry(entry);
                     }
                 }

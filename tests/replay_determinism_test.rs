@@ -851,3 +851,288 @@ fn test_runtime_collider_radius_replay_determinism() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn test_rejected_lua_intents_preserve_replay_determinism() {
+    use loci2d::network::packets::{ActionIntent, MoveIntent, ServerPacket, Vector2, server_packet};
+    use sha2::{Digest, Sha256};
+
+    let script = r#"
+        local intents = {}
+        local stunned = {}
+        local rejected_count = {}
+
+        function on_player_join(entity_id)
+            intents[entity_id] = { dx = 0, dy = 0 }
+            stunned[entity_id] = false
+            rejected_count[entity_id] = 0
+        end
+
+        function on_move_intent(entity_id, dx, dy)
+            if stunned[entity_id] then
+                -- Mutates Lua VM state before returning false (mirrors loci-arena stun guard)
+                intents[entity_id] = nil
+                rejected_count[entity_id] = (rejected_count[entity_id] or 0) + 1
+                return false, "Stunned"
+            end
+            intents[entity_id] = { dx = dx, dy = dy }
+            return true
+        end
+
+        function on_action(entity_id, ability_id, _ax, _ay)
+            if ability_id == 1 then
+                stunned[entity_id] = true
+                return true
+            elseif ability_id == 2 then
+                stunned[entity_id] = false
+                return true
+            elseif stunned[entity_id] then
+                rejected_count[entity_id] = (rejected_count[entity_id] or 0) + 1
+                return false, "Stunned"
+            end
+            return true
+        end
+
+        function on_tick(tick)
+            for id = 1, 4 do
+                local it = intents[id]
+                if it then
+                    Loci.Commands.set_velocity(id, { x = it.dx * 2, y = it.dy * 2 })
+                else
+                    local rc = rejected_count[id] or 0
+                    if rc > 0 then
+                        Loci.Commands.set_velocity(id, { x = 0, y = 0.25 * rc })
+                    end
+                end
+            end
+        end
+    "#;
+
+    let mut hasher = Sha256::new();
+    hasher.update(script.as_bytes());
+    let script_hash: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let replay_path = temp_dir.path().join("rejected_lua_intents.loci");
+    let replay_path_str = replay_path.to_str().unwrap().to_string();
+
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = socket.local_addr().unwrap();
+
+    let (intent_tx, intent_rx) = mpsc::channel();
+    let net_socket = Arc::clone(&socket);
+    thread::spawn(move || {
+        run_server(net_socket, intent_tx);
+    });
+
+    let loop_socket = Arc::clone(&socket);
+    let mut game_loop = GameLoop::new(30);
+    game_loop.enable_recording(
+        1,
+        42,
+        "stun_arena".to_string(),
+        5,
+        replay_path_str,
+        script_hash,
+        script.to_string(),
+    );
+    let running = game_loop.running_handle();
+
+    let script_clone = script.to_string();
+    let loop_handle = thread::spawn(move || {
+        let mut instance = Instance::new(1, 30, 60, 42);
+        instance.load_script(&script_clone).unwrap();
+        game_loop.start(instance, intent_rx, loop_socket);
+    });
+
+    let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client_sock
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+
+    let send_intent = |seq: u64, intent: client_intent::Intent| {
+        let pkt = GamePacket {
+            sequence_id: seq,
+            timestamp: 0,
+            intent: Some(ClientIntent {
+                intent: Some(intent),
+            }),
+        };
+        let mut buf = Vec::new();
+        pkt.encode(&mut buf).unwrap();
+        client_sock.send_to(&buf, server_addr).unwrap();
+    };
+
+    // 1. Join
+    send_intent(
+        1,
+        client_intent::Intent::Join(JoinIntent {
+            player_name: "Arya".to_string(),
+            schema_version: 1,
+            session_token: String::new(),
+        }),
+    );
+    thread::sleep(Duration::from_millis(50));
+
+    // 2. Walk +X
+    send_intent(
+        2,
+        client_intent::Intent::Move(MoveIntent {
+            direction: Some(Vector2 {
+                x_bits: 65536,
+                y_bits: 0,
+            }),
+        }),
+    );
+    thread::sleep(Duration::from_millis(80));
+
+    // 3. Stun self (ability 1) then send Move + Action that get rejected by Lua
+    send_intent(
+        3,
+        client_intent::Intent::Action(ActionIntent {
+            ability_id: 1,
+            target_direction: None,
+        }),
+    );
+    thread::sleep(Duration::from_millis(40));
+
+    send_intent(
+        4,
+        client_intent::Intent::Move(MoveIntent {
+            direction: Some(Vector2 {
+                x_bits: 65536,
+                y_bits: 0,
+            }),
+        }),
+    );
+    send_intent(
+        5,
+        client_intent::Intent::Action(ActionIntent {
+            ability_id: 3,
+            target_direction: None,
+        }),
+    );
+
+    // Verify client still receives rejected: Stunned responses
+    let mut saw_rejected = false;
+    let mut recv_buf = [0u8; 4096];
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
+        if let Ok((len, _)) = client_sock.recv_from(&mut recv_buf)
+            && let Ok(sp) = ServerPacket::decode(&recv_buf[..len])
+            && let Some(server_packet::Payload::Response(resp)) = sp.payload
+            && resp.status == "rejected: Stunned"
+        {
+            saw_rejected = true;
+            break;
+        }
+    }
+    assert!(saw_rejected, "Client must still receive 'rejected: Stunned' response");
+
+    thread::sleep(Duration::from_millis(150));
+    running.store(false, Ordering::Relaxed);
+    loop_handle.join().unwrap();
+
+    let mut player = ReplayPlayer::load_from_file(&replay_path).unwrap();
+    let mut verify_instance = Instance::new(1, 30, 60, 42);
+    verify_instance.load_script(script).unwrap();
+    let report = player
+        .verify_determinism_with_instance(&mut verify_instance)
+        .expect("Replay with Lua-rejected intents must verify with 0 desyncs");
+    assert!(report.verified_checkpoints >= 1);
+}
+
+#[test]
+fn test_same_tick_intents_and_timeout_merge_determinism() {
+    use loci2d::network::packets::{DisconnectIntent, MoveIntent, Vector2};
+
+    let script = r#"
+        local left = {}
+        function on_player_leave(entity_id)
+            left[entity_id] = true
+        end
+    "#;
+
+    let mut sim = Instance::new(1, 30, 60, 42);
+    sim.load_script(script).unwrap();
+
+    let mut recorder = ReplayRecorder::new(
+        1,
+        30,
+        42,
+        "test".to_string(),
+        5,
+        sim.script_hash.clone(),
+        sim.script_payload.clone(),
+    );
+    // Simulate two record_tick calls for the same tick (e.g. normal intents + timeout disconnect)
+    recorder.record_tick(
+        1,
+        vec![ReplayIntentEntry {
+            entity_id: 1,
+            player_name: "P1".to_string(),
+            intent: Some(ClientIntent {
+                intent: Some(client_intent::Intent::Join(JoinIntent {
+                    player_name: "P1".to_string(),
+                    schema_version: 1,
+                    session_token: String::new(),
+                })),
+            }),
+        }],
+    );
+    recorder.record_tick(
+        2,
+        vec![ReplayIntentEntry {
+            entity_id: 1,
+            player_name: String::new(),
+            intent: Some(ClientIntent {
+                intent: Some(client_intent::Intent::Move(MoveIntent {
+                    direction: Some(Vector2 {
+                        x_bits: 65536,
+                        y_bits: 0,
+                    }),
+                })),
+            }),
+        }],
+    );
+    recorder.record_tick(
+        2,
+        vec![ReplayIntentEntry {
+            entity_id: 1,
+            player_name: "P1".to_string(),
+            intent: Some(ClientIntent {
+                intent: Some(client_intent::Intent::Disconnect(DisconnectIntent {
+                    reason: "Inactivity timeout".to_string(),
+                })),
+            }),
+        }],
+    );
+
+    // Recorder must merge frames for tick 2 into a single frame with 2 entries
+    assert_eq!(recorder.frame_count(), 2);
+    assert_eq!(recorder.frames()[1].entries.len(), 2);
+
+    for t in 0..=5 {
+        for frame in recorder.frames().iter().filter(|f| f.tick == t) {
+            for entry in &frame.entries {
+                sim.apply_replay_entry(entry);
+            }
+        }
+        sim.tick_without_timeouts(t).unwrap();
+        recorder.maybe_record_checkpoint(t, &sim);
+    }
+    assert_eq!(sim.entities.len(), 0);
+
+    let bytes = recorder.to_bytes().unwrap();
+    let mut player = ReplayPlayer::from_bytes(&bytes).unwrap();
+    let mut verify_inst = Instance::new(1, 30, 60, 42);
+    verify_inst.load_script(script).unwrap();
+    let report = player
+        .verify_determinism_with_instance(&mut verify_inst)
+        .expect("Merged same-tick intents + timeout must verify with 0 desyncs");
+    assert_eq!(report.verified_checkpoints, 1);
+}
