@@ -175,7 +175,7 @@ cargo run --bin client
 ```
 
 ### 3. Client Commands
-- `join <name> [token]` — Send join handshake (or resume with a saved session token)
+- `join <name> [--token <tok>]` — Send join handshake (supports compound names like `join Ana Maria`, or resume with `--token`)
 - `resume` — Rejoin using the last player name and saved `session_token`
 - `move <dx> <dy>` — Send directional `MoveIntent` (e.g., `move 1.0 0.5`)
 - `moveto <x> <y>` — Send click-to-move `MoveToPositionIntent` (alias: `goto`)

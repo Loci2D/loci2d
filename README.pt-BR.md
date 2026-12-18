@@ -175,7 +175,7 @@ cargo run --bin client
 ```
 
 ### 3. Comandos do Cliente
-- `join <nome> [token]` — Envia handshake de entrada (ou retoma sessão com token)
+- `join <nome> [--token <tok>]` — Envia handshake de entrada (aceita nomes compostos como `join Ana Maria`, ou retoma sessão com `--token`)
 - `resume` — Retoma a sessão usando o último nome e `session_token` salvo
 - `move <dx> <dy>` — Envia intenção direcional `MoveIntent` (ex: `move 1.0 0.5`)
 - `moveto <x> <y>` — Envia intenção de navegação `MoveToPositionIntent` (alias: `goto`)

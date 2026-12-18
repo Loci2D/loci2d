@@ -29,6 +29,8 @@ end
 
 --- Called once per running simulation tick (tick starts at 0).
 function on_tick(tick)
+    -- Reset per-tick CommandBuffer overlay before healing and collision callbacks run
+    player.begin_batch()
     player.tick_healing(tick)
 end
 

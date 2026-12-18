@@ -49,8 +49,9 @@ Or using a standalone release binary:
 
 ### 3. Record & Verify Deterministic Replays
 ```bash
-# Record a match
-cargo run -- --script-path examples/lua-template/main.lua --record template.loci
+# Record a match (use a distinct --map name so --verify loads the embedded VFS)
+cargo run -- --script-path examples/lua-template/main.lua --map lua_template --record template.loci
+# Type 'stop' in the server terminal to finalize the replay cleanly
 
 # Verify determinism headlessly
 cargo run -- --replay template.loci --verify

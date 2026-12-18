@@ -2,12 +2,12 @@ use chrono::Local;
 use loci2d::network::{
     ActionIntent, ClientIntent, DisconnectIntent, EntityType, GamePacket, JoinIntent,
     MatchLifecycleState, MoveIntent, MoveToPositionIntent, ObstacleShape, PingIntent, ServerPacket,
-    Vector2, WorldState, client_intent, server_packet,
+    ServerResponse, Vector2, WorldState, client_intent, server_packet,
 };
 use loci2d::world::instance::SCHEMA_VERSION;
 use prost::Message;
 use std::io::{self, Write};
-use std::net::UdpSocket;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,6 +69,103 @@ fn parse_cli_args(args: &[String], env_server_addr: Option<String>) -> Result<Cl
     Ok(opts)
 }
 
+fn resolve_server_addr(raw: &str) -> Result<SocketAddr, String> {
+    let mut addrs = raw
+        .to_socket_addrs()
+        .map_err(|e| format!("Invalid server address '{}': {}", raw, e))?;
+    addrs
+        .find(|a| a.is_ipv4())
+        .or_else(|| raw.to_socket_addrs().ok().and_then(|mut it| it.next()))
+        .ok_or_else(|| format!("Could not resolve server address '{}'", raw))
+}
+
+fn parse_join_command(cmd: &str) -> Result<(String, String), String> {
+    let trimmed = cmd.trim();
+    let rest = if trimmed == "join" {
+        ""
+    } else if let Some(after) = trimmed.strip_prefix("join ") {
+        after.trim()
+    } else {
+        return Err("Usage: join <name> [--token <token>]".to_string());
+    };
+
+    if rest.is_empty() {
+        return Ok(("Player".to_string(), String::new()));
+    }
+
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if let Some(flag_idx) = tokens.iter().position(|&t| t == "--token") {
+        if flag_idx + 1 >= tokens.len() || flag_idx + 2 != tokens.len() {
+            return Err("Usage: join <name> [--token <token>]".to_string());
+        }
+        let name_part = tokens[..flag_idx].join(" ");
+        let player_name = if name_part.is_empty() {
+            "Player".to_string()
+        } else {
+            name_part
+        };
+        let session_token = tokens[flag_idx + 1].to_string();
+        return Ok((player_name, session_token));
+    }
+
+    Ok((tokens.join(" "), String::new()))
+}
+
+fn clear_session_state(is_connected: &AtomicBool, saved_session_token: &Mutex<Option<String>>) {
+    is_connected.store(false, Ordering::Relaxed);
+    *saved_session_token.lock().unwrap() = None;
+}
+
+fn format_server_response(resp: &ServerResponse) -> String {
+    let token_note = if resp.session_token.is_empty() {
+        String::new()
+    } else {
+        format!(", session_token={}", resp.session_token)
+    };
+
+    match resp.status.as_str() {
+        "resumed" => format!(
+            "[Server Response] Session RESUMED (sequence_id={}, status={}{})",
+            resp.sequence_id, resp.status, token_note
+        ),
+        "joined" => format!(
+            "[Server Response] New session JOINED (sequence_id={}, status={}{})",
+            resp.sequence_id, resp.status, token_note
+        ),
+        _ => format!(
+            "[Server Response] sequence_id={}, status={}{}",
+            resp.sequence_id, resp.status, token_note
+        ),
+    }
+}
+
+fn process_server_datagram(
+    src_addr: SocketAddr,
+    expected_server: SocketAddr,
+    data: &[u8],
+    latest_state: &Mutex<Option<WorldState>>,
+    saved_session_token: &Mutex<Option<String>>,
+) -> Option<ServerPacket> {
+    if src_addr != expected_server {
+        return None;
+    }
+
+    let server_packet = ServerPacket::decode(data).ok()?;
+    match &server_packet.payload {
+        Some(server_packet::Payload::WorldState(ws)) => {
+            *latest_state.lock().unwrap() = Some(ws.clone());
+        }
+        Some(server_packet::Payload::Response(resp)) => {
+            if !resp.session_token.is_empty() {
+                *saved_session_token.lock().unwrap() = Some(resp.session_token.clone());
+            }
+        }
+        None => {}
+    }
+
+    Some(server_packet)
+}
+
 fn print_cli_help() {
     println!("loci2d-client - Headless UDP/Protobuf CLI Client for loci2d\n");
     println!("USAGE:");
@@ -85,19 +182,19 @@ fn print_cli_help() {
 
 fn print_interactive_commands() {
     println!("Commands:");
-    println!("  join <name> [token]        Join server (or resume with session token)");
-    println!("  resume                     Rejoin using last player name and saved session token");
-    println!("  move <dx> <dy>             Send directional MoveIntent (e.g. move 1.0 0.0)");
-    println!("  moveto <x> <y>             Send click-to-move MoveToPositionIntent (alias: goto)");
-    println!("  action <id> [dx dy]        Cast ability with optional aim direction");
-    println!("  status                     Inspect latest WorldState (alias: state, entities)");
-    println!("  stream <on|off>            Toggle 1s snapshot streaming");
-    println!("  keepalive <on|off>         Toggle automatic 2s heartbeat pings");
-    println!("  spectate                   Switch to spectator mode (streaming + heartbeat)");
-    println!("  ping                       Send a single PingIntent");
-    println!("  leave [reason]             Send DisconnectIntent without exiting");
-    println!("  help                       Show this command list");
-    println!("  quit                       Disconnect cleanly and exit (alias: exit)");
+    println!("  join <name> [--token <tok>] Join server (supports compound names, e.g. join Ana Maria)");
+    println!("  resume                      Rejoin using last player name and saved session token");
+    println!("  move <dx> <dy>              Send directional MoveIntent (e.g. move 1.0 0.0)");
+    println!("  moveto <x> <y>              Send click-to-move MoveToPositionIntent (alias: goto)");
+    println!("  action <id> [dx dy]         Cast ability with optional aim direction");
+    println!("  status                      Inspect latest WorldState (alias: state, entities)");
+    println!("  stream <on|off>             Toggle 1s snapshot streaming");
+    println!("  keepalive <on|off>          Toggle automatic 2s heartbeat pings");
+    println!("  spectate                    Switch to spectator mode (streaming + heartbeat)");
+    println!("  ping                        Send a single PingIntent");
+    println!("  leave [reason]              Disconnect explicitly and clear resumable token");
+    println!("  help                        Show this command list");
+    println!("  quit                        Disconnect cleanly and exit (alias: exit)");
 }
 
 fn prompt_line() {
@@ -119,7 +216,7 @@ fn from_fixed_vec2(v: Option<&Vector2>) -> (f32, f32) {
 
 fn send_packet(
     socket: &UdpSocket,
-    server_addr: &str,
+    server_addr: SocketAddr,
     sequence_id: &mut u64,
     intent_inner: client_intent::Intent,
 ) {
@@ -284,6 +381,14 @@ fn main() {
         return;
     }
 
+    let server_addr = match resolve_server_addr(&opts.server_addr) {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("Error: {}", err);
+            process::exit(1);
+        }
+    };
+
     let socket = UdpSocket::bind("0.0.0.0:0").expect("Failed to bind UDP client socket");
     println!(
         "[{}] UDP Client started on {}",
@@ -293,7 +398,7 @@ fn main() {
     println!(
         "[{}] Target server: {} (schema_version={})",
         Local::now().format("%Y-%m-%d %H:%M:%S"),
-        opts.server_addr,
+        server_addr,
         SCHEMA_VERSION
     );
 
@@ -322,8 +427,14 @@ fn main() {
         let mut buf = vec![0u8; RECV_BUFFER_SIZE];
         let mut last_stream_print = Instant::now();
 
-        while let Ok((num_bytes, _src_addr)) = recv_socket.recv_from(&mut buf) {
-            if let Ok(server_packet) = ServerPacket::decode(&buf[..num_bytes]) {
+        while let Ok((num_bytes, src_addr)) = recv_socket.recv_from(&mut buf) {
+            if let Some(server_packet) = process_server_datagram(
+                src_addr,
+                server_addr,
+                &buf[..num_bytes],
+                &state_clone,
+                &token_clone,
+            ) {
                 match server_packet.payload {
                     Some(server_packet::Payload::WorldState(ws)) => {
                         if !ws.actions.is_empty() {
@@ -349,21 +460,12 @@ fn main() {
                             prompt_line();
                             last_stream_print = Instant::now();
                         }
-                        *state_clone.lock().unwrap() = Some(ws);
                     }
                     Some(server_packet::Payload::Response(resp)) => {
-                        let token_note = if !resp.session_token.is_empty() {
-                            *token_clone.lock().unwrap() = Some(resp.session_token.clone());
-                            format!(", session_token={}", resp.session_token)
-                        } else {
-                            String::new()
-                        };
                         println!(
-                            "\n[{}] [Server Response] sequence_id={}, status={}{}",
+                            "\n[{}] {}",
                             Local::now().format("%Y-%m-%d %H:%M:%S"),
-                            resp.sequence_id,
-                            resp.status,
-                            token_note
+                            format_server_response(&resp)
                         );
                         prompt_line();
                     }
@@ -376,7 +478,6 @@ fn main() {
     let heartbeat_socket = socket
         .try_clone()
         .expect("Failed to clone socket for heartbeat");
-    let heartbeat_addr = opts.server_addr.clone();
     let is_spec_hb = Arc::clone(&is_spectator);
     let is_conn_hb = Arc::clone(&is_connected);
     let keepalive_hb = Arc::clone(&keepalive_enabled);
@@ -398,7 +499,7 @@ fn main() {
                 seq += 1;
                 let mut buf = Vec::new();
                 if packet.encode(&mut buf).is_ok() {
-                    let _ = heartbeat_socket.send_to(&buf, &heartbeat_addr);
+                    let _ = heartbeat_socket.send_to(&buf, server_addr);
                 }
             }
             thread::sleep(Duration::from_millis(KEEPALIVE_INTERVAL_MS));
@@ -426,9 +527,10 @@ fn main() {
                     "[{}] Sending disconnect and shutting down...",
                     Local::now().format("%Y-%m-%d %H:%M:%S")
                 );
+                clear_session_state(&is_connected, &saved_session_token);
                 send_packet(
                     &socket,
-                    &opts.server_addr,
+                    server_addr,
                     &mut sequence_id,
                     client_intent::Intent::Disconnect(DisconnectIntent {
                         reason: "normal quit".to_string(),
@@ -489,13 +591,13 @@ fn main() {
 
         let intent_inner = match input {
             cmd if cmd == "join" || cmd.starts_with("join ") => {
-                let parts: Vec<&str> = cmd.split_whitespace().collect();
-                let player_name = parts
-                    .get(1)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (*s).to_string())
-                    .unwrap_or_else(|| "Player".to_string());
-                let session_token = parts.get(2).map(|s| (*s).to_string()).unwrap_or_default();
+                let (player_name, session_token) = match parse_join_command(cmd) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => {
+                        println!("[Usage] {}", msg);
+                        continue;
+                    }
+                };
 
                 *last_player_name.lock().unwrap() = Some(player_name.clone());
                 is_spectator.store(false, Ordering::Relaxed);
@@ -511,11 +613,11 @@ fn main() {
                 let saved_name = last_player_name.lock().unwrap().clone();
                 let saved_tok = saved_session_token.lock().unwrap().clone();
                 match (saved_name, saved_tok) {
-                    (Some(player_name), Some(session_token)) => {
+                    (Some(player_name), Some(session_token)) if !session_token.is_empty() => {
                         is_spectator.store(false, Ordering::Relaxed);
                         is_connected.store(true, Ordering::Relaxed);
                         println!(
-                            "[Session] Resuming session for '{}' with token {}...",
+                            "[Session] Attempting resume for '{}' with token {}...",
                             player_name, session_token
                         );
                         client_intent::Intent::Join(JoinIntent {
@@ -526,7 +628,7 @@ fn main() {
                     }
                     _ => {
                         println!(
-                            "[Session] No saved player/token yet. Use 'join <name> [token]' first."
+                            "[Session] No resumable session token available. Use 'join <name>' to start a new session."
                         );
                         continue;
                     }
@@ -539,7 +641,7 @@ fn main() {
                 } else {
                     "leaving".to_string()
                 };
-                is_connected.store(false, Ordering::Relaxed);
+                clear_session_state(&is_connected, &saved_session_token);
                 client_intent::Intent::Disconnect(DisconnectIntent { reason })
             }
             "ping" => client_intent::Intent::Ping(PingIntent {}),
@@ -593,7 +695,7 @@ fn main() {
             }
         };
 
-        send_packet(&socket, &opts.server_addr, &mut sequence_id, intent_inner);
+        send_packet(&socket, server_addr, &mut sequence_id, intent_inner);
     }
 }
 
@@ -631,6 +733,146 @@ mod tests {
 
         let unknown = vec!["client".to_string(), "--bogus".to_string()];
         assert!(parse_cli_args(&unknown, None).is_err());
+    }
+
+    #[test]
+    fn test_parse_join_command_simple_compound_and_token() {
+        assert_eq!(
+            parse_join_command("join").unwrap(),
+            ("Player".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_join_command("join Alice").unwrap(),
+            ("Alice".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_join_command("join Ana Maria").unwrap(),
+            ("Ana Maria".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_join_command("join Ana Maria --token tok_123").unwrap(),
+            ("Ana Maria".to_string(), "tok_123".to_string())
+        );
+        assert_eq!(
+            parse_join_command("join Alice --token tok_456").unwrap(),
+            ("Alice".to_string(), "tok_456".to_string())
+        );
+        assert!(parse_join_command("join Alice --token").is_err());
+        assert!(parse_join_command("join Alice --token a b").is_err());
+    }
+
+    #[test]
+    fn test_process_server_datagram_ignores_untrusted_sender() {
+        let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let trusted_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rogue_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        let client_addr = client_sock.local_addr().unwrap();
+        let trusted_addr = trusted_server.local_addr().unwrap();
+
+        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
+        let saved_token: Mutex<Option<String>> = Mutex::new(None);
+
+        // 1. Rogue sender sends WorldState and ServerResponse with fake token
+        let rogue_ws = ServerPacket {
+            sequence_id: 1,
+            payload: Some(server_packet::Payload::WorldState(WorldState {
+                tick: 999,
+                ..Default::default()
+            })),
+        };
+        let mut rogue_buf = Vec::new();
+        rogue_ws.encode(&mut rogue_buf).unwrap();
+        rogue_sender.send_to(&rogue_buf, client_addr).unwrap();
+
+        let rogue_resp = ServerPacket {
+            sequence_id: 2,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 1,
+                status: "joined".to_string(),
+                session_token: "evil_token".to_string(),
+            })),
+        };
+        let mut rogue_resp_buf = Vec::new();
+        rogue_resp.encode(&mut rogue_resp_buf).unwrap();
+        rogue_sender.send_to(&rogue_resp_buf, client_addr).unwrap();
+
+        let mut recv_buf = vec![0u8; 4096];
+        for _ in 0..2 {
+            let (n, src) = client_sock.recv_from(&mut recv_buf).unwrap();
+            let parsed = process_server_datagram(
+                src,
+                trusted_addr,
+                &recv_buf[..n],
+                &latest_state,
+                &saved_token,
+            );
+            assert!(parsed.is_none(), "Packet from untrusted sender must be dropped");
+        }
+        assert!(latest_state.lock().unwrap().is_none());
+        assert!(saved_token.lock().unwrap().is_none());
+
+        // 2. Trusted server sends WorldState and ServerResponse
+        let valid_ws = ServerPacket {
+            sequence_id: 10,
+            payload: Some(server_packet::Payload::WorldState(WorldState {
+                tick: 7,
+                ..Default::default()
+            })),
+        };
+        let mut valid_buf = Vec::new();
+        valid_ws.encode(&mut valid_buf).unwrap();
+        trusted_server.send_to(&valid_buf, client_addr).unwrap();
+
+        let valid_resp = ServerPacket {
+            sequence_id: 11,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 1,
+                status: "joined".to_string(),
+                session_token: "trusted_token".to_string(),
+            })),
+        };
+        let mut valid_resp_buf = Vec::new();
+        valid_resp.encode(&mut valid_resp_buf).unwrap();
+        trusted_server.send_to(&valid_resp_buf, client_addr).unwrap();
+
+        for _ in 0..2 {
+            let (n, src) = client_sock.recv_from(&mut recv_buf).unwrap();
+            let parsed = process_server_datagram(
+                src,
+                trusted_addr,
+                &recv_buf[..n],
+                &latest_state,
+                &saved_token,
+            );
+            assert!(parsed.is_some(), "Packet from trusted server must be accepted");
+        }
+        assert_eq!(latest_state.lock().unwrap().as_ref().unwrap().tick, 7);
+        assert_eq!(saved_token.lock().unwrap().as_deref(), Some("trusted_token"));
+    }
+
+    #[test]
+    fn test_leave_clears_saved_session_token_and_distinguishes_response_status() {
+        let is_connected = AtomicBool::new(true);
+        let saved_token = Mutex::new(Some("tok_abc".to_string()));
+
+        clear_session_state(&is_connected, &saved_token);
+        assert!(!is_connected.load(Ordering::Relaxed));
+        assert!(saved_token.lock().unwrap().is_none());
+
+        let joined_msg = format_server_response(&ServerResponse {
+            sequence_id: 1,
+            status: "joined".to_string(),
+            session_token: "tok_1".to_string(),
+        });
+        assert!(joined_msg.contains("New session JOINED"));
+
+        let resumed_msg = format_server_response(&ServerResponse {
+            sequence_id: 2,
+            status: "resumed".to_string(),
+            session_token: "tok_1".to_string(),
+        });
+        assert!(resumed_msg.contains("Session RESUMED"));
     }
 
     #[test]

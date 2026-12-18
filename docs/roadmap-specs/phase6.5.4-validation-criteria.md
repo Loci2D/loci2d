@@ -37,8 +37,10 @@ The student-built MVP must implement gameplay mechanics that explicitly test the
 - [x] **Action Broadcasts:** Validated in `loci-arena` (`client/main.lua` `loci.on_action_cast`).
 
 ### 2.5. Match Lifecycle
-- [x] **Global Properties:** Validated in `examples/lua-template/` (`score_team_1`, `score_team_2`, `server_name`) and `tests/lua_api_test.rs`.
-- [x] **Match States:** Validated in `examples/lua-template/` (`start_match` / `end_match`), `examples/love2d/main.lua` (`on_match_state_changed`), and `tests/lua_template_test.rs`.
+> **Acceptance Scope Amendment:** The external `loci-arena` 3v3 MVP currently manages its match scoring and flow via entity properties rather than `Loci.Commands.set_global` / `end_match`. Therefore, `loci.globals`, `MatchState::Ended`, and `on_match_state_changed` are explicitly accepted via `examples/lua-template/`, `examples/love2d/main.lua`, `tests/lua_template_test.rs` (including full victory-to-3-points snapshot verification), and `tests/lua_api_test.rs`.
+
+- [x] **Global Properties:** Validated in `examples/lua-template/` (`score_team_1`, `score_team_2`, `server_name`), `tests/lua_template_test.rs`, and `tests/lua_api_test.rs`.
+- [x] **Match States:** Validated in `examples/lua-template/` (`start_match` / `end_match` on reaching `WIN_SCORE=3`), `examples/love2d/main.lua` (`on_match_state_changed`), and `tests/lua_template_test.rs` (verifying `MatchLifecycleState::MatchEnded` and `match_winner` in the outbound `WorldState` snapshot).
 
 ---
 

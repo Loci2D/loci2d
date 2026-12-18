@@ -21,13 +21,13 @@ The template will be hosted at `examples/lua-template/` and should follow a modu
 
 ```text
 examples/lua-template/
-├── docker-compose.yml # Containerized engine runner (Zero-install DX)
 ├── main.lua          # Entry point. Receives engine hooks and delegates them.
-├── src/
-│   ├── config.lua    # Global properties, map info, and initial setups.
-│   ├── player.lua    # Handles on_player_join, on_player_leave, and disconnects.
-│   ├── movement.lua  # Logic for handling Move/MoveToPos intents.
-│   └── skills.lua    # Logic for handling ActionIntents and projectile/skill spawning.
+├── README.md         # Usage, CLI/Love2D testing, and replay verification guide.
+└── src/
+    ├── config.lua    # Global properties, map info, and initial setups.
+    ├── player.lua    # Handles on_player_join, on_player_leave, and disconnects.
+    ├── movement.lua  # Logic for handling Move/MoveToPos intents.
+    └── skills.lua    # Logic for handling ActionIntents and projectile/skill spawning.
 ```
 
 * **Rationale:** A modular structure keeps files small, isolated, and easy to maintain. `main.lua` becomes merely a router for the engine callbacks.

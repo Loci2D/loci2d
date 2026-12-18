@@ -8,6 +8,7 @@
 --   - Collision & trigger callbacks (on_collision, on_static_collision, on_trigger_*)
 
 local config = require("src.config")
+local movement = require("src.movement")
 local player = require("src.player")
 
 local skills = {}
@@ -49,13 +50,9 @@ function skills.cast(entity_id, ability_id, dir_x, dir_y)
     end
 
     if ability_id == config.ABILITY_FIREBALL then
-        -- Normalize aim direction using fixed-point Loci.Vector2
-        local aim = Loci.Vector2(dir_x, dir_y)
-        if aim:length() > 0 then
-            aim = aim:normalize()
-        else
-            aim = Loci.Vector2(1.0, 0.0)
-        end
+        -- Normalize aim direction safely without I16F16 saturation on extreme inputs
+        local aim = movement.normalize_direction(dir_x, dir_y)
+        local caster_team = Loci.get_entity_property(entity_id, "team") or ""
 
         -- Spawn projectile just outside the caster's collider radius
         local offset = config.PLAYER_RADIUS + config.PROJECTILE_RADIUS + 0.5
@@ -78,6 +75,7 @@ function skills.cast(entity_id, ability_id, dir_x, dir_y)
             lifetime_ticks = config.PROJECTILE_TTL_TICKS,
             properties = {
                 owner = tostring(entity_id),
+                owner_team = caster_team,
                 damage = tostring(config.PROJECTILE_DAMAGE),
             },
         })
@@ -88,13 +86,20 @@ function skills.cast(entity_id, ability_id, dir_x, dir_y)
         Loci.Log.info(string.format("[Skills] Entity %d cast Fireball -> projectile %d", entity_id, proj_id))
         return true
     elseif ability_id == config.ABILITY_SHOCKWAVE then
+        -- Batch damage/kills/score across all targets hit by this AoE in one CommandBuffer
+        player.begin_batch()
+        local caster_team = Loci.get_entity_property(entity_id, "team")
+
         -- Spatial query: find all entities within SHOCKWAVE_RADIUS (edge-to-edge)
         local nearby = Loci.get_entities_in_radius(caster_pos, config.SHOCKWAVE_RADIUS, true)
         for _, target_id in ipairs(nearby) do
             if target_id ~= entity_id then
-                player.apply_damage(target_id, config.SHOCKWAVE_DAMAGE, entity_id)
+                player.apply_damage(target_id, config.SHOCKWAVE_DAMAGE, entity_id, caster_team)
             end
         end
+
+        -- Clear overlay now that on_action's CommandBuffer is about to flush
+        player.begin_batch()
 
         active_cooldowns[cd_key] = true
         Loci.Commands.start_timer(cd_key, config.SHOCKWAVE_COOLDOWN_TICKS)
@@ -120,6 +125,10 @@ function skills.handle_collision(entity_a, entity_b)
         return
     end
 
+    if Loci.get_entity_type(other_id) ~= "Player" then
+        return
+    end
+
     local owner_str = Loci.get_entity_property(proj_id, "owner")
     if owner_str == tostring(other_id) then
         return
@@ -127,7 +136,8 @@ function skills.handle_collision(entity_a, entity_b)
 
     local damage = tonumber(Loci.get_entity_property(proj_id, "damage")) or config.PROJECTILE_DAMAGE
     local owner_id = tonumber(owner_str)
-    player.apply_damage(other_id, damage, owner_id)
+    local owner_team = Loci.get_entity_property(proj_id, "owner_team")
+    player.apply_damage(other_id, damage, owner_id, owner_team)
     Loci.Commands.destroy_entity(proj_id)
 end
 
