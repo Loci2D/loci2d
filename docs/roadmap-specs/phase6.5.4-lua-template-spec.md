@@ -1,5 +1,5 @@
 # Implementation Spec — Phase 6.5.4: Lua Standard Game Template
-> **Status:** Ready to Implement
+> **Status:** Implemented (`examples/lua-template/`)
 > **Roadmap Phase:** Phase 6.5.4
 > **Reference ADRs:** [ADR-0014](../adr/pt/0014-scripting-embutido-lua-e-command-buffer.md), [ADR-0015](../adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md)
 
@@ -21,32 +21,20 @@ The template will be hosted at `examples/lua-template/` and should follow a modu
 
 ```text
 examples/lua-template/
-├── docker-compose.yml # Containerized engine runner (Zero-install DX)
 ├── main.lua          # Entry point. Receives engine hooks and delegates them.
-├── src/
-│   ├── config.lua    # Global properties, map info, and initial setups.
-│   ├── player.lua    # Handles on_player_join, on_player_leave, and disconnects.
-│   ├── movement.lua  # Logic for handling Move/MoveToPos intents.
-│   └── skills.lua    # Logic for handling ActionIntents and projectile/skill spawning.
+├── README.md         # Usage, CLI/Love2D testing, and replay verification guide.
+└── src/
+    ├── config.lua    # Global properties, map info, and initial setups.
+    ├── player.lua    # Handles on_player_join, on_player_leave, and disconnects.
+    ├── movement.lua  # Logic for handling Move/MoveToPos intents.
+    └── skills.lua    # Logic for handling ActionIntents and projectile/skill spawning.
 ```
 
 * **Rationale:** A modular structure keeps files small, isolated, and easy to maintain. `main.lua` becomes merely a router for the engine callbacks.
 
-### 2.2 Developer Experience (DX): Docker Compose (Zero-Install)
+### 2.2 Developer Experience (DX): Local Runner & Deferred Docker Quickstart
 
-To eliminate the need for students to install the Rust toolchain (`cargo`, `rustc`) to test their games, the template will include a `docker-compose.yml` file. This mounts the local directory into the pre-compiled engine container:
-
-```yaml
-services:
-  server:
-    image: loci2d/engine:latest
-    ports:
-      - "8000:8000/udp"
-    volumes:
-      - ./:/game
-    command: ["--script-path", "/game/main.lua"]
-```
-* **Rationale:** This drastically lowers the barrier to entry. Students just need Docker installed, and they can run `docker compose up` to boot the authoritative server with their Lua scripts immediately. We use `--script-path /game/main.lua` because the template entry point sits directly at `/game/main.lua`, and the engine's VFS crawler automatically discovers and bundles all sibling Lua modules in `/game/src/` into the virtual filesystem.
+> **Phase 6.5.4 Note:** Containerizing a zero-install quickstart image (`Dockerfile` / `docker-compose.yml`) is deferred to the end of Phase 6.5 (together with the Quickstart tutorial) once all validation checks pass. In the current milestone, the template runs directly via `cargo run -- --script-path examples/lua-template/main.lua` or a standalone release binary (`./loci2d --script-path examples/lua-template/main.lua`), listening on UDP port `8080`.
 
 ### 2.3 Documentation Portal & Ecosystem Separation
 
@@ -66,35 +54,12 @@ The code within these files must serve as living documentation. Crucial topics t
 
 ### 3.1 `main.lua` (The Router)
 
-The entry point delegates all lifecycle and intent events directly to specialized submodules:
+The entry point delegates all 14 lifecycle, intent, collision, and trigger callbacks directly to specialized submodules (`src/config.lua`, `src/player.lua`, `src/movement.lua`, `src/skills.lua`):
+- Match & lifecycle: `on_init`, `on_tick`, `on_timer_complete`
+- Sessions & intents: `on_player_join`, `on_player_leave`, `on_move_intent`, `on_nav_intent`, `on_action`
+- Collisions & triggers: `on_collision`, `on_static_collision`, `on_boundary_collision`, `on_trigger_enter`, `on_trigger_stay`, `on_trigger_exit`
 
-```lua
--- main.lua
-local config = require("src.config")
-local player = require("src.player")
-local movement = require("src.movement")
-local skills = require("src.skills")
-
-function on_init()
-    config.setup()
-end
-
-function on_player_join(entity_id)
-    return player.handle_join(entity_id)
-end
-
-function on_player_leave(entity_id)
-    player.handle_leave(entity_id)
-end
-
-function on_move_intent(entity_id, dir_x, dir_y)
-    return movement.apply_input(entity_id, dir_x, dir_y)
-end
-
-function on_action(entity_id, ability_id, dir_x, dir_y)
-    return skills.cast(entity_id, ability_id, dir_x, dir_y)
-end
-```
+*(See [`examples/lua-template/main.lua`](../../examples/lua-template/main.lua) for the full documented implementation.)*
 
 ### 3.2 `src/config.lua` (Globals & Setup)
 
@@ -151,106 +116,27 @@ return player
 
 ### 3.4 `src/movement.lua` (Movement & Intent Handling)
 
-Validates directional input vectors and translates them into physical velocities:
+Validates directional (`on_move_intent`) and navigation (`on_nav_intent`) inputs using fixed-point `Loci.Vector2` methods (`:length()`, `:normalize()`, `:x_float()`, `:y_float()` — avoiding `math.sqrt` and `.x`/`.y` field access):
 
-```lua
--- src/movement.lua
-local config = require("src.config")
+*(See [`examples/lua-template/src/movement.lua`](../../examples/lua-template/src/movement.lua).)*
 
-local movement = {}
+### 3.5 `src/skills.lua` (Actions, Timers, Collisions & Triggers)
 
-function movement.apply_input(entity_id, dir_x, dir_y)
-    -- Normalize input vector if analog magnitude exceeds 1.0
-    local len_sq = dir_x * dir_x + dir_y * dir_y
-    if len_sq > 0 then
-        local len = math.sqrt(len_sq)
-        if len > 1.0 then
-            dir_x = dir_x / len
-            dir_y = dir_y / len
-        end
-    end
+Demonstrates `Loci.get_entity_position`, `Loci.get_entities_in_radius`, `Loci.Commands.spawn_entity` (with `velocity` and `lifetime_ticks`), `Loci.Commands.start_timer` / `on_timer_complete` cooldowns, projectile collisions, and trigger zones.
 
-    local vel_x = dir_x * config.MOVE_SPEED
-    local vel_y = dir_y * config.MOVE_SPEED
-
-    -- Apply velocity mutation via CommandBuffer to preserve snapshot determinism
-    Loci.Commands.set_velocity(entity_id, Loci.Vector2(vel_x, vel_y))
-    return true
-end
-
-return movement
-```
-
-### 3.5 `src/skills.lua` (Actions & Physics)
-
-Demonstrates entity queries (`Loci.get_entity_position`), aiming calculation, and dynamic entity spawning (`Loci.Commands.spawn_entity`):
-
-```lua
--- src/skills.lua
-local config = require("src.config")
-
-local skills = {}
-
-function skills.cast(entity_id, ability_id, dir_x, dir_y)
-    -- Normalize aim direction
-    local len = math.sqrt(dir_x * dir_x + dir_y * dir_y)
-    if len > 0 then
-        dir_x = dir_x / len
-        dir_y = dir_y / len
-    else
-        dir_x = 1.0
-        dir_y = 0.0
-    end
-
-    -- Safely read caster position without mutating engine state
-    local caster_pos = Loci.get_entity_position(entity_id)
-    if not caster_pos then
-        return false, "Caster entity not found"
-    end
-
-    -- Offset spawn position in aiming direction
-    local spawn_x = caster_pos.x + dir_x * 1.5
-    local spawn_y = caster_pos.y + dir_y * 1.5
-
-    -- Allocate and spawn a projectile entity via the CommandBuffer
-    local proj_id = Loci.Commands.spawn_entity({
-        blueprint = "fireball",
-        position = Loci.Vector2(spawn_x, spawn_y),
-        entity_type = "Projectile",
-        move_speed = config.PROJECTILE_SPEED,
-        radius = config.PROJECTILE_RADIUS,
-        properties = {
-            damage = config.PROJECTILE_DAMAGE,
-            caster = tostring(entity_id)
-        }
-    })
-
-    -- Set projectile velocity in aiming direction
-    Loci.Commands.set_velocity(
-        proj_id, 
-        Loci.Vector2(dir_x * config.PROJECTILE_SPEED, dir_y * config.PROJECTILE_SPEED)
-    )
-
-    Loci.Log.info(string.format("[Skills] Entity %d cast ability %d -> spawned projectile %d", entity_id, ability_id, proj_id))
-    return true
-end
-
-return skills
-```
+*(See [`examples/lua-template/src/skills.lua`](../../examples/lua-template/src/skills.lua).)*
 
 ---
 
 ## 4. Verification
 
-1. **Run Locally via Cargo:**
+1. **Automated Integration & Replay Determinism Suite:**
+   ```bash
+   cargo test --test lua_template_test
+   ```
+   Verifies VFS multi-file loading, full gameplay loop (join, normalized movement, nav rejection, fireball + cooldown timer, shockwave AoE, wall collision, healing trigger zone, leave), and deterministic `.loci` replay verification from embedded VFS payload.
+2. **Manual Interactive Run:**
    ```bash
    cargo run -- --script-path examples/lua-template/main.lua
    ```
-   Verify that all submodules load cleanly via VFS and that `on_init` runs without errors.
-2. **Run Containerized via Docker:**
-   ```bash
-   cd examples/lua-template && docker compose up
-   ```
-   Verify that the containerized engine runs and discovers the Lua modules.
-3. **Replay Validation:** Join with a client, perform actions (move, cast skills), disconnect, and ensure the resulting `.loci` file replays perfectly with matching checksums.
-4. **Module Resolution:** Ensure that all nested `require("src.module")` calls successfully resolve via the VFS without triggering sandbox path traversal errors.
+   Connect with `cargo run --bin client` or `love examples/love2d`.

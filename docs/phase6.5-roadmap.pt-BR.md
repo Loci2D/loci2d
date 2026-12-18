@@ -87,9 +87,9 @@ Este documento detalha os sub-marcos para a Fase 6.5 do projeto **loci2d**. A Fa
 
 ## 6.5.4: Exemplos de Referência & Templates
 
-* [ ] **MVP Arena 3v3 (Love2D):** Construir um jogo Arena 3v3 totalmente funcional usando o SDK do Love2D para validar a engine.
-* [ ] **Template Padrão de Jogo em Lua:** Criar um arquivo `main.lua` modelo com callbacks amplamente documentados (`on_init`, `on_player_join`, etc.), estabelecendo a estrutura oficial para os alunos criarem regras de jogo.
-* [ ] **Refatorar Exemplo CLI:** Atualizar o exemplo de cliente headless em Rust para refletir as mudanças arquiteturais recentes.
+* [x] **MVP Arena 3v3 (Love2D):** Construído e validado em playtest o jogo 3v3 externo [Loci Arena (`loci-arena`)](https://github.com/Loci2D/loci-arena) usando o `sdk-love2d`.
+* [x] **Template Padrão de Jogo em Lua:** Criado o template modular em [`examples/lua-template/`](../examples/lua-template/README.md) (`main.lua` + `src/`) com os 14 callbacks oficiais documentados e testes automatizados de VFS/replay em [`tests/lua_template_test.rs`](../tests/lua_template_test.rs).
+* [x] **Refatorar Exemplo CLI:** Atualizado o cliente headless em Rust ([`src/bin/client.rs`](../src/bin/client.rs)) com `--server`, retomada por `session_token`, `ActionBroadcast`, `globals`, `properties`/`radius` de entidades, `StaticObstacleState` e testes unitários.
 
 ---
 
@@ -97,6 +97,8 @@ Este documento detalha os sub-marcos para a Fase 6.5 do projeto **loci2d**. A Fa
 
 * [ ] **Tutorial de Início Rápido (Quickstart):**
   - Criar um tutorial prático "Seu Primeiro Jogo Multiplayer em 15 Minutos" (ex: um jogo simples de Arena 2D ou Pega-Pega).
+* [ ] **Container de Quickstart (Docker):**
+  - Adicionar `Dockerfile` / `docker-compose.yml` para teste de início rápido sem instalação prévia (adiado da 6.5.4).
 * [x] **Referência da API Lua:**
   - Criar uma referência completa e didática da API de scripting em Lua com exemplos prontos para uso em todos os callbacks do motor ([lua-scripting-api.pt-BR.md](lua-scripting-api.pt-BR.md)).
 
