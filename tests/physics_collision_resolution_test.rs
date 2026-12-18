@@ -451,3 +451,187 @@ fn test_fixed_raycast_occlusion_and_filter() {
     assert_eq!(h.point.x, I16F16::from_num(30));
     assert_eq!(h.fraction, I16F16::from_num(30) / I16F16::from_num(100));
 }
+
+#[test]
+fn test_two_players_pressed_against_solid_aabb_and_circle_cannot_penetrate() {
+    let mut instance = Instance::new(1, 30, 60, 42);
+
+    // Solid AABB wall: x in [10, 20], y in [-50, 50]
+    instance.add_static_obstacle(StaticObstacle::solid_wall(
+        1,
+        ColliderShape::AABB(DeterministicAABB::new(
+            DeterministicVector2::new(I16F16::from_num(10), I16F16::from_num(-50)),
+            DeterministicVector2::new(I16F16::from_num(20), I16F16::from_num(50)),
+        )),
+    ));
+    // Solid Circle pillar: center (-20, 0), radius 5 -> x <= -25 or x >= -15 on axis
+    instance.add_static_obstacle(StaticObstacle::solid_wall(
+        2,
+        ColliderShape::Circle(DeterministicCircle::new(
+            DeterministicVector2::from_i32(-20, 0),
+            I16F16::from_num(5),
+        )),
+    ));
+
+    // P1 & P2 pressed together pushing +X into AABB wall (radius 2 -> center must stay <= 8.0)
+    let mut p1 = Entity::new(1, "P1".to_string(), EntityType::Player)
+        .with_circle_collider(I16F16::from_num(2));
+    p1.position = DeterministicVector2::from_f32(8.0, 0.0);
+    p1.velocity = DeterministicVector2::from_f32(2.0, 0.0);
+
+    let mut p2 = Entity::new(2, "P2".to_string(), EntityType::Player)
+        .with_circle_collider(I16F16::from_num(2));
+    p2.position = DeterministicVector2::from_f32(5.0, 0.0);
+    p2.velocity = DeterministicVector2::from_f32(2.0, 0.0);
+
+    // P3 & P4 pressed together pushing -X into Circle pillar (center -20, r=5+2=7 -> center >= -13)
+    let mut p3 = Entity::new(3, "P3".to_string(), EntityType::Player)
+        .with_circle_collider(I16F16::from_num(2));
+    p3.position = DeterministicVector2::from_f32(-13.0, 0.0);
+    p3.velocity = DeterministicVector2::from_f32(-2.0, 0.0);
+
+    let mut p4 = Entity::new(4, "P4".to_string(), EntityType::Player)
+        .with_circle_collider(I16F16::from_num(2));
+    p4.position = DeterministicVector2::from_f32(-10.0, 0.0);
+    p4.velocity = DeterministicVector2::from_f32(-2.0, 0.0);
+
+    instance.add_entity(p1);
+    instance.add_entity(p2);
+    instance.add_entity(p3);
+    instance.add_entity(p4);
+
+    for tick in 1..=30 {
+        instance.tick(tick).unwrap();
+        let e1 = instance.get_entity(1).unwrap();
+        let e2 = instance.get_entity(2).unwrap();
+        assert!(
+            e1.position.x <= I16F16::from_num(8) && e2.position.x <= I16F16::from_num(8),
+            "Tick {}: dynamic collision pushed player into AABB wall: e1.x={}, e2.x={}",
+            tick,
+            e1.position.x,
+            e2.position.x
+        );
+
+        let e3 = instance.get_entity(3).unwrap();
+        let e4 = instance.get_entity(4).unwrap();
+        let d3 = loci2d::world::physics::deterministic_distance(
+            e3.position,
+            DeterministicVector2::from_i32(-20, 0),
+        );
+        let d4 = loci2d::world::physics::deterministic_distance(
+            e4.position,
+            DeterministicVector2::from_i32(-20, 0),
+        );
+        assert!(
+            d3 >= I16F16::from_num(7) && d4 >= I16F16::from_num(7),
+            "Tick {}: dynamic collision pushed player into Circle pillar: d3={}, d4={}",
+            tick,
+            d3,
+            d4
+        );
+    }
+}
+
+#[test]
+fn test_lua_bodyblock_set_position_cannot_push_players_through_solid_crate() {
+    // Reproduces #152 (wall_obstacle_grinder): two players side-by-side pushing -Y into
+    // crate_center (y in [-115, -85], x in [-15, 15]) while on_tick enforces 6.5u separation
+    // via Loci.Commands.set_position.
+    let mut instance = Instance::new(1, 30, 60, 42);
+    let script = r#"
+        function on_init()
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "crate_center",
+                shape = "aabb",
+                position = { x = 0, y = -100 },
+                width = 30,
+                height = 30,
+                is_solid = true,
+            })
+        end
+
+        function on_tick(tick)
+            local p1 = Loci.get_entity_position(1)
+            local p2 = Loci.get_entity_position(2)
+            if p1 and p2 then
+                local x1, y1 = p1:x_float(), p1:y_float()
+                local x2, y2 = p2:x_float(), p2:y_float()
+                local dx = x2 - x1
+                local dy = y2 - y1
+                local dist = math.sqrt(dx * dx + dy * dy)
+                if dist < 6.5 then
+                    -- Push players apart (mirrors resolve_bodyblock_overlaps; before fix,
+                    -- Command::SetPosition at end of tick overwrote static obstacle resolution)
+                    local push = (6.5 - dist) * 0.5
+                    local ny = (dist > 1e-4) and (dy / dist) or -1.0
+                    local nx = (dist > 1e-4) and (dx / dist) or 0.0
+                    Loci.Commands.set_position(1, { x = x1 - nx * push, y = y1 - ny * push - 2.0 })
+                    Loci.Commands.set_position(2, { x = x2 + nx * push, y = y2 + ny * push - 2.0 })
+                end
+            end
+        end
+    "#;
+    instance.load_script(script).unwrap();
+
+    let mut p1 = Entity::new(1, "P1".to_string(), EntityType::Player)
+        .with_circle_collider(I16F16::from_num(2));
+    p1.position = DeterministicVector2::from_f32(-2.0, -83.0);
+    p1.velocity = DeterministicVector2::from_f32(0.0, -1.9);
+
+    let mut p2 = Entity::new(2, "P2".to_string(), EntityType::Player)
+        .with_circle_collider(I16F16::from_num(2));
+    p2.position = DeterministicVector2::from_f32(2.0, -83.0);
+    p2.velocity = DeterministicVector2::from_f32(0.0, -1.9);
+
+    instance.add_entity(p1);
+    instance.add_entity(p2);
+
+    for tick in 1..=60 {
+        instance.tick(tick).unwrap();
+        let e1 = instance.get_entity(1).unwrap();
+        let e2 = instance.get_entity(2).unwrap();
+        assert!(
+            e1.position.y >= I16F16::from_num(-83),
+            "Tick {}: P1 penetrated crate_center via Lua set_position: pos=({}, {})",
+            tick,
+            e1.position.x,
+            e1.position.y
+        );
+        assert!(
+            e2.position.y >= I16F16::from_num(-83),
+            "Tick {}: P2 penetrated crate_center via Lua set_position: pos=({}, {})",
+            tick,
+            e2.position.x,
+            e2.position.y
+        );
+    }
+}
+
+#[test]
+fn test_post_command_obstacle_resolution_spares_sensors() {
+    let mut instance = Instance::new(1, 30, 60, 42);
+    instance.add_static_obstacle(StaticObstacle::solid_wall(
+        1,
+        ColliderShape::AABB(DeterministicAABB::new(
+            DeterministicVector2::new(I16F16::from_num(-10), I16F16::from_num(-10)),
+            DeterministicVector2::new(I16F16::from_num(10), I16F16::from_num(10)),
+        )),
+    ));
+
+    let script = r#"
+        function on_tick(tick)
+            Loci.Commands.set_position(1, { x = 0, y = 0 })
+        end
+    "#;
+    instance.load_script(script).unwrap();
+
+    let mut sensor = Entity::new(1, "Sensor".to_string(), EntityType::Projectile)
+        .with_circle_collider(I16F16::from_num(1));
+    sensor.is_sensor = true;
+    sensor.position = DeterministicVector2::from_i32(-20, 0);
+    instance.add_entity(sensor);
+
+    instance.tick(1).unwrap();
+    let e = instance.get_entity(1).unwrap();
+    assert_eq!(e.position, DeterministicVector2::ZERO);
+}
