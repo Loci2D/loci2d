@@ -59,7 +59,10 @@ impl JoinResult {
 #[derive(Debug, Clone)]
 pub enum ApplyIntentResult {
     Ok(Option<ReplayIntentEntry>),
-    Rejected(String),
+    Rejected {
+        reason: String,
+        replay_entry: Option<ReplayIntentEntry>,
+    },
     FatalError(String),
 }
 
@@ -333,7 +336,13 @@ impl Instance {
         let (entity_id, player_name, join_result) = match inner_intent {
             Intent::Join(join_intent) => {
                 if join_intent.schema_version != SCHEMA_VERSION {
-                    return ApplyIntentResult::Rejected(format!("Version mismatch. Server expects schema_version {}", SCHEMA_VERSION));
+                    return ApplyIntentResult::Rejected {
+                        reason: format!(
+                            "Version mismatch. Server expects schema_version {}",
+                            SCHEMA_VERSION
+                        ),
+                        replay_entry: None,
+                    };
                 }
                 let player_name = if join_intent.player_name.trim().is_empty() {
                     format!("Player_{}", self.next_entity_id.get())
@@ -403,7 +412,19 @@ impl Instance {
                     self.entities.remove(&entity_id);
                     self.entity_to_addr.remove(&entity_id);
                 }
-                return ApplyIntentResult::Rejected(reason);
+                let replay_entry = if matches!(inner_intent, Intent::Ping(_)) {
+                    None
+                } else {
+                    Some(ReplayIntentEntry {
+                        entity_id,
+                        player_name,
+                        intent: Some(intent),
+                    })
+                };
+                return ApplyIntentResult::Rejected {
+                    reason,
+                    replay_entry,
+                };
             }
             crate::world::intent_handler::IntentResult::FatalError(e) => {
                 return ApplyIntentResult::FatalError(e);
@@ -575,6 +596,47 @@ impl Instance {
     /// Returns a list of (entity_id, player_name) for any sessions whose grace period expired (or timed out with 0s grace).
     pub fn tick(&mut self, tick_count: u64) -> Result<Vec<(u64, String)>, String> {
         crate::world::simulation::tick(self, tick_count)
+    }
+
+    /// Advances simulation physics without running the wall-clock timeout sweep.
+    /// Used by `GameLoop` after `sweep_timeouts_for_loop()` so live and replay execute
+    /// disconnects and physics in identical order.
+    pub fn tick_without_timeouts(&mut self, tick_count: u64) -> Result<(), String> {
+        crate::world::simulation::tick_without_timeouts(self, tick_count)
+    }
+
+    /// Sweeps timed-out / expired grace-period sessions before the tick simulation step,
+    /// invoking `on_player_leave` + `DestroyEntity` and returning synthetic `Disconnect`
+    /// replay entries so live execution and `.loci` playback stay identical.
+    pub fn sweep_timeouts_for_loop(&mut self) -> Result<Vec<ReplayIntentEntry>, String> {
+        let timed_out = self.check_timeouts();
+        let mut entries = Vec::with_capacity(timed_out.len());
+        for (entity_id, player_name) in timed_out {
+            let disconnect_intent = Intent::Disconnect(crate::network::packets::DisconnectIntent {
+                reason: "Inactivity timeout".to_string(),
+            });
+            match crate::world::intent_handler::apply_resolved_intent(
+                self,
+                entity_id,
+                player_name.clone(),
+                &disconnect_intent,
+                false,
+            ) {
+                crate::world::intent_handler::IntentResult::Ok
+                | crate::world::intent_handler::IntentResult::Rejected(_) => {}
+                crate::world::intent_handler::IntentResult::FatalError(e) => {
+                    return Err(e);
+                }
+            }
+            entries.push(ReplayIntentEntry {
+                entity_id,
+                player_name,
+                intent: Some(ClientIntent {
+                    intent: Some(disconnect_intent),
+                }),
+            });
+        }
+        Ok(entries)
     }
 
     /// Sweeps inactive sessions into `GracePeriod` (or expires immediately when `grace_period_secs == 0`)
@@ -843,6 +905,9 @@ impl Instance {
                 crate::log_error!("Replay", "Error applying intent: {}", e);
             }
             crate::world::intent_handler::IntentResult::Rejected(r) => {
+                if matches!(inner_intent, Intent::Join(_)) && !is_resume {
+                    self.entities.remove(&entry.entity_id);
+                }
                 crate::log_warn!("Replay", "Intent rejected: {}", r);
             }
             crate::world::intent_handler::IntentResult::Ok => {}

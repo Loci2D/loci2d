@@ -334,7 +334,7 @@ fn test_intent_rejection_feedback() {
     let result = instance.apply_intent(addr, move_intent);
     
     match result {
-        loci2d::world::instance::ApplyIntentResult::Rejected(reason) => {
+        loci2d::world::instance::ApplyIntentResult::Rejected { reason, .. } => {
             assert_eq!(reason, "Stunned");
         }
         _ => panic!("Expected Intent to be rejected"),
@@ -361,7 +361,7 @@ fn test_lifecycle_rejection_rollback() {
     let result = instance.apply_intent(addr, join_intent);
     
     match result {
-        loci2d::world::instance::ApplyIntentResult::Rejected(reason) => {
+        loci2d::world::instance::ApplyIntentResult::Rejected { reason, .. } => {
             assert_eq!(reason, "Server Full");
         }
         _ => panic!("Expected Join to be rejected"),
