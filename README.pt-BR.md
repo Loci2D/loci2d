@@ -149,9 +149,10 @@ Para iniciar o servidor e abrir o cliente Love2D automaticamente com um único c
 
 ## Exemplos de Clientes em Várias Linguagens
 
-Exemplos de integração de clientes em diferentes linguagens estão disponíveis no diretório [`examples/`](examples/):
+Exemplos de integração de clientes e templates estão disponíveis no diretório [`examples/`](examples/):
 
-- **[Exemplo em Love2D (Principal)](examples/love2d/README.md)**: Cliente em Lua para Love2D utilizando o [SDK oficial de Cliente Love2D (`sdk-love2d`)](https://github.com/Loci2D/sdk-love2d) renderizando movimentação 2D, estados e modo espectador em tempo real.
+- **[Template de Jogo em Lua (Servidor)](examples/lua-template/README.md)**: Template oficial modular em Lua 5.4 (`main.lua` + `src/`) demonstrando `require` via VFS, `Loci.Vector2`, habilidades, triggers, timers e ciclo de vida da partida.
+- **[Exemplo em Love2D (Cliente Principal)](examples/love2d/README.md)**: Cliente em Lua para Love2D utilizando o [SDK oficial de Cliente Love2D (`sdk-love2d`)](https://github.com/Loci2D/sdk-love2d) renderizando movimentação 2D, estados e modo espectador em tempo real.
 - **[Exemplo em Python](examples/python/README.md)**: Cliente UDP em Python utilizando a biblioteca padrão `protobuf` decodificando snapshots de `WorldState` em tempo real.
 - **[Exemplo em Godot](examples/godot/README.md)**: Exemplo em GDScript para Godot 4 utilizando `PacketPeerUDP` e GDScript Protobuf para sincronização espacial.
 
@@ -163,49 +164,49 @@ Caso queira testar via linha de comando sem abrir o cliente gráfico:
 
 ### 1. Iniciar o Servidor
 ```bash
-cargo run
+cargo run -- --script-path examples/lua-template/main.lua
 ```
 O servidor vincula-se ao endereço `127.0.0.1:8080` via UDP e desserializa mensagens `GamePacket` do Protobuf.
 
 ### 2. Iniciar o Cliente CLI em Rust
-Em um segundo terminal:
+Em um segundo terminal (use `--server <IP:PORTA>` para conectar em LAN):
 ```bash
 cargo run --bin client
 ```
 
 ### 3. Comandos do Cliente
-- `join <nome>` — Envia handshake de entrada com nome do jogador (ex: `join Alice`)
-- `status` — Inspeciona o snapshot mais recente do estado do mundo e entidades ativas
-- `move <x> <y>` — Envia intenção de movimento 2D (ex: `move 1.0 0.5`)
+- `join <nome> [token]` — Envia handshake de entrada (ou retoma sessão com token)
+- `resume` — Retoma a sessão usando o último nome e `session_token` salvo
+- `move <dx> <dy>` — Envia intenção direcional `MoveIntent` (ex: `move 1.0 0.5`)
+- `moveto <x> <y>` — Envia intenção de navegação `MoveToPositionIntent` (alias: `goto`)
+- `action <id> [dx dy]` — Envia `ActionIntent` com ID da habilidade e direção opcional (ex: `action 1 1 0`)
+- `status` — Inspeciona o último `WorldState` (estado da partida, globais, entidades, propriedades e obstáculos)
 - `stream <on|off>` — Alterna o log contínuo de snapshots em segundo plano (padrão: desativado)
-- `leave [motivo]` — Envia intenção de desconexão (ex: `leave quitting`)
-- `action <id>` — Envia intenção de ação com ID de habilidade (ex: `action 42`)
+- `keepalive <on|off>` — Alterna pings automáticos de heartbeat a cada 2s (padrão: ativado)
+- `spectate` — Entra no modo espectador (streaming + heartbeat)
 - `ping` — Envia intenção de ping
+- `leave [motivo]` — Envia intenção de desconexão sem sair do cliente
+- `help` — Exibe a lista de comandos
 - `quit` — Desconecta graciosamente e sai do cliente
 
 ### Sessão de Exemplo
 ```
 Enter command: join Alice
-[2026-08-08 17:30:00] Sent 16 bytes to server: sequence_id=0
+[2026-08-08 17:30:00] Sent 16 bytes to 127.0.0.1:8080: sequence_id=0
 
 Enter command: status
---- [World State Snapshot | Tick 30 | Timestamp: 1723140000000] ---
+--- [World State Snapshot | Tick 30 | State: Running | Timestamp: 1723140000000] ---
+  Globals: score_team_1=0, score_team_2=0, server_name=Loci2D Standard Template Arena
   Active Entities (1):
-    - Entity 1 ("Alice", Player) @ (0.0, 0.0), vel=(0.0, 0.0)
----------------------------------------------------------
-
-Enter command: move 1.0 0.5
-[2026-08-08 17:30:05] Sent 22 bytes to server: sequence_id=1
-
-Enter command: status
---- [World State Snapshot | Tick 150 | Timestamp: 1723140005000] ---
-  Active Entities (1):
-    - Entity 1 ("Alice", Player) @ (4.0, 2.0), vel=(1.0, 0.5)
+    - Entity 1 ("Alice", Player) @ (-12.0, 0.0), vel=(0.0, 0.0), r=1.50 [hp=100, in_heal_zone=false, kills=0, max_hp=100, team=1]
+  Static Obstacles (2):
+    - Obstacle 1 ("center_wall", AABB 4.0x8.0, solid, type=solid) @ (0.0, 0.0)
+    - Obstacle 2 ("healing_zone", Circle r=4.0, trigger, type=trigger) @ (0.0, 10.0)
 ---------------------------------------------------------
 
 Enter command: quit
 [2026-08-08 17:30:10] Sending disconnect and shutting down...
-[2026-08-08 17:30:10] Sent 22 bytes to server: sequence_id=2
+[2026-08-08 17:30:10] Sent 22 bytes to 127.0.0.1:8080: sequence_id=1
 ```
 
 ---

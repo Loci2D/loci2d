@@ -88,9 +88,9 @@ This document details the sub-milestones for Phase 6.5 of the **loci2d** project
 
 ## 6.5.4: Reference Examples & Templates
 
-* [ ] **3v3 Arena MVP (Love2D):** Build a fully functional 3v3 Arena game using the Love2D SDK to validate the engine.
-* [ ] **Standard Lua Game Template:** Create a boilerplate `main.lua` file with heavily documented callbacks (`on_init`, `on_player_join`, etc.) establishing the official structure for students to build game rules.
-* [ ] **Refactor CLI Example:** Update the headless rust client example to reflect recent architectural changes.
+* [x] **3v3 Arena MVP (Love2D):** Built and playtested the external [Loci Arena (`loci-arena`)](https://github.com/Loci2D/loci-arena) 3v3 game using `sdk-love2d` to validate the engine.
+* [x] **Standard Lua Game Template:** Created the modular boilerplate in [`examples/lua-template/`](../examples/lua-template/README.md) (`main.lua` + `src/`) with all 14 engine callbacks documented and automated VFS/replay tests in [`tests/lua_template_test.rs`](../tests/lua_template_test.rs).
+* [x] **Refactor CLI Example:** Updated the headless Rust client ([`src/bin/client.rs`](../src/bin/client.rs)) with `--server`, session token resume, `ActionBroadcast`, `globals`, entity `properties`/`radius`, `StaticObstacleState`, and unit tests.
 
 ---
 

@@ -10,6 +10,7 @@
 > For the most up-to-date client integration, please refer to the `love2d` folder or the core engine tests.
 
 ## Available Examples:
-- `love2d/`: (WIP) The primary client reference for Phase 6.5.
+- `lua-template/`: Official modular server-side Lua 5.4 game template (`main.lua` + `src/`).
+- `love2d/`: Primary Love2D client reference using `sdk-love2d`.
 - `godot/`: (PAUSED) Godot 4 client reference.
 - `python/`: (PAUSED) Python script interactions.
