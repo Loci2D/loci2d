@@ -700,15 +700,16 @@ fn test_two_projectiles_same_tick_non_lethal_lethal_and_heal_order() {
         "Bob must respawn with full 100 HP"
     );
 
-    // 3. Heal + Damage on tick 60 (HEAL_INTERVAL_TICKS=30): 90 + 5 - 25 = 70 HP
-    // Place Bob in healing_zone (0, 10) and advance past Alice's cooldown (expires at tick 32)
+    // 3. Heal + Damage on tick 60 (HEAL_INTERVAL_TICKS=30): min(100, 98 + 5) - 25 = 75 HP
+    // (Inverted order would yield 78 HP; stale pre-flush read would yield 73 HP.)
+    // Place Bob in healing_zone (0, 10) and Alice at (-7.5, 10.0) so fireball hits strictly on tick 60
     instance.entities.get_mut(&bob_id).unwrap().position =
         DeterministicVector2::from_f32(0.0, 10.0);
     instance
         .entities
         .get_mut(&alice_id)
         .unwrap()
-        .position = DeterministicVector2::from_f32(-5.5, 10.0);
+        .position = DeterministicVector2::from_f32(-7.5, 10.0);
 
     for t in 20..=58 {
         instance.tick_without_timeouts(t).unwrap();
@@ -718,7 +719,7 @@ fn test_two_projectiles_same_tick_non_lethal_lethal_and_heal_order() {
         .get_mut(&bob_id)
         .unwrap()
         .properties
-        .insert("hp".to_string(), "90".to_string());
+        .insert("hp".to_string(), "98".to_string());
     assert_eq!(
         instance.entities[&bob_id]
             .properties
@@ -727,7 +728,7 @@ fn test_two_projectiles_same_tick_non_lethal_lethal_and_heal_order() {
         Some("true")
     );
 
-    // Fire at tick 58 so fireball hits Bob on tick 60 (same tick as healing_zone tick_healing)
+    // Fire at tick 58: projectile spawns at (-5.0, 10.0), reaches (-3.0, 10.0) on tick 59, impacts Bob on tick 60
     apply_and_collect(
         &mut instance,
         addr_a,
@@ -738,16 +739,43 @@ fn test_two_projectiles_same_tick_non_lethal_lethal_and_heal_order() {
         &mut unused,
     )
     .unwrap();
-    for t in 59..=60 {
-        instance.tick_without_timeouts(t).unwrap();
-    }
+
+    instance.tick_without_timeouts(59).unwrap();
+    assert_eq!(
+        instance
+            .entities
+            .values()
+            .filter(|e| e.entity_type == EntityType::Projectile)
+            .count(),
+        1,
+        "Projectile must still be in flight at end of tick 59"
+    );
     assert_eq!(
         instance.entities[&bob_id]
             .properties
             .get("hp")
             .map(String::as_str),
-        Some("70"),
-        "Same-tick heal (+5) and fireball (-25) must combine deterministically to 70 HP"
+        Some("98"),
+        "Bob must remain at 98 HP at end of tick 59"
+    );
+
+    instance.tick_without_timeouts(60).unwrap();
+    assert_eq!(
+        instance
+            .entities
+            .values()
+            .filter(|e| e.entity_type == EntityType::Projectile)
+            .count(),
+        0,
+        "Projectile must impact and be destroyed on tick 60"
+    );
+    assert_eq!(
+        instance.entities[&bob_id]
+            .properties
+            .get("hp")
+            .map(String::as_str),
+        Some("75"),
+        "Same-tick heal (min(100, 98+5)=100) and fireball (-25) on tick 60 must yield 75 HP"
     );
 }
 

@@ -111,9 +111,53 @@ fn parse_join_command(cmd: &str) -> Result<(String, String), String> {
     Ok((tokens.join(" "), String::new()))
 }
 
-fn clear_session_state(is_connected: &AtomicBool, saved_session_token: &Mutex<Option<String>>) {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SessionState {
+    last_player_name: Option<String>,
+    session_token: Option<String>,
+    pending_join_seq: Option<u64>,
+}
+
+impl SessionState {
+    fn begin_join(&mut self, player_name: String, seq_id: u64, explicit_token: &str) {
+        self.last_player_name = Some(player_name);
+        self.pending_join_seq = Some(seq_id);
+        if explicit_token.is_empty() {
+            self.session_token = None;
+        } else {
+            self.session_token = Some(explicit_token.to_string());
+        }
+    }
+
+    fn prepare_resume(&mut self, seq_id: u64) -> Option<(String, String)> {
+        let name = self.last_player_name.clone()?;
+        let token = self.session_token.clone().filter(|t| !t.is_empty())?;
+        self.pending_join_seq = Some(seq_id);
+        Some((name, token))
+    }
+
+    fn clear_on_leave(&mut self) {
+        self.pending_join_seq = None;
+        self.session_token = None;
+    }
+
+    fn apply_server_response(&mut self, resp: &ServerResponse) -> bool {
+        if self.pending_join_seq != Some(resp.sequence_id) {
+            return false;
+        }
+        self.pending_join_seq = None;
+        if (resp.status == "joined" || resp.status == "resumed") && !resp.session_token.is_empty() {
+            self.session_token = Some(resp.session_token.clone());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn clear_session_state(is_connected: &AtomicBool, session: &Mutex<SessionState>) {
     is_connected.store(false, Ordering::Relaxed);
-    *saved_session_token.lock().unwrap() = None;
+    session.lock().unwrap().clear_on_leave();
 }
 
 fn format_server_response(resp: &ServerResponse) -> String {
@@ -144,26 +188,25 @@ fn process_server_datagram(
     expected_server: SocketAddr,
     data: &[u8],
     latest_state: &Mutex<Option<WorldState>>,
-    saved_session_token: &Mutex<Option<String>>,
-) -> Option<ServerPacket> {
+    session: &Mutex<SessionState>,
+) -> Option<(ServerPacket, bool)> {
     if src_addr != expected_server {
         return None;
     }
 
     let server_packet = ServerPacket::decode(data).ok()?;
+    let mut response_accepted = false;
     match &server_packet.payload {
         Some(server_packet::Payload::WorldState(ws)) => {
             *latest_state.lock().unwrap() = Some(ws.clone());
         }
         Some(server_packet::Payload::Response(resp)) => {
-            if !resp.session_token.is_empty() {
-                *saved_session_token.lock().unwrap() = Some(resp.session_token.clone());
-            }
+            response_accepted = session.lock().unwrap().apply_server_response(resp);
         }
         None => {}
     }
 
-    Some(server_packet)
+    Some((server_packet, response_accepted))
 }
 
 fn print_cli_help() {
@@ -403,8 +446,7 @@ fn main() {
     );
 
     let latest_state: Arc<Mutex<Option<WorldState>>> = Arc::new(Mutex::new(None));
-    let last_player_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let saved_session_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let session_state: Arc<Mutex<SessionState>> = Arc::new(Mutex::new(SessionState::default()));
 
     let stream_enabled = Arc::new(AtomicBool::new(opts.spectate));
     let is_spectator = Arc::new(AtomicBool::new(opts.spectate));
@@ -421,19 +463,19 @@ fn main() {
         .expect("Failed to clone socket for receiver");
     let state_clone = Arc::clone(&latest_state);
     let stream_clone = Arc::clone(&stream_enabled);
-    let token_clone = Arc::clone(&saved_session_token);
+    let session_clone = Arc::clone(&session_state);
 
     thread::spawn(move || {
         let mut buf = vec![0u8; RECV_BUFFER_SIZE];
         let mut last_stream_print = Instant::now();
 
         while let Ok((num_bytes, src_addr)) = recv_socket.recv_from(&mut buf) {
-            if let Some(server_packet) = process_server_datagram(
+            if let Some((server_packet, response_accepted)) = process_server_datagram(
                 src_addr,
                 server_addr,
                 &buf[..num_bytes],
                 &state_clone,
-                &token_clone,
+                &session_clone,
             ) {
                 match server_packet.payload {
                     Some(server_packet::Payload::WorldState(ws)) => {
@@ -462,10 +504,18 @@ fn main() {
                         }
                     }
                     Some(server_packet::Payload::Response(resp)) => {
+                        let suffix = if (resp.status == "joined" || resp.status == "resumed")
+                            && !response_accepted
+                        {
+                            " [ignored: stale/cancelled join]"
+                        } else {
+                            ""
+                        };
                         println!(
-                            "\n[{}] {}",
+                            "\n[{}] {}{}",
                             Local::now().format("%Y-%m-%d %H:%M:%S"),
-                            format_server_response(&resp)
+                            format_server_response(&resp),
+                            suffix
                         );
                         prompt_line();
                     }
@@ -527,7 +577,7 @@ fn main() {
                     "[{}] Sending disconnect and shutting down...",
                     Local::now().format("%Y-%m-%d %H:%M:%S")
                 );
-                clear_session_state(&is_connected, &saved_session_token);
+                clear_session_state(&is_connected, &session_state);
                 send_packet(
                     &socket,
                     server_addr,
@@ -599,7 +649,12 @@ fn main() {
                     }
                 };
 
-                *last_player_name.lock().unwrap() = Some(player_name.clone());
+                let join_seq = sequence_id;
+                session_state.lock().unwrap().begin_join(
+                    player_name.clone(),
+                    join_seq,
+                    &session_token,
+                );
                 is_spectator.store(false, Ordering::Relaxed);
                 is_connected.store(true, Ordering::Relaxed);
 
@@ -610,10 +665,10 @@ fn main() {
                 })
             }
             "resume" => {
-                let saved_name = last_player_name.lock().unwrap().clone();
-                let saved_tok = saved_session_token.lock().unwrap().clone();
-                match (saved_name, saved_tok) {
-                    (Some(player_name), Some(session_token)) if !session_token.is_empty() => {
+                let resume_seq = sequence_id;
+                let resume_creds = session_state.lock().unwrap().prepare_resume(resume_seq);
+                match resume_creds {
+                    Some((player_name, session_token)) => {
                         is_spectator.store(false, Ordering::Relaxed);
                         is_connected.store(true, Ordering::Relaxed);
                         println!(
@@ -626,7 +681,7 @@ fn main() {
                             session_token,
                         })
                     }
-                    _ => {
+                    None => {
                         println!(
                             "[Session] No resumable session token available. Use 'join <name>' to start a new session."
                         );
@@ -641,7 +696,7 @@ fn main() {
                 } else {
                     "leaving".to_string()
                 };
-                clear_session_state(&is_connected, &saved_session_token);
+                clear_session_state(&is_connected, &session_state);
                 client_intent::Intent::Disconnect(DisconnectIntent { reason })
             }
             "ping" => client_intent::Intent::Ping(PingIntent {}),
@@ -771,7 +826,11 @@ mod tests {
         let trusted_addr = trusted_server.local_addr().unwrap();
 
         let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
-        let saved_token: Mutex<Option<String>> = Mutex::new(None);
+        let session: Mutex<SessionState> = Mutex::new(SessionState::default());
+        session
+            .lock()
+            .unwrap()
+            .begin_join("Alice".to_string(), 1, "");
 
         // 1. Rogue sender sends WorldState and ServerResponse with fake token
         let rogue_ws = ServerPacket {
@@ -805,12 +864,12 @@ mod tests {
                 trusted_addr,
                 &recv_buf[..n],
                 &latest_state,
-                &saved_token,
+                &session,
             );
             assert!(parsed.is_none(), "Packet from untrusted sender must be dropped");
         }
         assert!(latest_state.lock().unwrap().is_none());
-        assert!(saved_token.lock().unwrap().is_none());
+        assert!(session.lock().unwrap().session_token.is_none());
 
         // 2. Trusted server sends WorldState and ServerResponse
         let valid_ws = ServerPacket {
@@ -843,22 +902,119 @@ mod tests {
                 trusted_addr,
                 &recv_buf[..n],
                 &latest_state,
-                &saved_token,
+                &session,
             );
             assert!(parsed.is_some(), "Packet from trusted server must be accepted");
         }
         assert_eq!(latest_state.lock().unwrap().as_ref().unwrap().tick, 7);
-        assert_eq!(saved_token.lock().unwrap().as_deref(), Some("trusted_token"));
+        assert_eq!(
+            session.lock().unwrap().session_token.as_deref(),
+            Some("trusted_token")
+        );
+    }
+
+    #[test]
+    fn test_delayed_join_response_after_leave_does_not_restore_token_or_allow_resume() {
+        let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
+        let session = Mutex::new(SessionState::default());
+        let is_connected = AtomicBool::new(true);
+
+        // 1. User runs `join Ana Maria` (seq 0), then immediately runs `leave` before ack arrives
+        session
+            .lock()
+            .unwrap()
+            .begin_join("Ana Maria".to_string(), 0, "");
+        clear_session_state(&is_connected, &session);
+
+        // 2. Delayed `joined` ServerResponse for seq 0 arrives from the trusted server
+        let delayed_resp = ServerPacket {
+            sequence_id: 1,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 0,
+                status: "joined".to_string(),
+                session_token: "tok_late".to_string(),
+            })),
+        };
+        let mut buf = Vec::new();
+        delayed_resp.encode(&mut buf).unwrap();
+
+        let (_pkt, accepted) =
+            process_server_datagram(trusted_addr, trusted_addr, &buf, &latest_state, &session)
+                .unwrap();
+        assert!(!accepted, "Delayed join response after leave must be ignored");
+        assert!(
+            session.lock().unwrap().session_token.is_none(),
+            "Delayed join response must not restore session_token"
+        );
+        assert!(
+            session.lock().unwrap().prepare_resume(2).is_none(),
+            "resume must remain blocked with no JoinIntent sent"
+        );
+    }
+
+    #[test]
+    fn test_timeout_resume_flow_accepts_joined_and_resumed_tokens() {
+        let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
+        let session = Mutex::new(SessionState::default());
+
+        session
+            .lock()
+            .unwrap()
+            .begin_join("Ana Maria".to_string(), 0, "");
+        let join_ack = ServerPacket {
+            sequence_id: 1,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 0,
+                status: "joined".to_string(),
+                session_token: "tok_1".to_string(),
+            })),
+        };
+        let mut buf = Vec::new();
+        join_ack.encode(&mut buf).unwrap();
+        let (_pkt, accepted) =
+            process_server_datagram(trusted_addr, trusted_addr, &buf, &latest_state, &session)
+                .unwrap();
+        assert!(accepted);
+
+        // Simulate timeout -> user runs `resume` (seq 1)
+        let creds = session.lock().unwrap().prepare_resume(1);
+        assert_eq!(creds, Some(("Ana Maria".to_string(), "tok_1".to_string())));
+
+        let resume_ack = ServerPacket {
+            sequence_id: 2,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 1,
+                status: "resumed".to_string(),
+                session_token: "tok_1".to_string(),
+            })),
+        };
+        buf.clear();
+        resume_ack.encode(&mut buf).unwrap();
+        let (_pkt, accepted_resume) =
+            process_server_datagram(trusted_addr, trusted_addr, &buf, &latest_state, &session)
+                .unwrap();
+        assert!(accepted_resume);
+        assert_eq!(
+            session.lock().unwrap().session_token.as_deref(),
+            Some("tok_1")
+        );
     }
 
     #[test]
     fn test_leave_clears_saved_session_token_and_distinguishes_response_status() {
         let is_connected = AtomicBool::new(true);
-        let saved_token = Mutex::new(Some("tok_abc".to_string()));
+        let session = Mutex::new(SessionState {
+            last_player_name: Some("Alice".to_string()),
+            session_token: Some("tok_abc".to_string()),
+            pending_join_seq: Some(3),
+        });
 
-        clear_session_state(&is_connected, &saved_token);
+        clear_session_state(&is_connected, &session);
         assert!(!is_connected.load(Ordering::Relaxed));
-        assert!(saved_token.lock().unwrap().is_none());
+        assert!(session.lock().unwrap().session_token.is_none());
+        assert!(session.lock().unwrap().pending_join_seq.is_none());
 
         let joined_msg = format_server_response(&ServerResponse {
             sequence_id: 1,
