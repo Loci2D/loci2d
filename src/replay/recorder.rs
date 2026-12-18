@@ -61,8 +61,17 @@ impl ReplayRecorder {
     }
 
     /// Records input events for a specific tick frame. Empty entries are ignored.
+    /// If the most recent recorded frame already matches `tick`, entries are appended
+    /// so each tick has at most one merged frame.
     pub fn record_tick(&mut self, tick: u64, entries: Vec<ReplayIntentEntry>) {
-        if !entries.is_empty() {
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(last) = self.frames.last_mut()
+            && last.tick == tick
+        {
+            last.entries.extend(entries);
+        } else {
             self.frames.push(ReplayTickFrame { tick, entries });
         }
     }

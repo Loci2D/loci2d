@@ -73,6 +73,19 @@ fn compute_boundary_normal(
 /// and sweep for timed-out sessions.
 /// Returns a list of (entity_id, player_name) for any sessions that timed out during this tick.
 pub fn tick(instance: &mut Instance, tick_count: u64) -> Result<Vec<(u64, String)>, String> {
+    tick_inner(instance, tick_count, true)
+}
+
+/// Advances simulation physics without running the wall-clock timeout sweep.
+pub fn tick_without_timeouts(instance: &mut Instance, tick_count: u64) -> Result<(), String> {
+    tick_inner(instance, tick_count, false).map(|_| ())
+}
+
+fn tick_inner(
+    instance: &mut Instance,
+    tick_count: u64,
+    sweep_timeouts: bool,
+) -> Result<Vec<(u64, String)>, String> {
     let mut cmd_buffer = CommandBuffer::new();
     let mut buffers = std::mem::take(&mut instance.simulation_buffers);
 
@@ -85,16 +98,21 @@ pub fn tick(instance: &mut Instance, tick_count: u64) -> Result<Vec<(u64, String
     instance.simulation_buffers = buffers;
     run_result?;
 
-    // 5. Check for timed out clients
-    let timed_out = instance.check_timeouts();
-    for (entity_id, _) in &timed_out {
-        let _ = instance
-            .script_engine
-            .on_player_leave(instance, *entity_id, &mut cmd_buffer);
-        cmd_buffer.push(crate::scripting::command::Command::DestroyEntity {
-            entity_id: *entity_id,
-        });
-    }
+    // 5. Check for timed out clients (skipped when GameLoop already swept timeouts pre-tick)
+    let timed_out = if sweep_timeouts {
+        let expired = instance.check_timeouts();
+        for (entity_id, _) in &expired {
+            let _ = instance
+                .script_engine
+                .on_player_leave(instance, *entity_id, &mut cmd_buffer);
+            cmd_buffer.push(crate::scripting::command::Command::DestroyEntity {
+                entity_id: *entity_id,
+            });
+        }
+        expired
+    } else {
+        Vec::new()
+    };
 
     cmd_buffer.flush_and_apply(instance);
 
