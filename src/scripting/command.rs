@@ -115,6 +115,13 @@ impl CommandBuffer {
 
     /// Flush the command buffer and apply commands to the instance.
     pub fn flush_and_apply(&mut self, instance: &mut Instance) {
+        let _ = self.flush_and_apply_tracking_moves(instance);
+    }
+
+    /// Flush the command buffer, returning entity IDs whose position or collider radius
+    /// was explicitly updated (`SetPosition` / `SetColliderRadius`).
+    pub(crate) fn flush_and_apply_tracking_moves(&mut self, instance: &mut Instance) -> Vec<u64> {
+        let mut moved_entities = Vec::new();
         for command in self.commands.drain(..) {
             match command {
                 Command::SpawnEntity {
@@ -219,6 +226,7 @@ impl CommandBuffer {
                 } => {
                     if let Some(entity) = instance.entities.get_mut(&entity_id) {
                         entity.position = position;
+                        moved_entities.push(entity_id);
                     }
                 }
                 Command::SetNavigationTarget { entity_id, target } => {
@@ -281,6 +289,7 @@ impl CommandBuffer {
                         }
                         entity.position = instance.map_bounds.clamp_circle(entity.position, radius);
                         entity.set_circle_collider(radius);
+                        moved_entities.push(entity_id);
                         if instance.logging_enabled {
                             crate::log_debug!(
                                 "CommandBuffer",
@@ -394,5 +403,6 @@ impl CommandBuffer {
                 }
             }
         }
+        moved_entities
     }
 }

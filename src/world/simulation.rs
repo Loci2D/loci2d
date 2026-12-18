@@ -114,9 +114,69 @@ fn tick_inner(
         Vec::new()
     };
 
-    cmd_buffer.flush_and_apply(instance);
+    let moved_ids = cmd_buffer.flush_and_apply_tracking_moves(instance);
+    if !moved_ids.is_empty() && !instance.static_obstacles.is_empty() {
+        let unique_ids: BTreeSet<u64> = moved_ids.into_iter().collect();
+        for entity_id in unique_ids {
+            if let Some(entity) = instance.entities.get_mut(&entity_id) {
+                resolve_entity_against_solid_obstacles(
+                    &instance.map_bounds,
+                    &instance.static_obstacles,
+                    entity,
+                    true,
+                );
+            }
+        }
+    }
 
     Ok(timed_out)
+}
+
+/// Projects a solid (non-sensor) entity out of any overlapping solid static obstacles and
+/// re-clamps to map bounds. Runs up to 3 passes to cleanly resolve corners between adjacent
+/// obstacles in deterministic ascending `obstacle.id` order.
+fn resolve_entity_against_solid_obstacles(
+    map_bounds: &crate::world::physics::MapBounds,
+    static_obstacles: &BTreeMap<u64, crate::world::physics::StaticObstacle>,
+    entity: &mut crate::world::entity::Entity,
+    project_velocity: bool,
+) {
+    if entity.is_sensor {
+        return;
+    }
+
+    for _ in 0..3 {
+        let mut any_collided = false;
+        for obstacle in static_obstacles.values() {
+            if !obstacle.is_solid || !entity.collision_filter.can_collide(&obstacle.filter) {
+                continue;
+            }
+            let Some(entity_shape) = entity.current_collider() else {
+                continue;
+            };
+            let manifold = intersect_shapes(&entity_shape, &obstacle.shape);
+            if manifold.is_colliding && manifold.penetration_depth > I16F16::ZERO {
+                any_collided = true;
+                if project_velocity {
+                    resolve_static_collision(
+                        &mut entity.position,
+                        &mut entity.velocity,
+                        &manifold,
+                    );
+                } else if manifold.normal != DeterministicVector2::ZERO {
+                    entity.position.x += manifold.normal.x * manifold.penetration_depth;
+                    entity.position.y += manifold.normal.y * manifold.penetration_depth;
+                }
+                entity.position = match entity.current_collider() {
+                    Some(shape) => map_bounds.clamp_shape(&shape),
+                    None => map_bounds.clamp_point(entity.position),
+                };
+            }
+        }
+        if !any_collided {
+            break;
+        }
+    }
 }
 
 fn tick_running(
@@ -477,6 +537,12 @@ fn tick_running(
                     if let Some(shape) = entity_a.current_collider() {
                         entity_a.position = instance.map_bounds.clamp_shape(&shape);
                     }
+                    resolve_entity_against_solid_obstacles(
+                        &instance.map_bounds,
+                        &instance.static_obstacles,
+                        entity_a,
+                        true,
+                    );
 
                     let entity_b = instance.entities.get_mut(&id_b).unwrap();
                     entity_b.position = pos_b;
@@ -484,6 +550,12 @@ fn tick_running(
                     if let Some(shape) = entity_b.current_collider() {
                         entity_b.position = instance.map_bounds.clamp_shape(&shape);
                     }
+                    resolve_entity_against_solid_obstacles(
+                        &instance.map_bounds,
+                        &instance.static_obstacles,
+                        entity_b,
+                        true,
+                    );
                 }
 
                 instance
