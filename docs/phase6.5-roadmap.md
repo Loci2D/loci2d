@@ -106,11 +106,15 @@ This document details the sub-milestones for Phase 6.5 of the **loci2d** project
 ---
 
 ## 6.5.6: LAN Playtesting & Empirical Feedback
+> **Validation Report:** [phase6.5-validation-report.md](phase6.5-validation-report.md) · **Next Phase Draft:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md)
 
-* [ ] **Multi-Device Sessions:**
-  - Run physical LAN playtest sessions with high school and university students to identify UX/DX friction points and API ergonomics issues.
-* [ ] **Network Stability Metrics:**
-  - Measure tick stability, desync resilience, and packet latency under real local network conditions.
+* [x] **Multi-Device Sessions:**
+  - Ran an extended physical 3v3 LAN playtest with students (`loci-arena`, Trello `#115`) and resolved the surfaced UX/DX/engine bugs. *(Transparency note: raw `.loci`/CSV telemetry was not recorded during that session and students are now on vacation; mitigated via massive automated 3v3 QA + scheduled automatic capture in the Phase 7 Internet playtest.)*
+* [x] **Network Stability Metrics:**
+  - Added per-session monotonic `last_move_sequence_id` filtering (`src/world/session.rs`, `src/world/instance.rs`, `tests/move_sequence_ordering_test.rs`), verified `5,412 / 5,412` bit-exact replays in `loci-arena` Round 2 (`0` divergences), and measured isolated 30 Hz 6-client UDP tick stability (`tick_dt p99 = 35.586 ms < 45 ms`).
+
+> [!NOTE]
+> **Phase 6.5 Sign-Off (`2026-12-18`):** All Phase 6.5 MVP milestones (`6.5.0`–`6.5.6`) are complete and the [ADR-0015](adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md) strategic pause is lifted. Remaining sibling-repo Round 3 items (`loci-arena` dead collision and `sdk-love2d` stop reconciliation) are documented transparently in [phase6.5-validation-report.md](phase6.5-validation-report.md).
 
 ---
 

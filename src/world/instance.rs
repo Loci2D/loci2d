@@ -374,6 +374,21 @@ impl Instance {
                     None => return ApplyIntentResult::Ok(None),
                 };
                 session.refresh_activity();
+                if matches!(inner_intent, Intent::Move(_)) && sequence_id > 0 {
+                    if let Some(last_seq) = session.last_move_sequence_id
+                        && sequence_id <= last_seq
+                    {
+                        crate::log_debug!(
+                            "Network",
+                            "Dropping stale/duplicate MoveIntent for EntityId {} (seq {} <= last {})",
+                            session.entity_id,
+                            sequence_id,
+                            last_seq
+                        );
+                        return ApplyIntentResult::Ok(None);
+                    }
+                    session.last_move_sequence_id = Some(sequence_id);
+                }
                 (session.entity_id, String::new(), None)
             }
         };
@@ -464,6 +479,7 @@ impl Instance {
                 if let Some(mut session) = self.disconnected_sessions.remove(&entity_id) {
                     session.addr = addr;
                     session.state = SessionState::Active;
+                    session.last_move_sequence_id = None;
                     session.refresh_activity();
                     let session_token = session.session_token.clone();
                     self.sessions.insert(addr, session);
@@ -484,8 +500,12 @@ impl Instance {
                 if let Some(&old_addr) = self.entity_to_addr.get(&entity_id)
                     && let Some(mut session) = self.sessions.remove(&old_addr)
                 {
+                    let rebind_socket = old_addr != addr;
                     session.addr = addr;
                     session.state = SessionState::Active;
+                    if rebind_socket {
+                        session.last_move_sequence_id = None;
+                    }
                     session.refresh_activity();
                     let session_token = session.session_token.clone();
                     self.sessions.insert(addr, session);

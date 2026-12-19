@@ -22,6 +22,9 @@ pub struct ClientSession {
     pub connected_at: Instant,
     pub last_seen: Instant,
     pub state: SessionState,
+    /// Highest non-zero UDP `GamePacket.sequence_id` accepted for a `MoveIntent`
+    /// in the current connection epoch. `None` until a sequenced `MoveIntent` arrives.
+    pub last_move_sequence_id: Option<u64>,
 }
 
 impl ClientSession {
@@ -42,6 +45,7 @@ impl ClientSession {
             connected_at: now,
             last_seen: now,
             state: SessionState::Active,
+            last_move_sequence_id: None,
         }
     }
 

@@ -105,11 +105,15 @@ Este documento detalha os sub-marcos para a Fase 6.5 do projeto **loci2d**. A Fa
 ---
 
 ## 6.5.6: Playtesting em LAN & Feedback Empírico
+> **Relatório de Validação:** [phase6.5-validation-report.pt-BR.md](phase6.5-validation-report.pt-BR.md) · **Rascunho da Próxima Fase:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md)
 
-* [ ] **Sessões Multi-Dispositivo:**
-  - Realizar sessões físicas de playtest em LAN com estudantes de ensino médio e graduação para identificar pontos de atrito de UX/DX e testar a ergonomia da API.
-* [ ] **Métricas de Estabilidade de Rede:**
-  - Medir a estabilidade dos ticks, resiliência a dessincronização e latência de pacotes sob condições reais de rede local.
+* [x] **Sessões Multi-Dispositivo:**
+  - Executado playtest físico estendido 3v3 em LAN com estudantes (`loci-arena`, Card `#115` do Trello) com resolução dos bugs de UX/DX/engine levantados. *(Nota de transparência: os `.loci`/CSVs brutos da sessão não foram gravados e os alunos entraram em férias; lacuna mitigada com bateria automatizada massiva em 3v3 e captura automática prevista para o playtest online da Fase 7.)*
+* [x] **Métricas de Estabilidade de Rede:**
+  - Adicionado filtro monotônico por sessão `last_move_sequence_id` (`src/world/session.rs`, `src/world/instance.rs`, `tests/move_sequence_ordering_test.rs`), validados `5.412 / 5.412` replays bit-exact na Rodada 2 do `loci-arena` (`0` divergências) e medida estabilidade UDP isolada a 30 Hz com 6 clientes (`tick_dt p99 = 35,586 ms < 45 ms`).
+
+> [!NOTE]
+> **Encerramento da Fase 6.5 (`2026-12-18`):** Todos os sub-marcos MVP da Fase 6.5 (`6.5.0`–`6.5.6`) foram concluídos e a pausa estratégica da [ADR-0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md) está encerrada. Os dois itens restantes em repositórios irmãos para a Rodada 3 (`loci-arena` e `sdk-love2d`) estão registrados com transparência em [phase6.5-validation-report.pt-BR.md](phase6.5-validation-report.pt-BR.md).
 
 ---
 

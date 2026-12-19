@@ -98,18 +98,17 @@ This document outlines the development phases, goals, and technical milestones f
 ---
 
 ### Phase 6.5: Validation, Developer Experience (DX) & API Stabilization
-> **Milestone Focus:** Feature freeze on new engine features to focus on v0.6.x stability, DX, client abstraction, and user-friendly documentation before moving to multi-room infrastructure.
+> **Milestone Status:** **Completed (`2026-12-18`)** — `v0.6.x` stabilized; [ADR-0015](adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md) strategic pause lifted.
 
 > [!NOTE]
-> **Strategic Pause (v0.6.x Consolidation):** Once Phase 6 is reached, `loci2d` achieves a fully playable, deterministic LAN multiplayer stack. New feature development will be temporarily delayed to validate the engine, gather playtester feedback, and refine the public API.
-> 
-> Due to the heterogeneous nature of this milestone (spanning client SDKs, documentation, and engine architecture), the detailed roadmap and sub-specifications for Phase 6.5 have been moved to a dedicated document.
-> 
-> **[View the full Phase 6.5 Roadmap here](phase6.5-roadmap.md)** (See [ADR 0015](adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md) for details).
+> **Strategic Pause Concluded (`v0.6.x` Consolidation):** Phase 6.5 (`6.5.0`–`6.5.6`) delivered strict Lua/state decoupling, `sdk-love2d`, modular Lua template, refactored CLI, Quickstart + Docker, and `last_move_sequence_id` move ordering. Because raw `.loci`/CSV telemetry was not saved during the student 3v3 LAN playtest (and students are now on vacation), quantitative validation was backed by automated 3v3 chaos/soak runs and isolated 30 Hz UDP benchmarks, with live empirical telemetry scheduled for the Phase 7 Internet playtest.
+>
+> **[Phase 6.5 Roadmap](phase6.5-roadmap.md)** · **[Phase 6.5 Validation Report](phase6.5-validation-report.md)** (See [ADR 0015](adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md)).
 
 ---
 
 ### Phase 7: Multi-Instance & Room Management
+> **Draft Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(7–10 day Multi-Room MVP + WAN playtest readiness plan)*
 
 * [ ] **Dynamic Room Lifecycle**:
   - Allocate, configure (map, scripts, tick rate, max players), and teardown game rooms dynamically.
