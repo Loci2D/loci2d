@@ -23,7 +23,7 @@ In 15 minutes you will:
 
 ## Step 1 — Start the Server & Play With 2 Clients (~3 min)
 
-Choose **Option A (Zero-Install Docker)** or **Option B (Local Cargo)**.
+Choose **Option A (Zero-Install Docker)** or **Option B (Local Cargo)** to launch the server and two clients, then run the shared commands below.
 
 ### Option A — Zero-Install with Docker (Recommended)
 
@@ -35,27 +35,9 @@ docker compose up --build
 ```
 The server starts on `0.0.0.0:8080/udp` running [`examples/lua-template/main.lua`](../examples/lua-template/main.lua) (`--map lua_template`).
 
-**Terminal 2 — Connect Player 1 (CLI Client):**
+**Terminal 2 & Terminal 3 — Open two CLI clients:**
 ```bash
 docker compose run --rm client
-```
-Try these commands:
-```text
-join Alice
-move 1 0
-action 1 1 0
-status
-```
-
-**Terminal 3 — Connect Player 2 (CLI Client):**
-```bash
-docker compose run --rm client
-```
-Try:
-```text
-join Bob
-action 2
-status
 ```
 
 *(Optional)* If you have [Love2D](https://love2d.org/) and `sdk-love2d` installed on your host, you can also launch `love examples/love2d` and it will connect to `127.0.0.1:8080` alongside the CLI players.
@@ -67,11 +49,34 @@ status
 cargo run -- --script-path examples/lua-template/main.lua --map lua_template
 ```
 
-**Terminal 2 & Terminal 3 — Connect two clients:**
+**Terminal 2 & Terminal 3 — Open two CLI clients:**
 ```bash
 cargo run --bin client
 ```
-*(Or connect over LAN with `cargo run --bin client -- --server <SERVER_IP>:8080`.)*
+
+> **Playing over LAN:** By default, `cargo run` binds to `127.0.0.1:8080` (loopback only). To accept connections from other devices on your local network, set `BIND_ADDR` to the server's LAN IP (or `0.0.0.0:8080` on a trusted network) and allow UDP port `8080` in your firewall:
+> ```bash
+> BIND_ADDR=0.0.0.0:8080 cargo run -- --script-path examples/lua-template/main.lua --map lua_template
+> ```
+> Then connect from another machine with `cargo run --bin client -- --server <SERVER_IP>:8080`.
+
+### Play Together in Terminals 2 and 3 (Docker or Cargo)
+
+1. In **Terminal 2**, join as Alice and wait for `New session JOINED`:
+   ```text
+   join Alice
+   ```
+2. In **Terminal 3**, join as Bob and wait for `New session JOINED`:
+   ```text
+   join Bob
+   ```
+3. Inspect the shared world state and test movement + abilities:
+   ```text
+   status
+   move 1 0
+   action 1 1 0
+   ```
+   In Terminal 3, try Bob's Shockwave (`action 2`) and run `status` again.
 
 ### What You Should See in `status`
 
@@ -129,15 +134,24 @@ config.BOOST_DURATION_TICKS = 60
 config.BOOST_COOLDOWN_TICKS = 120
 ```
 
-### 3.2. Read Runtime Move Speed in `my_arena/src/movement.lua`
+### 3.2. Track Directional Input & Refresh Speed in `my_arena/src/movement.lua`
 
-Update `movement.apply_move` so directional movement reads `Loci.get_move_speed(entity_id)` instead of hardcoding `config.PLAYER_MOVE_SPEED`:
+`Loci.Commands.set_move_speed` updates click-to-move navigation (`moveto`), whereas directional movement (`move`) sets `entity.velocity` explicitly on each `MoveIntent`. To make Speed Boost accelerate **and** decelerate a moving player immediately without cancelling an active `moveto` target (since `set_velocity` clears navigation), replace from `--- Handles MoveIntent` through `return movement` in `my_arena/src/movement.lua` with:
 
 ```lua
+local last_move_input = {}
+
+--- Handles MoveIntent (continuous directional input).
+--- Clamps input magnitude to <= 1.0 so diagonal movement is never faster than cardinal movement.
 function movement.apply_move(entity_id, dir_x, dir_y)
     local dir = movement.clamp_unit_vector(dir_x, dir_y)
-    local speed = Loci.get_move_speed(entity_id) or config.PLAYER_MOVE_SPEED
+    if dir:length() > 0 then
+        last_move_input[entity_id] = dir
+    else
+        last_move_input[entity_id] = nil
+    end
 
+    local speed = Loci.get_move_speed(entity_id) or config.PLAYER_MOVE_SPEED
     local vel = Loci.Vector2(
         dir:x_float() * speed,
         dir:y_float() * speed
@@ -145,13 +159,48 @@ function movement.apply_move(entity_id, dir_x, dir_y)
     Loci.Commands.set_velocity(entity_id, vel)
     return true
 end
+
+--- Handles MoveToPositionIntent (click-to-move / tap-to-move).
+--- Rejects targets outside the configured arena bounds.
+function movement.apply_nav(entity_id, target_x, target_y)
+    if target_x < config.ARENA_MIN.x or target_x > config.ARENA_MAX.x
+        or target_y < config.ARENA_MIN.y or target_y > config.ARENA_MAX.y then
+        return false, "Target outside arena bounds"
+    end
+
+    -- Switch from directional mode to navigation mode so speed buffs do not cancel moveto
+    last_move_input[entity_id] = nil
+    Loci.Commands.set_navigation_target(entity_id, Loci.Vector2(target_x, target_y))
+    return true
+end
+
+--- Recalculates active directional velocity with an explicit speed (never re-reads
+--- pre-flush CommandBuffer values, and leaves stationary or moveto entities untouched).
+function movement.refresh_directional_speed(entity_id, new_speed)
+    local dir = last_move_input[entity_id]
+    if not dir then
+        return
+    end
+    local vel = Loci.Vector2(
+        dir:x_float() * new_speed,
+        dir:y_float() * new_speed
+    )
+    Loci.Commands.set_velocity(entity_id, vel)
+end
+
+function movement.cleanup_player(entity_id)
+    last_move_input[entity_id] = nil
+end
+
+return movement
 ```
 
 ### 3.3. Implement Ability 3 & Timer Expiry in `my_arena/src/skills.lua`
 
-1. Update `skills.handle_timer_complete(timer_id)` so it handles both cooldowns and `"boost_end:<entity_id>"` timers:
+1. Replace `skills.handle_timer_complete` and `skills.cleanup_player` so `boost_end:<entity_id>` restores `config.PLAYER_MOVE_SPEED`, refreshes any active directional velocity, and flips `is_boosting` back to `"false"`:
 
 ```lua
+--- Clears a cooldown or restores base speed when a deterministic tick timer expires.
 function skills.handle_timer_complete(timer_id)
     if active_cooldowns[timer_id] then
         active_cooldowns[timer_id] = nil
@@ -162,18 +211,33 @@ function skills.handle_timer_complete(timer_id)
         local entity_id = tonumber(string.sub(timer_id, 11))
         if entity_id and Loci.get_entity(entity_id) then
             Loci.Commands.set_move_speed(entity_id, config.PLAYER_MOVE_SPEED)
+            movement.refresh_directional_speed(entity_id, config.PLAYER_MOVE_SPEED)
             Loci.Commands.set_property(entity_id, "is_boosting", "false")
             Loci.Log.info(string.format("[Skills] Entity %d Speed Boost ended", entity_id))
         end
     end
 end
+
+--- Cleans up any pending cooldowns and movement state for a disconnected player.
+function skills.cleanup_player(entity_id)
+    movement.cleanup_player(entity_id)
+    local prefix = "cd:" .. tostring(entity_id) .. ":"
+    for timer_id, _ in dpairs(active_cooldowns) do
+        if string.sub(timer_id, 1, #prefix) == prefix then
+            active_cooldowns[timer_id] = nil
+        end
+    end
+end
 ```
 
-2. Add the `config.ABILITY_BOOST` branch inside `skills.cast` right before `return false, "Unknown ability"`:
+2. Replace the end of `skills.cast` (from Shockwave's `Loci.Log.info(...)` through `return false, "Unknown ability"` and `end`) with the block below. Notice that `elseif ability_id == config.ABILITY_BOOST` goes **after Shockwave's `return true` and before the `end` that closes the `if`/`elseif` chain**:
 
 ```lua
+        Loci.Log.info(string.format("[Skills] Entity %d cast Shockwave (%d targets scanned)", entity_id, #nearby))
+        return true
     elseif ability_id == config.ABILITY_BOOST then
         Loci.Commands.set_move_speed(entity_id, config.BOOST_SPEED)
+        movement.refresh_directional_speed(entity_id, config.BOOST_SPEED)
         Loci.Commands.set_property(entity_id, "is_boosting", "true")
 
         Loci.Commands.start_timer("boost_end:" .. tostring(entity_id), config.BOOST_DURATION_TICKS)
@@ -182,9 +246,17 @@ end
 
         Loci.Log.info(string.format("[Skills] Entity %d activated Speed Boost!", entity_id))
         return true
+    end
+
+    return false, "Unknown ability"
+end
 ```
 
 ### 3.4. Run and Test Your Custom Arena
+
+> **Before switching servers (free UDP port `8080`):**
+> 1. Exit any open CLI clients with `quit`.
+> 2. Stop the Step 1 server: press `Ctrl+C` in Terminal 1 if started with `docker compose up --build` (or run `docker compose stop server` from another terminal), or type `stop` if started with `cargo run`. Wait for it to exit cleanly before launching `my_arena`.
 
 **With Docker:**
 ```bash
@@ -202,14 +274,14 @@ cargo run -- --script-path my_arena/main.lua --map my_arena
 cargo run --bin client
 ```
 
-In the CLI client, run:
+In the CLI client, run (using `move 0 0.1` so Alice moves vertically away from the center wall):
 ```text
 join Alice
+move 0 0.1
 action 3
-move 1 0
 status
 ```
-You will see `vel=(1.6, 0.0)` and `is_boosting=true`. Wait 2 seconds and run `status` again — `is_boosting` flips back to `false` automatically!
+You will see `vel=(0.0, 0.16)` and `is_boosting=true`. Wait 2 seconds without sending another `move` and run `status` again — `vel` drops back to `(0.0, 0.08)` and `is_boosting` flips to `false` automatically!
 
 *(In a Love2D client using [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d), `entity.is_boosting` is automatically cast to a Lua `boolean`, so you can draw a trail effect with `if entity.is_boosting then ... end` and trigger sound FX inside `loci.on_action_cast`.)*
 
@@ -219,6 +291,9 @@ You will see `vel=(1.6, 0.0)` and `is_boosting=true`. Wait 2 seconds and run `st
 
 Because `loci2d` embeds the entire VFS bundle of `my_arena/` inside the `.loci` header, any machine (x86_64 or ARM64) can verify the match without external scripts.
 
+> **Before recording (free UDP port `8080`):**
+> Exit open CLI clients with `quit` and stop the Step 3.4 server (`stop` in the server terminal or `Ctrl+C` / `docker compose stop server`).
+>
 > **Important:** Always pass a distinct `--map` name (e.g. `--map my_arena`, not `default_arena`) so `--verify` loads the embedded VFS payload instead of `scripts/default_arena/main.lua`.
 
 ### With Docker
@@ -226,11 +301,21 @@ Because `loci2d` embeds the entire VFS bundle of `my_arena/` inside the `.loci` 
 # 1. Start server with recording enabled
 docker compose run --rm --service-ports --use-aliases -v "$PWD/my_arena:/game:ro" server --script-path /game/main.lua --map my_arena --record /replays/my_match.loci
 
-# 2. Play in another terminal with: docker compose run --rm client
+# 2. Play in Terminal 2 with: docker compose run --rm client (try join Alice, move 0 0.1, action 3, quit)
 # 3. Type 'stop' in the server terminal to flush and close the .loci file cleanly
 
 # 4. Verify determinism headlessly
 docker compose run --rm server --replay /replays/my_match.loci --verify
+
+# 5. Broadcast the replay to spectators (Terminal 1)
+docker compose run --rm --use-aliases server \
+  --replay /replays/my_match.loci \
+  --broadcast 0.0.0.0:8080 \
+  --speed 1.0
+
+# 6. Watch live in spectator mode (Terminal 2)
+docker compose run --rm client \
+  --server server:8080 --spectate
 ```
 
 ### With Local Cargo
@@ -250,6 +335,7 @@ cargo run --bin client -- --spectate
 
 You should see:
 `✅ Replay Verification Passed: ... ticks, ... frames, ... checkpoints verified.`
+And in spectator mode you will see live `ActionBroadcast` events (including `ability=3`) and `WorldState` snapshots.
 
 ---
 
