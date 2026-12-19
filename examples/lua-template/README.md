@@ -22,14 +22,22 @@ When `--script-path examples/lua-template/main.lua` is passed to `loci2d`, the e
 ### 1. Start the Server with This Template
 From the repository root:
 ```bash
-cargo run -- --script-path examples/lua-template/main.lua
+cargo run -- --script-path examples/lua-template/main.lua --map lua_template
+```
+Or using Docker (zero Rust/Lua installation):
+```bash
+docker compose up --build
 ```
 Or using a standalone release binary:
 ```bash
-./loci2d --script-path examples/lua-template/main.lua
+./loci2d --script-path examples/lua-template/main.lua --map lua_template
 ```
 
 ### 2. Connect Clients
+- **Docker CLI client:**
+  ```bash
+  docker compose run --rm client
+  ```
 - **Love2D graphical client:**
   ```bash
   love examples/love2d
@@ -58,5 +66,6 @@ cargo run -- --replay template.loci --verify
 ```
 
 ## Reference
+- [15-Minute Quickstart Tutorial](../../docs/quickstart.md) ([PT-BR](../../docs/quickstart.pt-BR.md))
 - [Server Lua Scripting API Reference](../../docs/lua-scripting-api.md) ([PT-BR](../../docs/lua-scripting-api.pt-BR.md))
 - [Phase 6.5.4 Lua Template Spec](../../docs/roadmap-specs/phase6.5.4-lua-template-spec.md)

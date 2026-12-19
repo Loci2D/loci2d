@@ -1,6 +1,8 @@
 # Loci2D Server Lua Scripting API Reference
 
 > 🌐 *Leia em [Português (Brasil)](lua-scripting-api.pt-BR.md)*
+>
+> 🚀 *New to Loci2D? Start with the [15-Minute Quickstart Tutorial](quickstart.md).*
 
 Authoritative game rules in `loci2d` run inside a **sandboxed, deterministic Lua 5.4 VM** (`mlua`) embedded in each `Instance`. Scripts never mutate Rust world state directly; instead, they read canonical snapshots via `Loci.*` and enqueue deferred mutations via `Loci.Commands.*`.
 

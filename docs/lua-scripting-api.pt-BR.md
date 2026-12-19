@@ -1,6 +1,8 @@
 # Referência da API de Scripting Lua do Servidor Loci2D
 
 > 🌐 *Read in [English](lua-scripting-api.md)*
+>
+> 🚀 *Primeira vez com Loci2D? Comece pelo [Tutorial de Início Rápido em 15 Minutos](quickstart.pt-BR.md).*
 
 As regras autoritativas de jogo no `loci2d` rodam dentro de uma **VM Lua 5.4 sandboxed e determinística** (`mlua`) embutida em cada `Instance`. Os scripts nunca alteram o estado Rust diretamente; em vez disso, leem snapshots canônicos via `Loci.*` e enfileiram mutações adiadas via `Loci.Commands.*`.
 

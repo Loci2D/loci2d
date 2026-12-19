@@ -1,0 +1,13 @@
+target/
+.git/
+.github/
+*.loci
+*.csv
+.env
+.DS_Store
+docs/
+tests/
+tools/
+examples/godot/
+examples/python/
+examples/love2d/
