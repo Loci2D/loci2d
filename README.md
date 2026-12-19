@@ -3,6 +3,8 @@
 > **loci2d takes the hardest part of making a multiplayer game — networking — off your plate so you can focus on building the game itself.**
 >
 > 🌐 *Read this in [Português (Brasil)](README.pt-BR.md)*
+>
+> 🚀 **New here?** Follow the **[15-Minute Quickstart Tutorial](docs/quickstart.md)** (supports zero-install **Docker** or local **Cargo**).
 
 Ever shelved a co-op or PvP game idea because "the networking is too hard"? That's exactly the problem loci2d exists to solve. It's an authoritative, deterministic 2D multiplayer game server written in Rust that sits in front of any client engine — Godot, Love2D, Python, or your own C++/WASM client. Your engine handles rendering and feel; loci2d owns the simulation, synchronization, and fairness.
 
@@ -144,6 +146,17 @@ To launch both the server and the Love2D client together:
 ```bash
 ./tools/run_dev.sh
 ```
+
+### Method 3: Zero-Install Docker Quickstart
+Try the server (`examples/lua-template/`) and interactive CLI client without installing Rust or Lua:
+```bash
+# Terminal 1 — Start authoritative server on UDP 8080
+docker compose up --build
+
+# Terminal 2 — Connect an interactive CLI client
+docker compose run --rm client
+```
+See the **[15-Minute Quickstart Tutorial](docs/quickstart.md)** for customizing abilities and verifying `.loci` replays inside Docker.
 
 ---
 

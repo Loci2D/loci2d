@@ -1,0 +1,26 @@
+services:
+  server:
+    image: loci2d-quickstart:local
+    build: .
+    ports:
+      - "${LOCI_PORT:-8080}:8080/udp"
+    environment:
+      BIND_ADDR: "0.0.0.0:8080"
+      LOCI_LOG: "${LOCI_LOG:-info}"
+    volumes:
+      - ./examples/lua-template:/game:ro
+      - loci2d_replays:/replays
+    command: ["--script-path", "/game/main.lua", "--map", "lua_template"]
+    stop_signal: SIGINT
+
+  client:
+    image: loci2d-quickstart:local
+    build: .
+    entrypoint: ["loci2d-client"]
+    command: ["--server", "server:8080"]
+    stdin_open: true
+    tty: true
+    profiles: ["cli"]
+
+volumes:
+  loci2d_replays:

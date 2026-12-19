@@ -95,10 +95,10 @@ Este documento detalha os sub-marcos para a Fase 6.5 do projeto **loci2d**. A Fa
 
 ## 6.5.5: Documentação Acessível
 
-* [ ] **Tutorial de Início Rápido (Quickstart):**
-  - Criar um tutorial prático "Seu Primeiro Jogo Multiplayer em 15 Minutos" (ex: um jogo simples de Arena 2D ou Pega-Pega).
-* [ ] **Container de Quickstart (Docker):**
-  - Adicionar `Dockerfile` / `docker-compose.yml` para teste de início rápido sem instalação prévia (adiado da 6.5.4).
+* [x] **Tutorial de Início Rápido (Quickstart):**
+  - Criado o tutorial prático "Seu Primeiro Jogo Multiplayer em 15 Minutos" ([quickstart.pt-BR.md](quickstart.pt-BR.md) · [quickstart.md](quickstart.md)).
+* [x] **Container de Quickstart (Docker):**
+  - Adicionados [`Dockerfile`](../Dockerfile), [`.dockerignore`](../.dockerignore) e [`docker-compose.yml`](../docker-compose.yml) para teste de início rápido sem instalação prévia e verificação de replays.
 * [x] **Referência da API Lua:**
   - Criar uma referência completa e didática da API de scripting em Lua com exemplos prontos para uso em todos os callbacks do motor ([lua-scripting-api.pt-BR.md](lua-scripting-api.pt-BR.md)).
 

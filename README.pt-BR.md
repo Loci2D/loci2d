@@ -3,6 +3,8 @@
 > **loci2d elimina a parte mais difícil de fazer um jogo multiplayer — a rede — pra você focar no jogo em si.**
 >
 > 🌐 *Read this in [English](README.md)*
+>
+> 🚀 **Começando agora?** Siga o **[Tutorial de Início Rápido em 15 Minutos](docs/quickstart.pt-BR.md)** (funciona com **Docker** sem instalação ou **Cargo** local).
 
 Já engavetou uma ideia de jogo cooperativo ou PvP porque "a parte de rede é complicada demais"? É exatamente esse problema que o loci2d resolve. Ele é um servidor de jogos 2D multiplayer autoritativo e determinístico, escrito em Rust, que você conecta com qualquer engine cliente — Godot, Love2D, Python, ou seu próprio cliente em C++/WASM. Sua engine cuida da renderização e da movimentação do jogo; o loci2d cuida da simulação, da sincronização e das regras da partida.
 
@@ -144,6 +146,17 @@ Para iniciar o servidor e abrir o cliente Love2D automaticamente com um único c
 ```bash
 ./tools/run_dev.sh
 ```
+
+### Método 3: Quickstart com Docker (Sem Instalação)
+Teste o servidor (`examples/lua-template/`) e o cliente CLI interativo sem instalar Rust ou Lua:
+```bash
+# Terminal 1 — Subir o servidor autoritativo na porta UDP 8080
+docker compose up --build
+
+# Terminal 2 — Conectar um cliente CLI interativo
+docker compose run --rm client
+```
+Veja o **[Tutorial de Início Rápido em 15 Minutos](docs/quickstart.pt-BR.md)** para customizar habilidades e verificar replays `.loci` no Docker.
 
 ---
 
