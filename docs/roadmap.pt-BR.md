@@ -98,18 +98,17 @@ Este documento descreve as fases de desenvolvimento, metas e marcos técnicos pa
 ---
 
 ### Fase 6.5: Validação, Experiência do Desenvolvedor (DX) & Estabilização de API
-> **Foco do Marco:** Pausa temporária na adição de novas funcionalidades estruturais para focar na estabilidade da versão v0.6.x, DX, abstração de clientes e documentação amigável antes de avançar para a infraestrutura de múltiplas salas.
+> **Status do Marco:** **Encerrado com ressalvas documentadas (`2026-12-18`)** — Pausa estratégica da [ADR-0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md) encerrada; retomada da `v0.7` autorizada.
 
 > [!NOTE]
-> **Pausa Estratégica (Consolidação da v0.6.x):** Ao atingir a Fase 6, o `loci2d` alcança uma pilha multiplayer em LAN totalmente jogável e determinística. O desenvolvimento de novas funcionalidades será pausado temporariamente para validar o motor, coletar feedback e refinar a API pública.
-> 
-> Devido à natureza heterogênea deste marco (abrangendo SDKs de clientes, documentação e arquitetura da engine), o roadmap detalhado e as sub-especificações para a Fase 6.5 foram movidos para um documento dedicado.
-> 
-> **[Veja o Roadmap completo da Fase 6.5 aqui](phase6.5-roadmap.pt-BR.md)** (Veja a [ADR 0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md) para detalhes).
+> **Pausa Estratégica Encerrada (`v0.6.x`):** A Fase 6.5 (`6.5.0`–`6.5.6`) entregou desacoplamento estrito Lua/estado, `sdk-love2d`, template Lua modular, cliente CLI refatorado, Quickstart + Docker e ordenação compartilhada `last_movement_sequence_id`. A validação quantitativa em rede física permaneceu parcialmente pendente pela ausência de telemetria preservada no playtest presencial (e o gate integrado da Rodada 2 segue em `GATE FAIL` por dois itens em repositórios irmãos); a equipe aceitou essa exceção com base nos testes automatizados 3v3 e benchmarks isolados em loopback a 30 Hz, transferindo a coleta empírica para o playtest WAN da Fase 7.
+>
+> **[Roadmap da Fase 6.5](phase6.5-roadmap.pt-BR.md)** · **[Relatório de Validação da Fase 6.5](phase6.5-validation-report.pt-BR.md)** (Veja a [ADR 0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md)).
 
 ---
 
 ### Fase 7: Gerenciador de Múltiplas Instâncias e Salas
+> **Spec em Rascunho:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(plano de 7–10 dias para MVP multi-salas + prontidão para playtest WAN)*
 
 * [ ] **Ciclo de Vida Dinâmico de Salas**:
   - Alocar, configurar (mapa, scripts, tick rate, limite de jogadores) e destruir salas de jogo dinamicamente.

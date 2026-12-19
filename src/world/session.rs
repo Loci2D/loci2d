@@ -22,6 +22,14 @@ pub struct ClientSession {
     pub connected_at: Instant,
     pub last_seen: Instant,
     pub state: SessionState,
+    /// Highest non-zero movement sequence (`MoveIntent` or `MoveToPositionIntent`)
+    /// observed in the current connection epoch, including Lua-rejected intents.
+    /// `None` until the first sequenced movement arrives.
+    ///
+    /// Note: `sequence_id == 0` bypasses sequence filtering for backwards compatibility;
+    /// mixing sequenced (`> 0`) and unsequenced (`== 0`) movement intents within the
+    /// same session weakens ordering guarantees.
+    pub last_movement_sequence_id: Option<u64>,
 }
 
 impl ClientSession {
@@ -42,6 +50,7 @@ impl ClientSession {
             connected_at: now,
             last_seen: now,
             state: SessionState::Active,
+            last_movement_sequence_id: None,
         }
     }
 

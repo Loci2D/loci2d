@@ -79,6 +79,33 @@ pub struct ActiveTimer {
     pub remaining_ticks: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkDiagnosticsSnapshot {
+    pub movement_intents_received: u64,
+    pub stale_movement_dropped: u64,
+    pub duplicate_movement_dropped: u64,
+}
+
+/// Non-canonical per-instance network diagnostics counters (excluded from
+/// deterministic state hashing and replay verification).
+#[derive(Debug, Default)]
+pub struct NetworkDiagnostics {
+    pub movement_intents_received: std::sync::atomic::AtomicU64,
+    pub stale_movement_dropped: std::sync::atomic::AtomicU64,
+    pub duplicate_movement_dropped: std::sync::atomic::AtomicU64,
+}
+
+impl NetworkDiagnostics {
+    pub fn snapshot(&self) -> NetworkDiagnosticsSnapshot {
+        use std::sync::atomic::Ordering;
+        NetworkDiagnosticsSnapshot {
+            movement_intents_received: self.movement_intents_received.load(Ordering::Relaxed),
+            stale_movement_dropped: self.stale_movement_dropped.load(Ordering::Relaxed),
+            duplicate_movement_dropped: self.duplicate_movement_dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
 // [2026-08-08] Allowed dead_code: fields like id and tick_rate are essential metadata for multi-room management (Phase 5).
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -112,6 +139,7 @@ pub struct Instance {
     // Phase 6.5.3-1 Additions: Transient action broadcasts for clients
     pub(crate) tick_actions: Vec<ActionBroadcast>,
     pending_responses: Vec<(SocketAddr, ServerResponse)>,
+    network_diagnostics: std::sync::Arc<NetworkDiagnostics>,
     // NOTE: Cell<u64> is intentionally not PartialEq-comparable. Instance equality
     // must be established via canonical_hash(), not structural comparison.
     // TODO(Phase 7+): If Instance is ever moved to a multi-threaded runtime,
@@ -169,6 +197,7 @@ impl Instance {
             active_timers: BTreeMap::new(),
             tick_actions: Vec::new(),
             pending_responses: Vec::new(),
+            network_diagnostics: std::sync::Arc::new(NetworkDiagnostics::default()),
             next_entity_id: std::cell::Cell::new(1),
             next_obstacle_id: std::cell::Cell::new(1),
             next_session_id: 1,
@@ -186,6 +215,14 @@ impl Instance {
 
     pub fn drain_pending_responses(&mut self) -> Vec<(SocketAddr, ServerResponse)> {
         std::mem::take(&mut self.pending_responses)
+    }
+
+    pub fn network_diagnostics(&self) -> NetworkDiagnosticsSnapshot {
+        self.network_diagnostics.snapshot()
+    }
+
+    pub fn network_diagnostics_handle(&self) -> std::sync::Arc<NetworkDiagnostics> {
+        std::sync::Arc::clone(&self.network_diagnostics)
     }
 
     fn generate_session_token(&self, session_id: u64, entity_id: u64) -> String {
@@ -374,6 +411,36 @@ impl Instance {
                     None => return ApplyIntentResult::Ok(None),
                 };
                 session.refresh_activity();
+                let is_movement = matches!(inner_intent, Intent::Move(_) | Intent::MoveToPos(_));
+                if is_movement {
+                    self.network_diagnostics
+                        .movement_intents_received
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if sequence_id > 0 {
+                        if let Some(last_seq) = session.last_movement_sequence_id
+                            && sequence_id <= last_seq
+                        {
+                            if sequence_id < last_seq {
+                                self.network_diagnostics
+                                    .stale_movement_dropped
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                self.network_diagnostics
+                                    .duplicate_movement_dropped
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            crate::log_debug!(
+                                "Network",
+                                "Dropping stale/duplicate movement intent for EntityId {} (seq {} <= last {})",
+                                session.entity_id,
+                                sequence_id,
+                                last_seq
+                            );
+                            return ApplyIntentResult::Ok(None);
+                        }
+                        session.last_movement_sequence_id = Some(sequence_id);
+                    }
+                }
                 (session.entity_id, String::new(), None)
             }
         };
@@ -464,6 +531,7 @@ impl Instance {
                 if let Some(mut session) = self.disconnected_sessions.remove(&entity_id) {
                     session.addr = addr;
                     session.state = SessionState::Active;
+                    session.last_movement_sequence_id = None;
                     session.refresh_activity();
                     let session_token = session.session_token.clone();
                     self.sessions.insert(addr, session);
@@ -484,8 +552,12 @@ impl Instance {
                 if let Some(&old_addr) = self.entity_to_addr.get(&entity_id)
                     && let Some(mut session) = self.sessions.remove(&old_addr)
                 {
+                    let rebind_socket = old_addr != addr;
                     session.addr = addr;
                     session.state = SessionState::Active;
+                    if rebind_socket {
+                        session.last_movement_sequence_id = None;
+                    }
                     session.refresh_activity();
                     let session_token = session.session_token.clone();
                     self.sessions.insert(addr, session);
