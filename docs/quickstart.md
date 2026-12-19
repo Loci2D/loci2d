@@ -195,7 +195,26 @@ end
 return movement
 ```
 
-### 3.3. Implement Ability 3 & Timer Expiry in `my_arena/src/skills.lua`
+### 3.3. Clear Directional Input on Respawn in `my_arena/src/player.lua`
+
+If a player is eliminated while Speed Boost is active, `player.respawn` resets `entity.velocity` to `(0, 0)`. Without clearing `last_move_input`, expiring the boost timer later would re-apply their pre-death directional velocity. Replace `player.respawn` (from `--- Teleports a player back to their team spawn` through its `end`) with:
+
+```lua
+local movement = require("src.movement")
+
+--- Teleports a player back to their team spawn, clears directional input, and restores full HP.
+function player.respawn(entity_id)
+    local team_num = tonumber(Loci.get_entity_property(entity_id, "team")) or 1
+    local spawn = player.get_team_spawn(team_num)
+
+    movement.cleanup_player(entity_id)
+    write_hp(entity_id, config.INITIAL_HP)
+    Loci.Commands.set_velocity(entity_id, Loci.Vector2(0, 0))
+    Loci.Commands.set_position(entity_id, Loci.Vector2(spawn.x, spawn.y))
+end
+```
+
+### 3.4. Implement Ability 3 & Timer Expiry in `my_arena/src/skills.lua`
 
 1. Replace `skills.handle_timer_complete` and `skills.cleanup_player` so `boost_end:<entity_id>` restores `config.PLAYER_MOVE_SPEED`, refreshes any active directional velocity, and flips `is_boosting` back to `"false"`:
 
@@ -252,7 +271,7 @@ end
 end
 ```
 
-### 3.4. Run and Test Your Custom Arena
+### 3.5. Run and Test Your Custom Arena
 
 > **Before switching servers (free UDP port `8080`):**
 > 1. Exit any open CLI clients with `quit`.
@@ -281,7 +300,7 @@ move 0 0.1
 action 3
 status
 ```
-You will see `vel=(0.0, 0.16)` and `is_boosting=true`. Wait 2 seconds without sending another `move` and run `status` again — `vel` drops back to `(0.0, 0.08)` and `is_boosting` flips to `false` automatically!
+The CLI rounds velocities to one decimal place, so you will see `vel=(0.0, 0.2)` (`0.16` internally) and `is_boosting=true`. Wait 2 seconds without sending another `move` and run `status` again — `vel` drops back to `(0.0, 0.1)` (`0.08` internally) and `is_boosting` flips to `false` automatically!
 
 *(In a Love2D client using [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d), `entity.is_boosting` is automatically cast to a Lua `boolean`, so you can draw a trail effect with `if entity.is_boosting then ... end` and trigger sound FX inside `loci.on_action_cast`.)*
 
@@ -292,7 +311,7 @@ You will see `vel=(0.0, 0.16)` and `is_boosting=true`. Wait 2 seconds without se
 Because `loci2d` embeds the entire VFS bundle of `my_arena/` inside the `.loci` header, any machine (x86_64 or ARM64) can verify the match without external scripts.
 
 > **Before recording (free UDP port `8080`):**
-> Exit open CLI clients with `quit` and stop the Step 3.4 server (`stop` in the server terminal or `Ctrl+C` / `docker compose stop server`).
+> Exit open CLI clients with `quit` and stop the Step 3.5 server by typing `stop` in the server terminal (or pressing `Ctrl+C`) and waiting for `Shutdown complete`.
 >
 > **Important:** Always pass a distinct `--map` name (e.g. `--map my_arena`, not `default_arena`) so `--verify` loads the embedded VFS payload instead of `scripts/default_arena/main.lua`.
 

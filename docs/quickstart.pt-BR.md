@@ -195,7 +195,26 @@ end
 return movement
 ```
 
-### 3.3. Implemente a Habilidade 3 e o Timer em `my_arena/src/skills.lua`
+### 3.3. Limpe a Direção no Respawn em `my_arena/src/player.lua`
+
+Se um jogador for eliminado durante o Speed Boost, `player.respawn` zera `entity.velocity` para `(0, 0)`. Sem limpar `last_move_input`, a expiração do timer após o respawn reaplicaria a velocidade direcional anterior à morte. Substitua `player.respawn` (de `--- Teleports a player back to their team spawn` até o `end` da função) por:
+
+```lua
+local movement = require("src.movement")
+
+--- Teleports a player back to their team spawn, clears directional input, and restores full HP.
+function player.respawn(entity_id)
+    local team_num = tonumber(Loci.get_entity_property(entity_id, "team")) or 1
+    local spawn = player.get_team_spawn(team_num)
+
+    movement.cleanup_player(entity_id)
+    write_hp(entity_id, config.INITIAL_HP)
+    Loci.Commands.set_velocity(entity_id, Loci.Vector2(0, 0))
+    Loci.Commands.set_position(entity_id, Loci.Vector2(spawn.x, spawn.y))
+end
+```
+
+### 3.4. Implemente a Habilidade 3 e o Timer em `my_arena/src/skills.lua`
 
 1. Substitua `skills.handle_timer_complete` e `skills.cleanup_player` para que `boost_end:<entity_id>` restaure `config.PLAYER_MOVE_SPEED`, atualize qualquer movimento direcional ativo e volte `is_boosting` para `"false"`:
 
@@ -252,7 +271,7 @@ end
 end
 ```
 
-### 3.4. Execute e Teste Sua Arena Customizada
+### 3.5. Execute e Teste Sua Arena Customizada
 
 > **Antes de trocar de servidor (libere a porta UDP `8080`):**
 > 1. Saia dos clientes CLI abertos com `quit`.
@@ -281,7 +300,7 @@ move 0 0.1
 action 3
 status
 ```
-Você verá `vel=(0.0, 0.16)` e `is_boosting=true`. Aguarde 2 segundos sem enviar outro `move` e rode `status` novamente — `vel` volta para `(0.0, 0.08)` e `is_boosting` muda para `false` automaticamente!
+O CLI exibe velocidades arredondadas para uma casa decimal, então você verá `vel=(0.0, 0.2)` (`0.16` internamente) e `is_boosting=true`. Aguarde 2 segundos sem enviar outro `move` e rode `status` novamente — `vel` volta para `(0.0, 0.1)` (`0.08` internamente) e `is_boosting` muda para `false` automaticamente!
 
 *(Em um cliente Love2D com [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d), `entity.is_boosting` é convertido automaticamente para `boolean` em Lua, permitindo desenhar um rastro com `if entity.is_boosting then ... end` e disparar áudio no `loci.on_action_cast`.)*
 
@@ -292,7 +311,7 @@ Você verá `vel=(0.0, 0.16)` e `is_boosting=true`. Aguarde 2 segundos sem envia
 Como o `loci2d` embute todo o VFS de `my_arena/` no cabeçalho do arquivo `.loci`, qualquer máquina (`x86_64` ou `ARM64`) pode verificar a partida sem precisar dos scripts externos.
 
 > **Antes de gravar (libere a porta UDP `8080`):**
-> Saia dos clientes CLI abertos com `quit` e encerre o servidor do Passo 3.4 (`stop` no terminal do servidor ou `Ctrl+C` / `docker compose stop server`).
+> Saia dos clientes CLI abertos com `quit` e encerre o servidor do Passo 3.5 digitando `stop` no terminal do servidor (ou pressionando `Ctrl+C`) e aguardando `Shutdown complete`.
 >
 > **Importante:** Sempre use um `--map` próprio (ex.: `--map my_arena`, diferente de `default_arena`) para que o `--verify` carregue o VFS embutido no replay em vez de `scripts/default_arena/main.lua`.
 

@@ -56,8 +56,8 @@ fn build_custom_arena_from_doc(doc_rel_path: &str) -> tempfile::TempDir {
     let blocks = extract_lua_blocks(&doc_text);
     assert_eq!(
         blocks.len(),
-        4,
-        "{} must contain exactly 4 ```lua code blocks (config, movement, skills timer/cleanup, skills.cast)",
+        5,
+        "{} must contain exactly 5 ```lua code blocks (config, movement, player.respawn, skills timer/cleanup, skills.cast)",
         doc_rel_path
     );
 
@@ -86,7 +86,24 @@ fn build_custom_arena_from_doc(doc_rel_path: &str) -> tempfile::TempDir {
     let mov_patched = format!("{}{}\n", &mov_src[..mov_start], blocks[1].trim_end());
     fs::write(&mov_path, mov_patched).unwrap();
 
-    // 3. Patch src/skills.lua (timer/cleanup + end of skills.cast)
+    // 3. Patch src/player.lua (replace player.respawn)
+    let player_path = arena_dir.join("src").join("player.lua");
+    let player_src = fs::read_to_string(&player_path).unwrap();
+    let respawn_start = player_src
+        .find("--- Teleports a player back to their team spawn")
+        .expect("player.lua respawn anchor");
+    let join_start = player_src
+        .find("--- Initializes a newly connected player entity.")
+        .expect("player.lua join anchor");
+    let player_patched = format!(
+        "{}{}\n\n{}",
+        &player_src[..respawn_start],
+        blocks[2].trim_end(),
+        &player_src[join_start..]
+    );
+    fs::write(&player_path, player_patched).unwrap();
+
+    // 4. Patch src/skills.lua (timer/cleanup + end of skills.cast)
     let skills_path = arena_dir.join("src").join("skills.lua");
     let skills_src = fs::read_to_string(&skills_path).unwrap();
 
@@ -99,7 +116,7 @@ fn build_custom_arena_from_doc(doc_rel_path: &str) -> tempfile::TempDir {
     let with_timer = format!(
         "{}{}\n\n{}",
         &skills_src[..timer_start],
-        blocks[2].trim_end(),
+        blocks[3].trim_end(),
         &skills_src[cast_start..]
     );
 
@@ -113,7 +130,7 @@ fn build_custom_arena_from_doc(doc_rel_path: &str) -> tempfile::TempDir {
     let skills_patched = format!(
         "{}{}\n\n{}",
         &with_timer[..end_cast_start],
-        blocks[3].trim_end(),
+        blocks[4].trim_end(),
         &with_timer[collision_start..]
     );
     fs::write(&skills_path, skills_patched).unwrap();
@@ -426,16 +443,56 @@ fn verify_doc_speed_boost(doc_rel_path: &str) {
         "Carol moveto boosted speed",
     );
 
-    // Advance until boost expires while Carol is still navigating
-    for t in 124..=182 {
+    // Advance ticks 124..=177, then start a fresh moveto at tick 178 so Carol is still
+    // in transit when boost expires on tick 182
+    for t in 124..=177 {
         instance.tick_without_timeouts(t).unwrap();
     }
+    instance.entities.get_mut(&carol_id).unwrap().position =
+        DeterministicVector2::from_f32(-25.0, -15.0);
+    send_intent(
+        &mut instance,
+        addr_c,
+        client_intent::Intent::MoveToPos(MoveToPositionIntent {
+            target_position: Some(to_vec2(25.0, -15.0)),
+        }),
+    )
+    .unwrap();
+
+    for t in 178..=181 {
+        instance.tick_without_timeouts(t).unwrap();
+    }
+    assert_eq!(
+        instance.entities[&carol_id]
+            .navigation
+            .as_ref()
+            .and_then(|n| n.target),
+        Some(DeterministicVector2::from_f32(25.0, -15.0)),
+        "Tick 181: navigation target must remain active"
+    );
+    assert_near(
+        instance.entities[&carol_id].velocity.x.to_num::<f32>(),
+        1.6,
+        0.005,
+        "Tick 181 effective vel.x",
+    );
+
+    // Tick 182: boost expires -> move_speed returns to 0.8 and target stays active
+    instance.tick_without_timeouts(182).unwrap();
     assert_eq!(
         instance.entities[&carol_id]
             .properties
             .get("is_boosting")
             .map(String::as_str),
         Some("false")
+    );
+    assert_eq!(
+        instance.entities[&carol_id]
+            .navigation
+            .as_ref()
+            .and_then(|n| n.target),
+        Some(DeterministicVector2::from_f32(25.0, -15.0)),
+        "Tick 182: boost expiry must NOT cancel active moveto target"
     );
     assert_near(
         instance.entities[&carol_id]
@@ -446,7 +503,152 @@ fn verify_doc_speed_boost(doc_rel_path: &str) {
             .to_num::<f32>(),
         0.8,
         0.005,
-        "Carol moveto restored base speed",
+        "Tick 182 moveto restored base speed",
+    );
+    assert_near(
+        instance.entities[&carol_id].velocity.x.to_num::<f32>(),
+        1.6,
+        0.005,
+        "Tick 182 effective vel.x (pre-navigation step)",
+    );
+
+    // Tick 183: navigation updates velocity to 0.8 while keeping target active
+    instance.tick_without_timeouts(183).unwrap();
+    assert_eq!(
+        instance.entities[&carol_id]
+            .navigation
+            .as_ref()
+            .and_then(|n| n.target),
+        Some(DeterministicVector2::from_f32(25.0, -15.0)),
+        "Tick 183: navigation target must remain active after deceleration"
+    );
+    assert_near(
+        instance.entities[&carol_id].velocity.x.to_num::<f32>(),
+        0.8,
+        0.005,
+        "Tick 183 effective vel.x",
+    );
+
+    // -------------------------------------------------------------------------
+    // Scenario D: Elimination + respawn during boost clears directional input
+    // -------------------------------------------------------------------------
+    let mut respawn_inst = Instance::new(1, 30, 60, 42).with_grace_period_secs(0);
+    respawn_inst
+        .load_script_from_file(&main_lua)
+        .unwrap_or_else(|e| panic!("{} failed to load: {}", doc_rel_path, e));
+
+    let addr_r1: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+    let addr_r2: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+    for (addr, name) in [(addr_r1, "Alice"), (addr_r2, "Bob")] {
+        send_intent(
+            &mut respawn_inst,
+            addr,
+            client_intent::Intent::Join(JoinIntent {
+                player_name: name.to_string(),
+                schema_version: SCHEMA_VERSION,
+                session_token: String::new(),
+            }),
+        )
+        .unwrap();
+    }
+
+    let r_alice = respawn_inst.sessions[&addr_r1].entity_id;
+    let r_bob = respawn_inst.sessions[&addr_r2].entity_id;
+
+    // Place Alice at (-12, 0) with 10 HP, and Bob at (-8, 0) (outside 3.0u bodyblock, inside 6.0u Shockwave)
+    respawn_inst
+        .entities
+        .get_mut(&r_alice)
+        .unwrap()
+        .properties
+        .insert("hp".to_string(), "10".to_string());
+    respawn_inst.entities.get_mut(&r_bob).unwrap().position =
+        DeterministicVector2::from_f32(-8.0, 0.0);
+
+    // Alice moves and activates Speed Boost
+    send_intent(
+        &mut respawn_inst,
+        addr_r1,
+        client_intent::Intent::Move(MoveIntent {
+            direction: Some(to_vec2(0.0, 0.1)),
+        }),
+    )
+    .unwrap();
+    send_intent(
+        &mut respawn_inst,
+        addr_r1,
+        client_intent::Intent::Action(ActionIntent {
+            ability_id: 3,
+            target_direction: None,
+        }),
+    )
+    .unwrap();
+    respawn_inst.tick_without_timeouts(1).unwrap();
+    respawn_inst.tick_without_timeouts(2).unwrap();
+
+    // Tick 3: Bob eliminates Alice with Shockwave -> Alice respawns at (-12, 0) with vel=(0, 0)
+    send_intent(
+        &mut respawn_inst,
+        addr_r2,
+        client_intent::Intent::Action(ActionIntent {
+            ability_id: 2,
+            target_direction: None,
+        }),
+    )
+    .unwrap();
+    respawn_inst.tick_without_timeouts(3).unwrap();
+    assert_eq!(
+        respawn_inst.entities[&r_alice]
+            .properties
+            .get("hp")
+            .map(String::as_str),
+        Some("100")
+    );
+    assert_eq!(
+        respawn_inst.entities[&r_alice].position,
+        DeterministicVector2::from_f32(-12.0, 0.0)
+    );
+    assert_eq!(
+        respawn_inst.entities[&r_alice].velocity,
+        DeterministicVector2::ZERO
+    );
+
+    // Advance through boost expiry (tick 60) and tick 61 with no new input from Alice
+    for t in 4..=59 {
+        respawn_inst.tick_without_timeouts(t).unwrap();
+    }
+    assert_eq!(
+        respawn_inst.entities[&r_alice].position,
+        DeterministicVector2::from_f32(-12.0, 0.0)
+    );
+    assert_eq!(
+        respawn_inst.entities[&r_alice].velocity,
+        DeterministicVector2::ZERO
+    );
+
+    respawn_inst.tick_without_timeouts(60).unwrap();
+    assert_eq!(
+        respawn_inst.entities[&r_alice]
+            .properties
+            .get("is_boosting")
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        respawn_inst.entities[&r_alice].velocity,
+        DeterministicVector2::ZERO,
+        "Tick 60: boost expiry after respawn must NOT restore pre-death velocity"
+    );
+
+    respawn_inst.tick_without_timeouts(61).unwrap();
+    assert_eq!(
+        respawn_inst.entities[&r_alice].velocity,
+        DeterministicVector2::ZERO
+    );
+    assert_eq!(
+        respawn_inst.entities[&r_alice].position,
+        DeterministicVector2::from_f32(-12.0, 0.0),
+        "Tick 61: respawned player must remain stationary at spawn"
     );
 }
 
