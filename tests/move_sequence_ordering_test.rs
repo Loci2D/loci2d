@@ -979,6 +979,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
     let start = Instant::now();
     let mut last_send = Instant::now();
     let mut step = 0u64;
+    let mut total_moves_sent = 0u64;
     let mut stale_moves_sent = 0u64;
 
     let mut snap_times: Vec<Instant> = Vec::with_capacity(512);
@@ -1035,6 +1036,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                 };
                 sock.send_to(&move_packet.encode_to_vec(), server_addr)
                     .unwrap();
+                total_moves_sent += 1;
 
                 // Inject a deliberate out-of-order stale MoveIntent on every 5th cadence
                 if step.is_multiple_of(5) && seqs[i] > 1 {
@@ -1045,6 +1047,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                     };
                     sock.send_to(&stale_packet.encode_to_vec(), server_addr)
                         .unwrap();
+                    total_moves_sent += 1;
                     stale_moves_sent += 1;
                 }
 
@@ -1065,10 +1068,20 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
     }
 
     let elapsed_secs = start.elapsed().as_secs_f64();
+
+    // Allow in-flight loopback movement packets to be processed before stopping the loop
+    let flush_deadline = Instant::now() + Duration::from_millis(500);
+    while diag.snapshot().movement_intents_received < total_moves_sent
+        && Instant::now() < flush_deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+
     running.store(false, Ordering::Relaxed);
     loop_handle.join().unwrap();
 
     let diag_snap = diag.snapshot();
+    let transport_lost_moves = total_moves_sent.saturating_sub(diag_snap.movement_intents_received);
 
     let mut tick_dts_ms: Vec<f64> = snap_times
         .windows(2)
@@ -1130,7 +1143,10 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
         "snapshot_bytes: min={} avg={:.1} max={}",
         min_bytes, avg_bytes, max_bytes
     );
-    println!("stale_moves_sent={}", stale_moves_sent);
+    println!(
+        "total_moves_sent={} stale_moves_sent={} transport_lost_moves={}",
+        total_moves_sent, stale_moves_sent, transport_lost_moves
+    );
     println!(
         "server_movement_intents_received={} server_stale_movement_dropped={} server_duplicate_movement_dropped={}",
         diag_snap.movement_intents_received,
@@ -1149,8 +1165,15 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
     }
 
     assert!(
-        diag_snap.stale_movement_dropped > 0,
-        "expected server to confirm dropped stale movement packets"
+        diag_snap.stale_movement_dropped + transport_lost_moves >= stale_moves_sent,
+        "expected server stale drops ({}) + transport loss ({}) >= stale moves sent ({})",
+        diag_snap.stale_movement_dropped,
+        transport_lost_moves,
+        stale_moves_sent
+    );
+    assert_eq!(
+        diag_snap.duplicate_movement_dropped, 0,
+        "unexpected duplicate movement drops in benchmark"
     );
     assert!(
         snap_times.len() >= 300,
