@@ -149,19 +149,23 @@ fn test_move_intent_drops_stale_and_duplicate_sequence_ids() {
         Some("2")
     );
     assert_eq!(
-        instance.get_session(&client).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&client)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(11)
     );
+    let diag = instance.network_diagnostics();
+    assert_eq!(diag.movement_intents_received, 5);
+    assert_eq!(diag.stale_movement_dropped, 2);
+    assert_eq!(diag.duplicate_movement_dropped, 1);
 }
 
 #[test]
-fn test_non_move_intents_do_not_advance_last_move_sequence_id() {
+fn test_non_movement_intents_do_not_advance_last_movement_sequence_id() {
     let script = r#"
         function on_move_intent(entity_id, dx, dy)
             Loci.Commands.set_velocity(entity_id, { x = dx * 3.0, y = dy * 3.0 })
-            return true
-        end
-        function on_nav_intent(entity_id, tx, ty)
             return true
         end
         function on_action(entity_id, ability_id, dx, dy)
@@ -185,7 +189,7 @@ fn test_non_move_intents_do_not_advance_last_move_sequence_id() {
     ));
     assert_eq!(instance.entities[&eid].velocity.x, I16F16::from_num(3));
 
-    // Interleaved higher-sequence Ping, Action, and MoveToPos must NOT advance last_move_sequence_id
+    // Interleaved higher-sequence Ping and Action must NOT advance last_movement_sequence_id
     assert!(matches!(
         instance.apply_intent_with_seq(client, 15, ping_pkt()),
         ApplyIntentResult::Ok(None)
@@ -194,29 +198,165 @@ fn test_non_move_intents_do_not_advance_last_move_sequence_id() {
         instance.apply_intent_with_seq(client, 16, action_pkt(1, 1.0, 0.0)),
         ApplyIntentResult::Ok(Some(_))
     ));
-    assert!(matches!(
-        instance.apply_intent_with_seq(client, 17, moveto_pkt(10.0, 0.0)),
-        ApplyIntentResult::Ok(Some(_))
-    ));
     assert_eq!(
-        instance.get_session(&client).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&client)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(10)
     );
 
-    // Move(0, 0) at seq=11 (< 17, > 10) MUST still be accepted
+    // Move(0, 0) at seq=11 (< 16, > 10) MUST still be accepted
     assert!(matches!(
         instance.apply_intent_with_seq(client, 11, move_pkt(0.0, 0.0)),
         ApplyIntentResult::Ok(Some(_))
     ));
     assert_eq!(instance.entities[&eid].velocity, DeterministicVector2::ZERO);
     assert_eq!(
-        instance.get_session(&client).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&client)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(11)
     );
 }
 
 #[test]
-fn test_rejected_move_still_advances_last_move_sequence_id() {
+fn test_delayed_move_does_not_cancel_newer_move_to_pos() {
+    let script = r#"
+        function on_move_intent(entity_id, dx, dy)
+            Loci.Commands.set_velocity(entity_id, { x = dx * 3.0, y = dy * 3.0 })
+            return true
+        end
+        function on_nav_intent(entity_id, tx, ty)
+            Loci.Commands.set_navigation_target(entity_id, { x = tx, y = ty })
+            Loci.Commands.set_move_speed(entity_id, 3.0)
+            return true
+        end
+    "#;
+
+    let mut instance = Instance::new(1, 30, 60, 42);
+    instance.load_script(script).unwrap();
+
+    let client = addr(10010);
+    instance.apply_intent_with_seq(client, 1, join_pkt("NavA", ""));
+    let eid = instance.get_session(&client).unwrap().entity_id;
+
+    // 1. Move(1, 0, seq=10)
+    assert!(matches!(
+        instance.apply_intent_with_seq(client, 10, move_pkt(1.0, 0.0)),
+        ApplyIntentResult::Ok(Some(_))
+    ));
+    // 2. MoveToPos(50, 0, seq=12) starts destination steering
+    assert!(matches!(
+        instance.apply_intent_with_seq(client, 12, moveto_pkt(50.0, 0.0)),
+        ApplyIntentResult::Ok(Some(_))
+    ));
+    assert_eq!(
+        instance
+            .get_session(&client)
+            .unwrap()
+            .last_movement_sequence_id,
+        Some(12)
+    );
+    assert_eq!(
+        instance.entities[&eid]
+            .navigation
+            .as_ref()
+            .and_then(|n| n.target),
+        Some(DeterministicVector2::from_f32(50.0, 0.0))
+    );
+
+    // 3. Delayed Move(0, 0, seq=11) must be dropped and MUST NOT clear navigation target
+    assert!(matches!(
+        instance.apply_intent_with_seq(client, 11, move_pkt(0.0, 0.0)),
+        ApplyIntentResult::Ok(None)
+    ));
+    assert_eq!(instance.network_diagnostics().stale_movement_dropped, 1);
+    assert_eq!(
+        instance.entities[&eid]
+            .navigation
+            .as_ref()
+            .and_then(|n| n.target),
+        Some(DeterministicVector2::from_f32(50.0, 0.0))
+    );
+
+    instance.tick(1).unwrap();
+    assert!(instance.entities[&eid].velocity.x > I16F16::ZERO);
+    assert!(instance.entities[&eid].position.x > I16F16::ZERO);
+}
+
+#[test]
+fn test_delayed_move_to_pos_does_not_override_newer_stop() {
+    let script = r#"
+        function on_move_intent(entity_id, dx, dy)
+            Loci.Commands.set_velocity(entity_id, { x = dx * 3.0, y = dy * 3.0 })
+            return true
+        end
+        function on_nav_intent(entity_id, tx, ty)
+            Loci.Commands.set_navigation_target(entity_id, { x = tx, y = ty })
+            Loci.Commands.set_move_speed(entity_id, 3.0)
+            return true
+        end
+    "#;
+
+    let mut instance = Instance::new(1, 30, 60, 42);
+    instance.load_script(script).unwrap();
+
+    let client = addr(10011);
+    instance.apply_intent_with_seq(client, 1, join_pkt("NavB", ""));
+    let eid = instance.get_session(&client).unwrap().entity_id;
+
+    // 1. MoveToPos(50, 0, seq=20) starts navigation
+    assert!(matches!(
+        instance.apply_intent_with_seq(client, 20, moveto_pkt(50.0, 0.0)),
+        ApplyIntentResult::Ok(Some(_))
+    ));
+    assert!(
+        instance.entities[&eid]
+            .navigation
+            .as_ref()
+            .and_then(|n| n.target)
+            .is_some()
+    );
+
+    // 2. Move(0, 0, seq=22) stops player and clears navigation
+    assert!(matches!(
+        instance.apply_intent_with_seq(client, 22, move_pkt(0.0, 0.0)),
+        ApplyIntentResult::Ok(Some(_))
+    ));
+    assert_eq!(
+        instance.entities[&eid]
+            .navigation
+            .as_ref()
+            .and_then(|n| n.target),
+        None
+    );
+    assert_eq!(instance.entities[&eid].velocity, DeterministicVector2::ZERO);
+    let stopped_pos = instance.entities[&eid].position;
+
+    // 3. Delayed MoveToPos(50, 0, seq=21) must be dropped and MUST NOT restart navigation
+    assert!(matches!(
+        instance.apply_intent_with_seq(client, 21, moveto_pkt(50.0, 0.0)),
+        ApplyIntentResult::Ok(None)
+    ));
+    assert_eq!(instance.network_diagnostics().stale_movement_dropped, 1);
+    assert_eq!(
+        instance.entities[&eid]
+            .navigation
+            .as_ref()
+            .and_then(|n| n.target),
+        None
+    );
+    assert_eq!(instance.entities[&eid].velocity, DeterministicVector2::ZERO);
+
+    instance.tick(1).unwrap();
+    assert_eq!(instance.entities[&eid].position, stopped_pos);
+    assert_eq!(instance.entities[&eid].velocity, DeterministicVector2::ZERO);
+}
+
+#[test]
+fn test_rejected_move_still_advances_last_movement_sequence_id() {
     let script = r#"
         function on_move_intent(entity_id, dx, dy)
             if Loci.get_global("stunned") == "true" then
@@ -245,7 +385,10 @@ fn test_rejected_move_still_advances_last_move_sequence_id() {
         ApplyIntentResult::Rejected { .. }
     ));
     assert_eq!(
-        instance.get_session(&client).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&client)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(20)
     );
 
@@ -268,7 +411,7 @@ fn test_rejected_move_still_advances_last_move_sequence_id() {
 }
 
 #[test]
-fn test_unsequenced_move_zero_bypasses_and_preserves_last_move_sequence_id() {
+fn test_unsequenced_move_zero_bypasses_and_preserves_last_movement_sequence_id() {
     let script = r#"
         function on_move_intent(entity_id, dx, dy)
             Loci.Commands.set_velocity(entity_id, { x = dx * 3.0, y = dy * 3.0 })
@@ -288,7 +431,10 @@ fn test_unsequenced_move_zero_bypasses_and_preserves_last_move_sequence_id() {
         ApplyIntentResult::Ok(Some(_))
     ));
     assert_eq!(
-        instance.get_session(&client).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&client)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(10)
     );
 
@@ -303,7 +449,10 @@ fn test_unsequenced_move_zero_bypasses_and_preserves_last_move_sequence_id() {
     ));
     assert_eq!(instance.entities[&eid].velocity.x, I16F16::from_num(3));
     assert_eq!(
-        instance.get_session(&client).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&client)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(10)
     );
 
@@ -316,7 +465,7 @@ fn test_unsequenced_move_zero_bypasses_and_preserves_last_move_sequence_id() {
 }
 
 #[test]
-fn test_grace_period_resume_resets_last_move_sequence_id() {
+fn test_grace_period_resume_resets_last_movement_sequence_id() {
     let script = r#"
         function on_move_intent(entity_id, dx, dy)
             Loci.Commands.set_velocity(entity_id, { x = dx * 3.0, y = dy * 3.0 })
@@ -324,7 +473,7 @@ fn test_grace_period_resume_resets_last_move_sequence_id() {
         end
     "#;
 
-    // client_timeout_secs = 0 so sweep_timeouts immediately moves active session into grace period
+    // client_timeout_secs = 0 so sweep_timeouts_for_loop immediately moves active session into grace period
     let mut instance = Instance::new(1, 30, 0, 42).with_grace_period_secs(30);
     instance.load_script(script).unwrap();
 
@@ -344,7 +493,7 @@ fn test_grace_period_resume_resets_last_move_sequence_id() {
         instance
             .get_session(&old_addr)
             .unwrap()
-            .last_move_sequence_id,
+            .last_movement_sequence_id,
         Some(50)
     );
 
@@ -362,7 +511,7 @@ fn test_grace_period_resume_resets_last_move_sequence_id() {
         instance
             .get_session(&new_addr)
             .unwrap()
-            .last_move_sequence_id,
+            .last_movement_sequence_id,
         None
     );
 
@@ -374,13 +523,13 @@ fn test_grace_period_resume_resets_last_move_sequence_id() {
         instance
             .get_session(&new_addr)
             .unwrap()
-            .last_move_sequence_id,
+            .last_movement_sequence_id,
         Some(1)
     );
 }
 
 #[test]
-fn test_active_rebind_resets_but_same_addr_rejoin_preserves_last_move_sequence_id() {
+fn test_active_rebind_resets_but_same_addr_rejoin_preserves_last_movement_sequence_id() {
     let script = r#"
         function on_move_intent(entity_id, dx, dy)
             Loci.Commands.set_velocity(entity_id, { x = dx * 3.0, y = dy * 3.0 })
@@ -400,21 +549,30 @@ fn test_active_rebind_resets_but_same_addr_rejoin_preserves_last_move_sequence_i
         ApplyIntentResult::Ok(Some(_))
     ));
     assert_eq!(
-        instance.get_session(&addr1).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&addr1)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(50)
     );
 
-    // Duplicate Join WITH token from same addr1 must preserve last_move_sequence_id
+    // Duplicate Join WITH token from same addr1 must preserve last_movement_sequence_id
     instance.apply_intent_with_seq(addr1, 2, join_pkt("Frank", &token));
     assert_eq!(
-        instance.get_session(&addr1).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&addr1)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(50)
     );
 
-    // Same-addr re-join WITHOUT token must preserve last_move_sequence_id
+    // Same-addr re-join WITHOUT token must preserve last_movement_sequence_id
     instance.apply_intent_with_seq(addr1, 3, join_pkt("Frank", ""));
     assert_eq!(
-        instance.get_session(&addr1).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&addr1)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(50)
     );
 
@@ -424,11 +582,14 @@ fn test_active_rebind_resets_but_same_addr_rejoin_preserves_last_move_sequence_i
         ApplyIntentResult::Ok(None)
     ));
 
-    // Rebind active session to new SocketAddr addr2 WITH token must reset last_move_sequence_id
+    // Rebind active session to new SocketAddr addr2 WITH token must reset last_movement_sequence_id
     let addr2 = addr(10008);
     instance.apply_intent_with_seq(addr2, 1, join_pkt("Frank", &token));
     assert_eq!(
-        instance.get_session(&addr2).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&addr2)
+            .unwrap()
+            .last_movement_sequence_id,
         None
     );
 
@@ -438,7 +599,10 @@ fn test_active_rebind_resets_but_same_addr_rejoin_preserves_last_move_sequence_i
         ApplyIntentResult::Ok(Some(_))
     ));
     assert_eq!(
-        instance.get_session(&addr2).unwrap().last_move_sequence_id,
+        instance
+            .get_session(&addr2)
+            .unwrap()
+            .last_movement_sequence_id,
         Some(1)
     );
 
@@ -475,7 +639,8 @@ fn test_replay_determinism_preserved_when_stale_moves_dropped() {
     for tick in 1..=30u64 {
         let mut tick_entries = Vec::new();
         let mut apply_and_record = |seq: u64, intent: ClientIntent| {
-            if let ApplyIntentResult::Ok(Some(entry)) = author.apply_intent_with_seq(client, seq, intent)
+            if let ApplyIntentResult::Ok(Some(entry)) =
+                author.apply_intent_with_seq(client, seq, intent)
             {
                 tick_entries.push(entry);
             } else {
@@ -542,14 +707,17 @@ fn test_udp_live_reordered_move_does_not_overwrite_stop() {
     let net_socket = Arc::clone(&socket);
     thread::spawn(move || run_server(net_socket, intent_tx));
 
+    let (diag_tx, diag_rx) = mpsc::channel();
     let mut game_loop = GameLoop::new(60);
     let running = game_loop.running_handle();
     let loop_socket = Arc::clone(&socket);
     let loop_handle = thread::spawn(move || {
         let mut instance = Instance::new(1, 60, 10, 42);
         instance.load_script(script).unwrap();
+        diag_tx.send(instance.network_diagnostics_handle()).unwrap();
         game_loop.start(instance, intent_rx, loop_socket);
     });
+    let diag = diag_rx.recv().unwrap();
 
     let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let send_seq = |seq: u64, intent: ClientIntent| {
@@ -563,19 +731,40 @@ fn test_udp_live_reordered_move_does_not_overwrite_stop() {
             .unwrap();
     };
 
+    // 1. Confirm Join
     send_seq(1, join_pkt("Alice", ""));
     let (_, resp) = wait_for_response(&client_sock, Duration::from_secs(2)).expect("join ack");
     assert_eq!(resp.status, "joined");
 
-    // Send Move(1, 0, seq=2), then Stop Move(0, 0, seq=4), followed by delayed Move(1, 0, seq=3)
+    // 2. Send Move(1, 0, seq=2) and observe non-zero authoritative velocity
     send_seq(2, move_pkt(1.0, 0.0));
-    thread::sleep(Duration::from_millis(25));
-    send_seq(4, move_pkt(0.0, 0.0));
-    send_seq(3, move_pkt(1.0, 0.0));
-
-    // Wait for snapshots and verify authoritative velocity settles to (0, 0)
+    let mut started_moving = false;
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut settled_zero = false;
+    while Instant::now() < deadline {
+        if let Some((
+            ServerPacket {
+                payload: Some(server_packet::Payload::WorldState(ws)),
+                ..
+            },
+            _,
+        )) = recv_server_packet(&client_sock, Duration::from_millis(50))
+            && let Some(ent) = ws.entities.first()
+            && let Some(vel) = &ent.velocity
+            && vel.x_bits > 0
+        {
+            started_moving = true;
+            break;
+        }
+    }
+    assert!(
+        started_moving,
+        "entity must reach non-zero velocity after Move(1, 0, seq=2)"
+    );
+
+    // 3. Send Stop Move(0, 0, seq=4) and confirm rest position/tick
+    send_seq(4, move_pkt(0.0, 0.0));
+    let mut stop_snapshot: Option<(u64, i32, i32)> = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         if let Some((
             ServerPacket {
@@ -588,19 +777,62 @@ fn test_udp_live_reordered_move_does_not_overwrite_stop() {
             && let Some(vel) = &ent.velocity
             && vel.x_bits == 0
             && vel.y_bits == 0
-            && ws.tick >= 4
         {
-            settled_zero = true;
+            let pos = ent.position.as_ref().expect("entity position");
+            stop_snapshot = Some((ws.tick, pos.x_bits, pos.y_bits));
             break;
+        }
+    }
+    let (stop_tick, stop_x, stop_y) =
+        stop_snapshot.expect("entity must reach rest after Move(0, 0, seq=4)");
+
+    // 4. Send delayed stale Move(1, 0, seq=3) and verify server dropped it and kept rest across >= 6 ticks
+    send_seq(3, move_pkt(1.0, 0.0));
+    let mut post_stop_ticks_observed = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Some((
+            ServerPacket {
+                payload: Some(server_packet::Payload::WorldState(ws)),
+                ..
+            },
+            _,
+        )) = recv_server_packet(&client_sock, Duration::from_millis(50))
+            && ws.tick > stop_tick
+            && let Some(ent) = ws.entities.first()
+        {
+            let vel = ent.velocity.as_ref().expect("velocity");
+            let pos = ent.position.as_ref().expect("position");
+            assert_eq!(
+                (vel.x_bits, vel.y_bits),
+                (0, 0),
+                "velocity changed after stale seq=3 at tick {}",
+                ws.tick
+            );
+            assert_eq!(
+                (pos.x_bits, pos.y_bits),
+                (stop_x, stop_y),
+                "position drifted after stale seq=3 at tick {}",
+                ws.tick
+            );
+            post_stop_ticks_observed += 1;
+            if diag.snapshot().stale_movement_dropped >= 1 && ws.tick >= stop_tick + 6 {
+                break;
+            }
         }
     }
 
     running.store(false, Ordering::Relaxed);
     loop_handle.join().unwrap();
+
+    let final_diag = diag.snapshot();
     assert!(
-        settled_zero,
-        "authoritative velocity should settle to (0, 0) when seq=3 arrives after seq=4"
+        post_stop_ticks_observed >= 6,
+        "expected >= 6 post-stop ticks, observed {}",
+        post_stop_ticks_observed
     );
+    assert_eq!(final_diag.stale_movement_dropped, 1);
+    assert_eq!(final_diag.duplicate_movement_dropped, 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -665,13 +897,18 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
     );
     let running = game_loop.running_handle();
 
+    let (diag_tx, diag_rx) = mpsc::channel();
     let loop_socket = Arc::clone(&socket);
-    let loop_payload = script_payload.clone();
+    let loop_payload = script_payload;
     let loop_handle = thread::spawn(move || {
-        let mut instance = Instance::new(1, 30, 60, 42);
-        instance.load_script(&loop_payload).unwrap();
-        game_loop.start(instance, intent_rx, loop_socket);
+        let mut live_instance = Instance::new(1, 30, 60, 42);
+        live_instance.load_script(&loop_payload).unwrap();
+        diag_tx
+            .send(live_instance.network_diagnostics_handle())
+            .unwrap();
+        game_loop.start(live_instance, intent_rx, loop_socket);
     });
+    let diag = diag_rx.recv().unwrap();
 
     let mut clients = Vec::with_capacity(6);
     let mut seqs = [0u64; 6];
@@ -715,16 +952,41 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
         clients.push(sock);
     }
 
+    // Warm-up and drain queued connection-phase snapshots before starting the 15s window
+    thread::sleep(Duration::from_millis(150));
+    let mut warmup_last_tick = 0u64;
+    let mut buf = [0u8; 65535];
+    for (idx, sock) in clients.iter().enumerate() {
+        loop {
+            match sock.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    if idx == 0
+                        && let Ok(ServerPacket {
+                            payload: Some(server_packet::Payload::WorldState(ws)),
+                            ..
+                        }) = ServerPacket::decode(&buf[..n])
+                    {
+                        warmup_last_tick = warmup_last_tick.max(ws.tick);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("UDP warm-up drain error: {}", e),
+            }
+        }
+    }
+
     let duration = Duration::from_secs(15);
     let start = Instant::now();
     let mut last_send = Instant::now();
     let mut step = 0u64;
-    let mut stale_moves_injected = 0u64;
+    let mut stale_moves_sent = 0u64;
 
     let mut snap_times: Vec<Instant> = Vec::with_capacity(512);
     let mut snap_sizes: Vec<usize> = Vec::with_capacity(512);
-    let mut last_world_tick = 0u64;
-    let mut buf = [0u8; 65535];
+    let mut first_measured_tick: Option<u64> = None;
+    let mut last_measured_tick: Option<u64> = None;
+    let mut missed_ticks = 0u64;
+    let mut tick_gap_events = 0u64;
 
     while start.elapsed() < duration {
         // Drain all 6 sockets and record snapshot arrival timings on client 0
@@ -737,10 +999,19 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                                 payload: Some(server_packet::Payload::WorldState(ws)),
                                 ..
                             }) = ServerPacket::decode(&buf[..n])
+                            && ws.tick > warmup_last_tick
                         {
+                            if let Some(prev) = last_measured_tick {
+                                if ws.tick > prev + 1 {
+                                    missed_ticks += ws.tick - prev - 1;
+                                    tick_gap_events += 1;
+                                }
+                            } else {
+                                first_measured_tick = Some(ws.tick);
+                            }
+                            last_measured_tick = Some(ws.tick);
                             snap_times.push(Instant::now());
                             snap_sizes.push(n);
-                            last_world_tick = last_world_tick.max(ws.tick);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -774,7 +1045,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                     };
                     sock.send_to(&stale_packet.encode_to_vec(), server_addr)
                         .unwrap();
-                    stale_moves_injected += 1;
+                    stale_moves_sent += 1;
                 }
 
                 if step.is_multiple_of(10) {
@@ -796,6 +1067,8 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
     let elapsed_secs = start.elapsed().as_secs_f64();
     running.store(false, Ordering::Relaxed);
     loop_handle.join().unwrap();
+
+    let diag_snap = diag.snapshot();
 
     let mut tick_dts_ms: Vec<f64> = snap_times
         .windows(2)
@@ -834,8 +1107,17 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
 
     println!("=== LOCI2D ISOLATED 30Hz 6-CLIENT UDP STABILITY BENCHMARK ===");
     println!("duration_secs={:.2}", elapsed_secs);
+    println!("warmup_last_tick={}", warmup_last_tick);
+    println!(
+        "measured_ticks={}..{}",
+        first_measured_tick.unwrap_or(0),
+        last_measured_tick.unwrap_or(0)
+    );
     println!("snapshots_received={}", snap_times.len());
-    println!("last_world_tick={}", last_world_tick);
+    println!(
+        "missed_ticks={} tick_gap_events={}",
+        missed_ticks, tick_gap_events
+    );
     println!(
         "tick_dt_ms: p50={:.3} p95={:.3} p99={:.3} max={:.3}",
         p50_dt, p95_dt, p99_dt, max_dt
@@ -848,7 +1130,13 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
         "snapshot_bytes: min={} avg={:.1} max={}",
         min_bytes, avg_bytes, max_bytes
     );
-    println!("stale_moves_injected={}", stale_moves_injected);
+    println!("stale_moves_sent={}", stale_moves_sent);
+    println!(
+        "server_movement_intents_received={} server_stale_movement_dropped={} server_duplicate_movement_dropped={}",
+        diag_snap.movement_intents_received,
+        diag_snap.stale_movement_dropped,
+        diag_snap.duplicate_movement_dropped
+    );
     println!(
         "replay_verify: frames={} checkpoints={} verified_checkpoints={} hash={}",
         player.frames().len(),
@@ -860,6 +1148,10 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
         println!("process_vm_rss_mb={:.2}", rss);
     }
 
+    assert!(
+        diag_snap.stale_movement_dropped > 0,
+        "expected server to confirm dropped stale movement packets"
+    );
     assert!(
         snap_times.len() >= 300,
         "expected >= 300 snapshots in 15s at 30Hz, got {}",

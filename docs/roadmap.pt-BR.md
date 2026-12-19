@@ -98,10 +98,10 @@ Este documento descreve as fases de desenvolvimento, metas e marcos técnicos pa
 ---
 
 ### Fase 6.5: Validação, Experiência do Desenvolvedor (DX) & Estabilização de API
-> **Status do Marco:** **Concluído (`2026-12-18`)** — `v0.6.x` estabilizada; pausa estratégica da [ADR-0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md) encerrada.
+> **Status do Marco:** **Encerrado com ressalvas documentadas (`2026-12-18`)** — Pausa estratégica da [ADR-0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md) encerrada; retomada da `v0.7` autorizada.
 
 > [!NOTE]
-> **Pausa Estratégica Encerrada (Consolidação da v0.6.x):** A Fase 6.5 (`6.5.0`–`6.5.6`) entregou desacoplamento estrito Lua/estado, `sdk-love2d`, template Lua modular, cliente CLI refatorado, Quickstart + Docker e ordenação `last_move_sequence_id`. Como os `.loci`/CSVs brutos do playtest físico 3v3 em LAN não foram gravados na sessão (e os alunos entraram em férias), a validação quantitativa foi complementada por bateria automatizada 3v3 e benchmarks isolados UDP a 30 Hz, com captura empírica em rede real prevista para o playtest pela internet na Fase 7.
+> **Pausa Estratégica Encerrada (`v0.6.x`):** A Fase 6.5 (`6.5.0`–`6.5.6`) entregou desacoplamento estrito Lua/estado, `sdk-love2d`, template Lua modular, cliente CLI refatorado, Quickstart + Docker e ordenação compartilhada `last_movement_sequence_id`. A validação quantitativa em rede física permaneceu parcialmente pendente pela ausência de telemetria preservada no playtest presencial (e o gate integrado da Rodada 2 segue em `GATE FAIL` por dois itens em repositórios irmãos); a equipe aceitou essa exceção com base nos testes automatizados 3v3 e benchmarks isolados em loopback a 30 Hz, transferindo a coleta empírica para o playtest WAN da Fase 7.
 >
 > **[Roadmap da Fase 6.5](phase6.5-roadmap.pt-BR.md)** · **[Relatório de Validação da Fase 6.5](phase6.5-validation-report.pt-BR.md)** (Veja a [ADR 0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md)).
 

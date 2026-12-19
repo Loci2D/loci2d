@@ -108,12 +108,18 @@ Este documento detalha os sub-marcos para a Fase 6.5 do projeto **loci2d**. A Fa
 > **Relatório de Validação:** [phase6.5-validation-report.pt-BR.md](phase6.5-validation-report.pt-BR.md) · **Rascunho da Próxima Fase:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md)
 
 * [x] **Sessões Multi-Dispositivo:**
-  - Executado playtest físico estendido 3v3 em LAN com estudantes (`loci-arena`, Card `#115` do Trello) com resolução dos bugs de UX/DX/engine levantados. *(Nota de transparência: os `.loci`/CSVs brutos da sessão não foram gravados e os alunos entraram em férias; lacuna mitigada com bateria automatizada massiva em 3v3 e captura automática prevista para o playtest online da Fase 7.)*
-* [x] **Métricas de Estabilidade de Rede:**
-  - Adicionado filtro monotônico por sessão `last_move_sequence_id` (`src/world/session.rs`, `src/world/instance.rs`, `tests/move_sequence_ordering_test.rs`), validados `5.412 / 5.412` replays bit-exact na Rodada 2 do `loci-arena` (`0` divergências) e medida estabilidade UDP isolada a 30 Hz com 6 clientes (`tick_dt p99 = 35,586 ms < 45 ms`).
+  - Executado playtest físico estendido 3v3 em LAN com estudantes (`loci-arena`, Card `#115` do Trello) com resolução dos bugs de UX/DX/engine levantados. *(Exceção aceita: `.loci`/CSVs brutos não foram preservados na sessão e os alunos entraram em férias; coleta empírica em rede real transferida para o playtest WAN da Fase 7.)*
+* [x] **Métricas de Estabilidade de Rede (Loopback & Mitigação Automatizada):**
+  - Adicionado filtro monotônico compartilhado `last_movement_sequence_id` (`MoveIntent` + `MoveToPositionIntent`) e contadores `NetworkDiagnostics` (`src/world/session.rs`, `src/world/instance.rs`, `tests/move_sequence_ordering_test.rs`), validados `5.412 / 5.412` replays bit-exact no `loci2d v0.6.5-rev.8` na Rodada 2 do `loci-arena` (`0` divergências) e medida estabilidade UDP isolada a 30 Hz em loopback com 6 clientes (`450/450` ticks, `tick_dt p99 = 35,605 ms < 45 ms`, `174/174` movimentos atrasados descartados). Latência e dessincronização em LAN física seguem pendentes de medição empírica na Fase 7.
 
 > [!NOTE]
-> **Encerramento da Fase 6.5 (`2026-12-18`):** Todos os sub-marcos MVP da Fase 6.5 (`6.5.0`–`6.5.6`) foram concluídos e a pausa estratégica da [ADR-0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md) está encerrada. Os dois itens restantes em repositórios irmãos para a Rodada 3 (`loci-arena` e `sdk-love2d`) estão registrados com transparência em [phase6.5-validation-report.pt-BR.md](phase6.5-validation-report.pt-BR.md).
+> **Fase 6.5 encerrada com ressalvas documentadas — 2026-12-18:**
+>
+> Os objetivos centrais de estabilização da engine, ergonomia da API, determinismo e validação funcional foram atingidos.
+>
+> A validação quantitativa em rede física permaneceu parcialmente pendente pela ausência de telemetria durante o playtest presencial (além de o gate integrado da Rodada 2 no `loci-arena` permanecer em `GATE FAIL` por dois itens em repositórios irmãos). A equipe aceitou essa limitação com base nas evidências automatizadas e em loopback disponíveis e transferiu a coleta empírica para o playtest WAN da Fase 7.
+>
+> O encerramento da fase encerra a pausa da [ADR-0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md) e autoriza a retomada do desenvolvimento estrutural previsto para a `v0.7`. Veja [phase6.5-validation-report.pt-BR.md](phase6.5-validation-report.pt-BR.md).
 
 ---
 

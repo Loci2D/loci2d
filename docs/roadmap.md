@@ -98,10 +98,10 @@ This document outlines the development phases, goals, and technical milestones f
 ---
 
 ### Phase 6.5: Validation, Developer Experience (DX) & API Stabilization
-> **Milestone Status:** **Completed (`2026-12-18`)** — `v0.6.x` stabilized; [ADR-0015](adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md) strategic pause lifted.
+> **Milestone Status:** **Closed with documented caveats (`2026-12-18`)** — [ADR-0015](adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md) strategic pause lifted; `v0.7` development authorized.
 
 > [!NOTE]
-> **Strategic Pause Concluded (`v0.6.x` Consolidation):** Phase 6.5 (`6.5.0`–`6.5.6`) delivered strict Lua/state decoupling, `sdk-love2d`, modular Lua template, refactored CLI, Quickstart + Docker, and `last_move_sequence_id` move ordering. Because raw `.loci`/CSV telemetry was not saved during the student 3v3 LAN playtest (and students are now on vacation), quantitative validation was backed by automated 3v3 chaos/soak runs and isolated 30 Hz UDP benchmarks, with live empirical telemetry scheduled for the Phase 7 Internet playtest.
+> **Strategic Pause Concluded (`v0.6.x`):** Phase 6.5 (`6.5.0`–`6.5.6`) delivered strict Lua/state decoupling, `sdk-love2d`, modular Lua template, refactored CLI, Quickstart + Docker, and shared `last_movement_sequence_id` ordering. Quantitative telemetry from the physical LAN playtest remained partially pending (files not preserved during the session, integrated Round 2 gate still `GATE FAIL` on two sibling-repo items); the team accepted this exception based on automated 3v3 chaos/soak runs and isolated 30 Hz loopback benchmarks, transferring live empirical collection to the Phase 7 WAN playtest.
 >
 > **[Phase 6.5 Roadmap](phase6.5-roadmap.md)** · **[Phase 6.5 Validation Report](phase6.5-validation-report.md)** (See [ADR 0015](adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md)).
 
