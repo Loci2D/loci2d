@@ -10,7 +10,7 @@ Authoritative game rules in `loci2d` run inside a **sandboxed, deterministic Lua
 
 ## 1. Execution Model, Sandbox & Determinism
 
-- **CommandBuffer Pattern ([ADR-0014](adr/en/0014-embedded-lua-scripting-and-command-buffer.md)):** Every `Loci.Commands.*` call pushes a command onto a per-callback `CommandBuffer`. Commands are flushed and applied sequentially at deterministic phase boundaries after the Lua callback returns.
+- **CommandBuffer Pattern ([ADR-0014](../adr/en/0014-embedded-lua-scripting-and-command-buffer.md)):** Every `Loci.Commands.*` call pushes a command onto a per-callback `CommandBuffer`. Commands are flushed and applied sequentially at deterministic phase boundaries after the Lua callback returns.
 - **Sandboxed Standard Libraries:** Only `table`, `string`, and `math` are loaded. `io`, `os`, `package` (host filesystem), and `debug` are excluded.
 - **Deterministic Iteration (`dpairs`):** Global `pairs` is disabled (`nil`) because Lua hash-table iteration order is non-deterministic. Use `dpairs(tbl)` to iterate over table keys in deterministic sorted order (`ipairs` remains available for 1-based arrays).
 - **Deterministic PRNG:** `math.random([min, [max]])` is overridden with a seeded Knuth 64-bit LCG PRNG initialized from `--seed` (default `42`).

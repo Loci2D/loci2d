@@ -654,6 +654,6 @@ fn verify_doc_speed_boost(doc_rel_path: &str) {
 
 #[test]
 fn test_quickstart_en_and_pt_br_snippets_load_and_pass_speed_boost_scenarios() {
-    verify_doc_speed_boost("docs/quickstart.md");
-    verify_doc_speed_boost("docs/quickstart.pt-BR.md");
+    verify_doc_speed_boost("docs/guides/quickstart.md");
+    verify_doc_speed_boost("docs/guides/quickstart.pt-BR.md");
 }
