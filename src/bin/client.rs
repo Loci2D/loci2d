@@ -1,11 +1,13 @@
 use chrono::Local;
 use loci2d::network::{
-    ActionIntent, ClientIntent, DisconnectIntent, EntityType, GamePacket, JoinIntent,
-    MatchLifecycleState, MoveIntent, MoveToPositionIntent, ObstacleShape, PingIntent, ServerPacket,
-    ServerResponse, Vector2, WorldState, client_intent, server_packet,
+    ActionIntent, CAP_VERSIONED_OBSTACLES, ClientIntent, DisconnectIntent, EntityType, GamePacket,
+    JoinIntent, MatchLifecycleState, MoveIntent, MoveToPositionIntent, ObstacleShape,
+    ObstacleSyncChunk, PingIntent, ServerPacket, ServerResponse, StaticObstacleState, Vector2,
+    WorldState, client_intent, server_packet,
 };
 use loci2d::world::instance::SCHEMA_VERSION;
 use prost::Message;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::process;
@@ -23,6 +25,8 @@ const FIXED_POINT_SCALE: f32 = 65536.0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClientCliOptions {
     server_addr: String,
+    room_id: u64,
+    versioned_obstacles: bool,
     spectate: bool,
     keepalive: bool,
     show_help: bool,
@@ -33,6 +37,8 @@ fn parse_cli_args(args: &[String], env_server_addr: Option<String>) -> Result<Cl
         server_addr: env_server_addr
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_SERVER_ADDR.to_string()),
+        room_id: 0,
+        versioned_obstacles: false,
         spectate: false,
         keepalive: true,
         show_help: false,
@@ -47,6 +53,19 @@ fn parse_cli_args(args: &[String], env_server_addr: Option<String>) -> Result<Cl
                 }
                 opts.server_addr = args[i + 1].clone();
                 i += 2;
+            }
+            "--room" => {
+                if i + 1 >= args.len() {
+                    return Err("--room requires a numeric room ID argument".to_string());
+                }
+                opts.room_id = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --room value '{}': expected u64", args[i + 1]))?;
+                i += 2;
+            }
+            "--versioned-obstacles" => {
+                opts.versioned_obstacles = true;
+                i += 1;
             }
             "--spectate" | "--replay" | "-s" => {
                 opts.spectate = true;
@@ -111,11 +130,17 @@ fn parse_join_command(cmd: &str) -> Result<(String, String), String> {
     Ok((tokens.join(" "), String::new()))
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct SessionState {
     last_player_name: Option<String>,
     session_token: Option<String>,
     pending_join_seq: Option<u64>,
+    last_ack_movement_seq: u64,
+    assembled_obstacles_version: Option<u32>,
+    assembled_obstacles: Vec<StaticObstacleState>,
+    pending_obstacle_version: Option<u32>,
+    pending_obstacle_chunk_count: u32,
+    pending_obstacle_chunks: BTreeMap<u32, Vec<StaticObstacleState>>,
 }
 
 impl SessionState {
@@ -139,6 +164,12 @@ impl SessionState {
     fn clear_on_leave(&mut self) {
         self.pending_join_seq = None;
         self.session_token = None;
+        self.last_ack_movement_seq = 0;
+        self.assembled_obstacles_version = None;
+        self.assembled_obstacles.clear();
+        self.pending_obstacle_version = None;
+        self.pending_obstacle_chunk_count = 0;
+        self.pending_obstacle_chunks.clear();
     }
 
     fn apply_server_response(&mut self, resp: &ServerResponse) -> bool {
@@ -153,6 +184,37 @@ impl SessionState {
             false
         }
     }
+
+    /// Buffers an `ObstacleSyncChunk` and returns `true` when the complete obstacle
+    /// set for `chunk.obstacles_version` has been assembled.
+    fn apply_obstacle_chunk(&mut self, chunk: &ObstacleSyncChunk) -> bool {
+        if chunk.chunk_count == 0 || chunk.chunk_index >= chunk.chunk_count {
+            return false;
+        }
+        if self.pending_obstacle_version != Some(chunk.obstacles_version)
+            || self.pending_obstacle_chunk_count != chunk.chunk_count
+        {
+            self.pending_obstacle_version = Some(chunk.obstacles_version);
+            self.pending_obstacle_chunk_count = chunk.chunk_count;
+            self.pending_obstacle_chunks.clear();
+        }
+        self.pending_obstacle_chunks
+            .insert(chunk.chunk_index, chunk.obstacles.clone());
+        if self.pending_obstacle_chunks.len() == chunk.chunk_count as usize {
+            let mut combined = Vec::new();
+            for obstacles in self.pending_obstacle_chunks.values() {
+                combined.extend(obstacles.iter().cloned());
+            }
+            self.assembled_obstacles_version = Some(chunk.obstacles_version);
+            self.assembled_obstacles = combined;
+            self.pending_obstacle_chunks.clear();
+            self.pending_obstacle_version = None;
+            self.pending_obstacle_chunk_count = 0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn clear_session_state(is_connected: &AtomicBool, session: &Mutex<SessionState>) {
@@ -161,6 +223,11 @@ fn clear_session_state(is_connected: &AtomicBool, session: &Mutex<SessionState>)
 }
 
 fn format_server_response(resp: &ServerResponse) -> String {
+    let room_note = if resp.room_id == 0 {
+        String::new()
+    } else {
+        format!(", room_id={}", resp.room_id)
+    };
     let token_note = if resp.session_token.is_empty() {
         String::new()
     } else {
@@ -169,16 +236,16 @@ fn format_server_response(resp: &ServerResponse) -> String {
 
     match resp.status.as_str() {
         "resumed" => format!(
-            "[Server Response] Session RESUMED (sequence_id={}, status={}{})",
-            resp.sequence_id, resp.status, token_note
+            "[Server Response] Session RESUMED (sequence_id={}, status={}{}{})",
+            resp.sequence_id, resp.status, room_note, token_note
         ),
         "joined" => format!(
-            "[Server Response] New session JOINED (sequence_id={}, status={}{})",
-            resp.sequence_id, resp.status, token_note
+            "[Server Response] New session JOINED (sequence_id={}, status={}{}{})",
+            resp.sequence_id, resp.status, room_note, token_note
         ),
         _ => format!(
-            "[Server Response] sequence_id={}, status={}{}",
-            resp.sequence_id, resp.status, token_note
+            "[Server Response] sequence_id={}, status={}{}{}",
+            resp.sequence_id, resp.status, room_note, token_note
         ),
     }
 }
@@ -198,10 +265,14 @@ fn process_server_datagram(
     let mut response_accepted = false;
     match &server_packet.payload {
         Some(server_packet::Payload::WorldState(ws)) => {
+            session.lock().unwrap().last_ack_movement_seq = server_packet.ack_movement_sequence_id;
             *latest_state.lock().unwrap() = Some(ws.clone());
         }
         Some(server_packet::Payload::Response(resp)) => {
             response_accepted = session.lock().unwrap().apply_server_response(resp);
+        }
+        Some(server_packet::Payload::ObstacleSync(chunk)) => {
+            response_accepted = session.lock().unwrap().apply_obstacle_chunk(chunk);
         }
         None => {}
     }
@@ -215,12 +286,14 @@ fn print_cli_help() {
     println!("  client [OPTIONS]\n");
     println!("OPTIONS:");
     println!(
-        "  --server, -a <ADDR>   Server UDP address (default: SERVER_ADDR env or {})",
+        "  --server, -a <ADDR>      Server UDP address (default: SERVER_ADDR env or {})",
         DEFAULT_SERVER_ADDR
     );
-    println!("  --spectate, -s        Start in spectator/replay viewer mode");
-    println!("  --no-keepalive        Disable automatic background heartbeat pings");
-    println!("  --help, -h            Show this help message");
+    println!("  --room <ID>              Target room ID on GamePacket (default: 0)");
+    println!("  --versioned-obstacles    Opt into v0.7 compact snapshots & chunked obstacle sync");
+    println!("  --spectate, -s           Start in spectator/replay viewer mode");
+    println!("  --no-keepalive           Disable automatic background heartbeat pings");
+    println!("  --help, -h               Show this help message");
 }
 
 fn print_interactive_commands() {
@@ -260,6 +333,7 @@ fn from_fixed_vec2(v: Option<&Vector2>) -> (f32, f32) {
 fn send_packet(
     socket: &UdpSocket,
     server_addr: SocketAddr,
+    room_id: u64,
     sequence_id: &mut u64,
     intent_inner: client_intent::Intent,
 ) {
@@ -269,6 +343,7 @@ fn send_packet(
         intent: Some(ClientIntent {
             intent: Some(intent_inner),
         }),
+        room_id,
     };
     *sequence_id += 1;
 
@@ -432,6 +507,13 @@ fn main() {
         }
     };
 
+    let client_capabilities = if opts.versioned_obstacles {
+        CAP_VERSIONED_OBSTACLES
+    } else {
+        0
+    };
+    let room_id = opts.room_id;
+
     let socket = UdpSocket::bind("0.0.0.0:0").expect("Failed to bind UDP client socket");
     println!(
         "[{}] UDP Client started on {}",
@@ -439,10 +521,12 @@ fn main() {
         socket.local_addr().unwrap()
     );
     println!(
-        "[{}] Target server: {} (schema_version={})",
+        "[{}] Target server: {} (schema_version={}, room_id={}, capabilities={})",
         Local::now().format("%Y-%m-%d %H:%M:%S"),
         server_addr,
-        SCHEMA_VERSION
+        SCHEMA_VERSION,
+        room_id,
+        client_capabilities
     );
 
     let latest_state: Arc<Mutex<Option<WorldState>>> = Arc::new(Mutex::new(None));
@@ -498,7 +582,14 @@ fn main() {
                         if stream_clone.load(Ordering::Relaxed)
                             && last_stream_print.elapsed() >= Duration::from_millis(STREAM_THROTTLE_MS)
                         {
-                            println!("{}", format_world_state(&ws));
+                            let mut display_ws = ws.clone();
+                            if display_ws.obstacles.is_empty() {
+                                let sess = session_clone.lock().unwrap();
+                                if !sess.assembled_obstacles.is_empty() {
+                                    display_ws.obstacles = sess.assembled_obstacles.clone();
+                                }
+                            }
+                            println!("{}", format_world_state(&display_ws));
                             prompt_line();
                             last_stream_print = Instant::now();
                         }
@@ -519,7 +610,17 @@ fn main() {
                         );
                         prompt_line();
                     }
-                    None => {}
+                    Some(server_packet::Payload::ObstacleSync(chunk)) if response_accepted => {
+                        let sess = session_clone.lock().unwrap();
+                        println!(
+                            "\n[{}] [ObstacleSync] Assembled {} obstacles for version {}",
+                            Local::now().format("%Y-%m-%d %H:%M:%S"),
+                            sess.assembled_obstacles.len(),
+                            chunk.obstacles_version
+                        );
+                        prompt_line();
+                    }
+                    Some(server_packet::Payload::ObstacleSync(_)) | None => {}
                 }
             }
         }
@@ -545,6 +646,7 @@ fn main() {
                     intent: Some(ClientIntent {
                         intent: Some(client_intent::Intent::Ping(PingIntent {})),
                     }),
+                    room_id,
                 };
                 seq += 1;
                 let mut buf = Vec::new();
@@ -581,6 +683,7 @@ fn main() {
                 send_packet(
                     &socket,
                     server_addr,
+                    room_id,
                     &mut sequence_id,
                     client_intent::Intent::Disconnect(DisconnectIntent {
                         reason: "normal quit".to_string(),
@@ -607,7 +710,22 @@ fn main() {
         if input == "status" || input == "state" || input == "entities" {
             let guard = latest_state.lock().unwrap();
             match &*guard {
-                Some(ws) => println!("{}", format_world_state(ws)),
+                Some(ws) => {
+                    let mut display_ws = ws.clone();
+                    let sess = session_state.lock().unwrap();
+                    if display_ws.obstacles.is_empty() && !sess.assembled_obstacles.is_empty() {
+                        display_ws.obstacles = sess.assembled_obstacles.clone();
+                    }
+                    let ack_seq = sess.last_ack_movement_seq;
+                    drop(sess);
+                    print!("{}", format_world_state(&display_ws));
+                    if ack_seq > 0 || display_ws.obstacles_version > 0 {
+                        println!(
+                            "  Sync: obstacles_version={}, ack_movement_sequence_id={}",
+                            display_ws.obstacles_version, ack_seq
+                        );
+                    }
+                }
                 None => println!("[Status] No world state snapshot received yet from server."),
             }
             continue;
@@ -662,6 +780,7 @@ fn main() {
                     player_name,
                     schema_version: SCHEMA_VERSION,
                     session_token,
+                    client_capabilities,
                 })
             }
             "resume" => {
@@ -679,6 +798,7 @@ fn main() {
                             player_name,
                             schema_version: SCHEMA_VERSION,
                             session_token,
+                            client_capabilities,
                         })
                     }
                     None => {
@@ -750,7 +870,7 @@ fn main() {
             }
         };
 
-        send_packet(&socket, server_addr, &mut sequence_id, intent_inner);
+        send_packet(&socket, server_addr, room_id, &mut sequence_id, intent_inner);
     }
 }
 
@@ -764,6 +884,8 @@ mod tests {
         let args = vec!["client".to_string()];
         let opts = parse_cli_args(&args, None).unwrap();
         assert_eq!(opts.server_addr, DEFAULT_SERVER_ADDR);
+        assert_eq!(opts.room_id, 0);
+        assert!(!opts.versioned_obstacles);
         assert!(!opts.spectate);
         assert!(opts.keepalive);
         assert!(!opts.show_help);
@@ -772,11 +894,16 @@ mod tests {
             "client".to_string(),
             "--server".to_string(),
             "192.168.1.50:9000".to_string(),
+            "--room".to_string(),
+            "42".to_string(),
+            "--versioned-obstacles".to_string(),
             "-s".to_string(),
             "--no-keepalive".to_string(),
         ];
         let opts_custom = parse_cli_args(&args_custom, None).unwrap();
         assert_eq!(opts_custom.server_addr, "192.168.1.50:9000");
+        assert_eq!(opts_custom.room_id, 42);
+        assert!(opts_custom.versioned_obstacles);
         assert!(opts_custom.spectate);
         assert!(!opts_custom.keepalive);
     }
@@ -785,6 +912,12 @@ mod tests {
     fn test_parse_cli_args_errors() {
         let missing_val = vec!["client".to_string(), "--server".to_string()];
         assert!(parse_cli_args(&missing_val, None).is_err());
+
+        let missing_room = vec!["client".to_string(), "--room".to_string()];
+        assert!(parse_cli_args(&missing_room, None).is_err());
+
+        let bad_room = vec!["client".to_string(), "--room".to_string(), "abc".to_string()];
+        assert!(parse_cli_args(&bad_room, None).is_err());
 
         let unknown = vec!["client".to_string(), "--bogus".to_string()];
         assert!(parse_cli_args(&unknown, None).is_err());
@@ -835,6 +968,7 @@ mod tests {
         // 1. Rogue sender sends WorldState and ServerResponse with fake token
         let rogue_ws = ServerPacket {
             sequence_id: 1,
+            ack_movement_sequence_id: 0,
             payload: Some(server_packet::Payload::WorldState(WorldState {
                 tick: 999,
                 ..Default::default()
@@ -846,10 +980,12 @@ mod tests {
 
         let rogue_resp = ServerPacket {
             sequence_id: 2,
+            ack_movement_sequence_id: 0,
             payload: Some(server_packet::Payload::Response(ServerResponse {
                 sequence_id: 1,
                 status: "joined".to_string(),
                 session_token: "evil_token".to_string(),
+                room_id: 0,
             })),
         };
         let mut rogue_resp_buf = Vec::new();
@@ -874,6 +1010,7 @@ mod tests {
         // 2. Trusted server sends WorldState and ServerResponse
         let valid_ws = ServerPacket {
             sequence_id: 10,
+            ack_movement_sequence_id: 5,
             payload: Some(server_packet::Payload::WorldState(WorldState {
                 tick: 7,
                 ..Default::default()
@@ -885,10 +1022,12 @@ mod tests {
 
         let valid_resp = ServerPacket {
             sequence_id: 11,
+            ack_movement_sequence_id: 0,
             payload: Some(server_packet::Payload::Response(ServerResponse {
                 sequence_id: 1,
                 status: "joined".to_string(),
                 session_token: "trusted_token".to_string(),
+                room_id: 1,
             })),
         };
         let mut valid_resp_buf = Vec::new();
@@ -930,10 +1069,12 @@ mod tests {
         // 2. Delayed `joined` ServerResponse for seq 0 arrives from the trusted server
         let delayed_resp = ServerPacket {
             sequence_id: 1,
+            ack_movement_sequence_id: 0,
             payload: Some(server_packet::Payload::Response(ServerResponse {
                 sequence_id: 0,
                 status: "joined".to_string(),
                 session_token: "tok_late".to_string(),
+                room_id: 1,
             })),
         };
         let mut buf = Vec::new();
@@ -965,10 +1106,12 @@ mod tests {
             .begin_join("Ana Maria".to_string(), 0, "");
         let join_ack = ServerPacket {
             sequence_id: 1,
+            ack_movement_sequence_id: 0,
             payload: Some(server_packet::Payload::Response(ServerResponse {
                 sequence_id: 0,
                 status: "joined".to_string(),
                 session_token: "tok_1".to_string(),
+                room_id: 1,
             })),
         };
         let mut buf = Vec::new();
@@ -984,10 +1127,12 @@ mod tests {
 
         let resume_ack = ServerPacket {
             sequence_id: 2,
+            ack_movement_sequence_id: 0,
             payload: Some(server_packet::Payload::Response(ServerResponse {
                 sequence_id: 1,
                 status: "resumed".to_string(),
                 session_token: "tok_1".to_string(),
+                room_id: 1,
             })),
         };
         buf.clear();
@@ -1009,6 +1154,7 @@ mod tests {
             last_player_name: Some("Alice".to_string()),
             session_token: Some("tok_abc".to_string()),
             pending_join_seq: Some(3),
+            ..Default::default()
         });
 
         clear_session_state(&is_connected, &session);
@@ -1020,13 +1166,16 @@ mod tests {
             sequence_id: 1,
             status: "joined".to_string(),
             session_token: "tok_1".to_string(),
+            room_id: 3,
         });
         assert!(joined_msg.contains("New session JOINED"));
+        assert!(joined_msg.contains("room_id=3"));
 
         let resumed_msg = format_server_response(&ServerResponse {
             sequence_id: 2,
             status: "resumed".to_string(),
             session_token: "tok_1".to_string(),
+            room_id: 0,
         });
         assert!(resumed_msg.contains("Session RESUMED"));
     }
@@ -1061,6 +1210,7 @@ mod tests {
             actions: vec![],
             match_state: MatchLifecycleState::MatchEnded as i32,
             match_winner: "team_1".to_string(),
+            obstacles_version: 2,
             obstacles: vec![
                 StaticObstacleState {
                     id: 1,
@@ -1097,5 +1247,97 @@ mod tests {
         assert!(formatted.contains("r=1.50 [hp=100, team=1]"));
         assert!(formatted.contains("center_wall\", AABB 4.0x8.0, solid"));
         assert!(formatted.contains("healing_zone\", Circle r=4.0, trigger"));
+    }
+
+    #[test]
+    fn test_obstacle_sync_chunk_reassembly_and_clear() {
+        let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
+        let session = Mutex::new(SessionState::default());
+
+        let make_obs = |id: u64| StaticObstacleState {
+            id,
+            blueprint: format!("obs_{}", id),
+            shape: ObstacleShape::ObstacleCircle as i32,
+            position: Some(to_fixed_vec2(id as f32, 0.0)),
+            width_bits: 0,
+            height_bits: 0,
+            radius_bits: FIXED_POINT_SCALE as i32,
+            is_solid: true,
+            collision_type: "solid".to_string(),
+            properties: vec![],
+        };
+
+        // Out-of-order chunks 1 then 0 for version 3
+        let chunk_1 = ServerPacket {
+            sequence_id: 10,
+            ack_movement_sequence_id: 0,
+            payload: Some(server_packet::Payload::ObstacleSync(ObstacleSyncChunk {
+                obstacles_version: 3,
+                chunk_index: 1,
+                chunk_count: 2,
+                obstacles: vec![make_obs(2)],
+            })),
+        };
+        let chunk_0 = ServerPacket {
+            sequence_id: 11,
+            ack_movement_sequence_id: 0,
+            payload: Some(server_packet::Payload::ObstacleSync(ObstacleSyncChunk {
+                obstacles_version: 3,
+                chunk_index: 0,
+                chunk_count: 2,
+                obstacles: vec![make_obs(1)],
+            })),
+        };
+
+        let (_, complete_1) = process_server_datagram(
+            trusted_addr,
+            trusted_addr,
+            &chunk_1.encode_to_vec(),
+            &latest_state,
+            &session,
+        )
+        .unwrap();
+        assert!(!complete_1);
+
+        let (_, complete_0) = process_server_datagram(
+            trusted_addr,
+            trusted_addr,
+            &chunk_0.encode_to_vec(),
+            &latest_state,
+            &session,
+        )
+        .unwrap();
+        assert!(complete_0);
+        {
+            let sess = session.lock().unwrap();
+            assert_eq!(sess.assembled_obstacles_version, Some(3));
+            let ids: Vec<u64> = sess.assembled_obstacles.iter().map(|o| o.id).collect();
+            assert_eq!(ids, vec![1, 2]);
+        }
+
+        // Empty clear chunk for version 4 resets assembled obstacles
+        let clear_chunk = ServerPacket {
+            sequence_id: 12,
+            ack_movement_sequence_id: 0,
+            payload: Some(server_packet::Payload::ObstacleSync(ObstacleSyncChunk {
+                obstacles_version: 4,
+                chunk_index: 0,
+                chunk_count: 1,
+                obstacles: vec![],
+            })),
+        };
+        let (_, complete_clear) = process_server_datagram(
+            trusted_addr,
+            trusted_addr,
+            &clear_chunk.encode_to_vec(),
+            &latest_state,
+            &session,
+        )
+        .unwrap();
+        assert!(complete_clear);
+        let sess = session.lock().unwrap();
+        assert_eq!(sess.assembled_obstacles_version, Some(4));
+        assert!(sess.assembled_obstacles.is_empty());
     }
 }

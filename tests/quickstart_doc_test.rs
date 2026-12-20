@@ -188,6 +188,7 @@ fn verify_doc_speed_boost(doc_rel_path: &str) {
                 player_name: name.to_string(),
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
+                client_capabilities: 0,
             }),
         )
         .unwrap();
@@ -547,6 +548,7 @@ fn verify_doc_speed_boost(doc_rel_path: &str) {
                 player_name: name.to_string(),
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
+                client_capabilities: 0,
             }),
         )
         .unwrap();

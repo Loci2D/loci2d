@@ -30,6 +30,7 @@ fn wait_for_response(sock: &UdpSocket, timeout: Duration) -> Option<(u64, Server
         if let Some(ServerPacket {
             sequence_id,
             payload: Some(server_packet::Payload::Response(resp)),
+            ..
         }) = recv_packet(sock, Duration::from_millis(50))
         {
             return Some((sequence_id, resp));
@@ -91,8 +92,10 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 player_name: "Alice".to_string(),
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
+                client_capabilities: 0,
             })),
         }),
+        room_id: 0,
     };
     sock_alice
         .send_to(&join_alice.encode_to_vec(), server_addr)
@@ -117,6 +120,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 }),
             })),
         }),
+        room_id: 0,
     };
     sock_alice
         .send_to(&move_pkt.encode_to_vec(), server_addr)
@@ -139,6 +143,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 }),
             })),
         }),
+        room_id: 0,
     };
     sock_alice
         .send_to(&nav_pkt.encode_to_vec(), server_addr)
@@ -159,6 +164,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 target_direction: None,
             })),
         }),
+        room_id: 0,
     };
     sock_alice
         .send_to(&action_pkt.encode_to_vec(), server_addr)
@@ -179,8 +185,10 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 player_name: "Banned".to_string(),
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
+                client_capabilities: 0,
             })),
         }),
+        room_id: 0,
     };
     sock_banned
         .send_to(&join_banned.encode_to_vec(), server_addr)
@@ -201,8 +209,10 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 player_name: "OldClient".to_string(),
                 schema_version: 999,
                 session_token: String::new(),
+                client_capabilities: 0,
             })),
         }),
+        room_id: 0,
     };
     sock_old
         .send_to(&join_old.encode_to_vec(), server_addr)
@@ -223,8 +233,10 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 player_name: "Alice".to_string(),
                 schema_version: SCHEMA_VERSION,
                 session_token: alice_token,
+                client_capabilities: 0,
             })),
         }),
+        room_id: 0,
     };
     sock_resume
         .send_to(&resume_pkt.encode_to_vec(), server_addr)

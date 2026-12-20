@@ -4,8 +4,10 @@ use super::session::{ClientSession, SessionState};
 use crate::config::DEFAULT_SESSION_GRACE_PERIOD_SECS;
 use crate::network::packets::client_intent::Intent;
 use crate::network::packets::{
-    ActionBroadcast, ClientIntent, EntityState, EntityType as ProtoEntityType, MatchLifecycleState,
-    ObstacleShape, Property, ReplayIntentEntry, ServerResponse, StaticObstacleState, WorldState,
+    ActionBroadcast, ClientIntent, EntityState, EntityType as ProtoEntityType,
+    MAX_OBSTACLE_SYNC_DATAGRAM_BYTES, MatchLifecycleState, ObstacleShape, ObstacleSyncChunk,
+    Property, ReplayIntentEntry, ServerResponse, StaticObstacleState, WorldState,
+    chunk_static_obstacles,
 };
 use crate::scripting::{CommandBuffer, ScriptEngine};
 use fixed::types::I16F16;
@@ -79,6 +81,13 @@ pub struct ActiveTimer {
     pub remaining_ticks: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BroadcastTarget {
+    pub addr: SocketAddr,
+    pub ack_movement_sequence_id: u64,
+    pub versioned_obstacles: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetworkDiagnosticsSnapshot {
     pub movement_intents_received: u64,
@@ -139,6 +148,9 @@ pub struct Instance {
     // Phase 6.5.3-1 Additions: Transient action broadcasts for clients
     pub(crate) tick_actions: Vec<ActionBroadcast>,
     pending_responses: Vec<(SocketAddr, ServerResponse)>,
+    // Phase 7 (ADR-0022): Non-canonical obstacle sync versioning & outbound chunk queue
+    pub obstacles_version: u32,
+    pending_obstacle_chunks: Vec<(SocketAddr, ObstacleSyncChunk)>,
     network_diagnostics: std::sync::Arc<NetworkDiagnostics>,
     // NOTE: Cell<u64> is intentionally not PartialEq-comparable. Instance equality
     // must be established via canonical_hash(), not structural comparison.
@@ -197,6 +209,8 @@ impl Instance {
             active_timers: BTreeMap::new(),
             tick_actions: Vec::new(),
             pending_responses: Vec::new(),
+            obstacles_version: 0,
+            pending_obstacle_chunks: Vec::new(),
             network_diagnostics: std::sync::Arc::new(NetworkDiagnostics::default()),
             next_entity_id: std::cell::Cell::new(1),
             next_obstacle_id: std::cell::Cell::new(1),
@@ -215,6 +229,14 @@ impl Instance {
 
     pub fn drain_pending_responses(&mut self) -> Vec<(SocketAddr, ServerResponse)> {
         std::mem::take(&mut self.pending_responses)
+    }
+
+    pub fn drain_pending_obstacle_chunks(&mut self) -> Vec<(SocketAddr, ObstacleSyncChunk)> {
+        std::mem::take(&mut self.pending_obstacle_chunks)
+    }
+
+    fn bump_obstacles_version(&mut self) {
+        self.obstacles_version = self.obstacles_version.wrapping_add(1).max(1);
     }
 
     pub fn network_diagnostics(&self) -> NetworkDiagnosticsSnapshot {
@@ -370,7 +392,7 @@ impl Instance {
                 return ApplyIntentResult::Ok(None);
             }
 
-        let (entity_id, player_name, join_result) = match inner_intent {
+        let (entity_id, player_name, join_result, join_capabilities) = match inner_intent {
             Intent::Join(join_intent) => {
                 if join_intent.schema_version != SCHEMA_VERSION {
                     return ApplyIntentResult::Rejected {
@@ -393,7 +415,7 @@ impl Instance {
                 };
                 let res = self.handle_join_with_token(addr, player_name.clone(), token_opt);
                 let eid = res.entity_id();
-                (eid, player_name, Some(res))
+                (eid, player_name, Some(res), Some(join_intent.client_capabilities))
             }
             Intent::Disconnect(disconnect_intent) => {
                 let session = match self.sessions.get(&addr) {
@@ -403,7 +425,30 @@ impl Instance {
                 let entity_id = session.entity_id;
                 let player_name = session.player_name.clone();
                 self.handle_disconnect(addr, &disconnect_intent.reason);
-                (entity_id, player_name, None)
+                (entity_id, player_name, None, None)
+            }
+            Intent::ObstacleSync(req) => {
+                if let Some(session) = self.sessions.get_mut(&addr) {
+                    session.refresh_activity();
+                    session.last_pushed_obstacles_version = self.obstacles_version;
+                    let chunks = self.build_obstacle_sync_chunks();
+                    let send_all = req.missing_chunks.is_empty()
+                        || req.expected_version != self.obstacles_version;
+                    if send_all {
+                        for chunk in chunks {
+                            self.pending_obstacle_chunks.push((addr, chunk));
+                        }
+                    } else {
+                        let unique_indices: BTreeSet<u32> =
+                            req.missing_chunks.iter().copied().collect();
+                        for idx in unique_indices {
+                            if let Some(chunk) = chunks.get(idx as usize) {
+                                self.pending_obstacle_chunks.push((addr, chunk.clone()));
+                            }
+                        }
+                    }
+                }
+                return ApplyIntentResult::Ok(None);
             }
             _ => {
                 let session = match self.sessions.get_mut(&addr) {
@@ -441,7 +486,7 @@ impl Instance {
                         session.last_movement_sequence_id = Some(sequence_id);
                     }
                 }
-                (session.entity_id, String::new(), None)
+                (session.entity_id, String::new(), None, None)
             }
         };
 
@@ -466,8 +511,29 @@ impl Instance {
                                 "joined".to_string()
                             },
                             session_token: res.session_token().to_string(),
+                            room_id: self.id,
                         },
                     ));
+                    if let Some(caps) = join_capabilities {
+                        let supports_versioned = if let Some(session) = self.sessions.get_mut(&addr)
+                        {
+                            session.client_capabilities = caps;
+                            session.supports_versioned_obstacles()
+                        } else {
+                            false
+                        };
+                        if supports_versioned {
+                            if self.obstacles_version > 0 {
+                                let chunks = self.build_obstacle_sync_chunks();
+                                for chunk in chunks {
+                                    self.pending_obstacle_chunks.push((addr, chunk));
+                                }
+                            }
+                            if let Some(session) = self.sessions.get_mut(&addr) {
+                                session.last_pushed_obstacles_version = self.obstacles_version;
+                            }
+                        }
+                    }
                 }
             }
             crate::world::intent_handler::IntentResult::Rejected(reason) => {
@@ -815,10 +881,32 @@ impl Instance {
             self.next_obstacle_id.set(obstacle.id + 1);
         }
         self.static_obstacles.insert(obstacle.id, obstacle);
+        self.bump_obstacles_version();
     }
 
     pub fn remove_static_obstacle(&mut self, obstacle_id: u64) -> Option<StaticObstacle> {
-        self.static_obstacles.remove(&obstacle_id)
+        let removed = self.static_obstacles.remove(&obstacle_id);
+        if removed.is_some() {
+            self.bump_obstacles_version();
+        }
+        removed
+    }
+
+    pub fn set_obstacle_property(
+        &mut self,
+        obstacle_id: u64,
+        key: String,
+        value: String,
+    ) -> bool {
+        let Some(obstacle) = self.static_obstacles.get_mut(&obstacle_id) else {
+            return false;
+        };
+        if obstacle.properties.get(&key) == Some(&value) {
+            return false;
+        }
+        obstacle.properties.insert(key, value);
+        self.bump_obstacles_version();
+        true
     }
 
     pub fn get_static_obstacle(&self, obstacle_id: u64) -> Option<&StaticObstacle> {
@@ -829,55 +917,9 @@ impl Instance {
         self.map_bounds = bounds;
     }
 
-    /// Records an action executed in the current tick to broadcast to clients.
-    pub fn record_action(
-        &mut self,
-        entity_id: u64,
-        ability_id: u32,
-        target_direction: Option<Vector2>,
-    ) {
-        self.tick_actions.push(ActionBroadcast {
-            entity_id,
-            ability_id,
-            target_direction,
-        });
-    }
-
-    /// Clears the transient tick actions buffer after snapshot generation.
-    pub fn clear_tick_actions(&mut self) {
-        self.tick_actions.clear();
-    }
-
-    /// Generates a complete WorldState snapshot representing all active entities and static obstacles.
-    pub fn create_snapshot(&self, tick: u64) -> WorldState {
-        let entities = self
-            .entities
-            .values()
-            .map(|e| EntityState {
-                id: e.id,
-                name: e.name.clone(),
-                position: Some(e.position.to_proto()),
-                velocity: Some(e.velocity.to_proto()),
-                entity_type: match e.entity_type {
-                    EntityType::Player => ProtoEntityType::Player as i32,
-                    EntityType::NPC => ProtoEntityType::Npc as i32,
-                    EntityType::Prop => ProtoEntityType::Prop as i32,
-                    EntityType::Projectile => ProtoEntityType::Projectile as i32,
-                },
-                properties: e
-                    .properties
-                    .iter()
-                    .map(|(k, v)| Property {
-                        key: k.clone(),
-                        value: v.clone(),
-                    })
-                    .collect(),
-                radius_bits: e.collider_radius().map_or(0, I16F16::to_bits),
-            })
-            .collect();
-
-        let obstacles = self
-            .static_obstacles
+    /// Serializes all static obstacles in deterministic ascending ID order.
+    pub fn build_static_obstacle_states(&self) -> Vec<StaticObstacleState> {
+        self.static_obstacles
             .values()
             .map(|obs| {
                 let (shape, position, width_bits, height_bits, radius_bits) = match &obs.shape {
@@ -917,7 +959,105 @@ impl Instance {
                         .collect(),
                 }
             })
+            .collect()
+    }
+
+    /// Partitions current static obstacles into MTU-safe `ObstacleSyncChunk` frames.
+    pub fn build_obstacle_sync_chunks(&self) -> Vec<ObstacleSyncChunk> {
+        chunk_static_obstacles(
+            self.obstacles_version,
+            self.build_static_obstacle_states(),
+            MAX_OBSTACLE_SYNC_DATAGRAM_BYTES,
+        )
+    }
+
+    /// Queues obstacle sync chunks once for every active `CAP_VERSIONED_OBSTACLES`
+    /// session whose `last_pushed_obstacles_version` lags behind `self.obstacles_version`.
+    pub fn queue_obstacle_sync_for_outdated_sessions(&mut self) {
+        let outdated_addrs: Vec<SocketAddr> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.supports_versioned_obstacles()
+                    && s.last_pushed_obstacles_version != self.obstacles_version
+            })
+            .map(|(&addr, _)| addr)
             .collect();
+        if outdated_addrs.is_empty() {
+            return;
+        }
+        let chunks = self.build_obstacle_sync_chunks();
+        for addr in outdated_addrs {
+            for chunk in &chunks {
+                self.pending_obstacle_chunks.push((addr, chunk.clone()));
+            }
+            if let Some(session) = self.sessions.get_mut(&addr) {
+                session.last_pushed_obstacles_version = self.obstacles_version;
+            }
+        }
+    }
+
+    /// Records an action executed in the current tick to broadcast to clients.
+    pub fn record_action(
+        &mut self,
+        entity_id: u64,
+        ability_id: u32,
+        target_direction: Option<Vector2>,
+    ) {
+        self.tick_actions.push(ActionBroadcast {
+            entity_id,
+            ability_id,
+            target_direction,
+        });
+    }
+
+    /// Clears the transient tick actions buffer after snapshot generation.
+    pub fn clear_tick_actions(&mut self) {
+        self.tick_actions.clear();
+    }
+
+    /// Generates a full WorldState snapshot including all static obstacles (legacy `v0.6` format).
+    pub fn create_snapshot(&self, tick: u64) -> WorldState {
+        self.create_snapshot_internal(tick, true)
+    }
+
+    /// Generates a compact WorldState snapshot omitting repeated static obstacles (ADR-0022).
+    pub fn create_snapshot_without_obstacles(&self, tick: u64) -> WorldState {
+        self.create_snapshot_internal(tick, false)
+    }
+
+    fn create_snapshot_internal(&self, tick: u64, include_obstacles: bool) -> WorldState {
+        let entities = self
+            .entities
+            .values()
+            .map(|e| EntityState {
+                id: e.id,
+                name: e.name.clone(),
+                position: Some(e.position.to_proto()),
+                velocity: Some(e.velocity.to_proto()),
+                entity_type: match e.entity_type {
+                    EntityType::Player => ProtoEntityType::Player as i32,
+                    EntityType::NPC => ProtoEntityType::Npc as i32,
+                    EntityType::Prop => ProtoEntityType::Prop as i32,
+                    EntityType::Projectile => ProtoEntityType::Projectile as i32,
+                },
+                properties: e
+                    .properties
+                    .iter()
+                    .map(|(k, v)| Property {
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect(),
+                radius_bits: e.collider_radius().map_or(0, I16F16::to_bits),
+            })
+            .collect();
+
+        let obstacles = if include_obstacles {
+            self.build_static_obstacle_states()
+        } else {
+            Vec::new()
+        };
 
         let timestamp = tick * (1000 / self.tick_rate as u64);
 
@@ -946,7 +1086,20 @@ impl Instance {
             match_state,
             match_winner,
             obstacles,
+            obstacles_version: self.obstacles_version,
         }
+    }
+
+    /// Returns per-session broadcast metadata for framing `WorldState` snapshots.
+    pub fn get_broadcast_targets(&self) -> Vec<BroadcastTarget> {
+        self.sessions
+            .iter()
+            .map(|(&addr, session)| BroadcastTarget {
+                addr,
+                ack_movement_sequence_id: session.last_movement_sequence_id.unwrap_or(0),
+                versioned_obstacles: session.supports_versioned_obstacles(),
+            })
+            .collect()
     }
 
     /// Returns a list of all active client destination addresses for broadcasting.
@@ -1018,7 +1171,7 @@ mod tests {
         let join_intent = ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Alice".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
         };
         let _ = instance.apply_intent(addr, join_intent);
 
@@ -1063,7 +1216,7 @@ mod tests {
         let join_intent = ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Bob".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
         };
         let _ = instance.apply_intent(addr, join_intent);
         assert_eq!(instance.sessions.len(), 1);
@@ -1126,7 +1279,7 @@ mod tests {
         let join_intent = ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Charlie".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
         };
         let _ = instance.apply_intent(addr, join_intent);
         assert_eq!(instance.sessions.len(), 1);
@@ -1148,7 +1301,7 @@ mod tests {
         let join_intent = ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Dave".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
         };
         let _ = instance.apply_intent(addr, join_intent);
         assert_eq!(instance.sessions.len(), 1);
@@ -1327,7 +1480,7 @@ mod tests {
         let join_intent = ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Alice".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
         };
         let _ = instance.apply_intent(addr, join_intent);
 
@@ -1547,7 +1700,7 @@ mod tests {
         let join_intent = ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Alice".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
         };
         let _ = instance
             .apply_intent("127.0.0.1:1234".parse().unwrap(), join_intent);
@@ -1617,6 +1770,7 @@ mod tests {
                 player_name: "Alice".to_string(),
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
+                client_capabilities: 0,
             })),
         };
         let res = instance.apply_intent_with_seq(addr1, 42, join_pkt);
@@ -1635,6 +1789,7 @@ mod tests {
                 player_name: "Alice".to_string(),
                 schema_version: SCHEMA_VERSION,
                 session_token: token,
+                client_capabilities: 0,
             })),
         };
         let resume_res = instance.apply_intent_with_seq(addr2, 99, resume_pkt);

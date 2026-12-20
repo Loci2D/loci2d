@@ -1,5 +1,7 @@
 use crate::network::InboundClientPacket;
-use crate::network::packets::{ServerPacket, server_packet};
+use crate::network::packets::{
+    ServerPacket, encode_world_state_server_packet, server_packet,
+};
 use crate::replay::{CsvTelemetryWriter, ReplayRecorder};
 use crate::world::instance::Instance;
 use prost::Message;
@@ -10,6 +12,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn send_obstacle_chunks(
+    socket: &UdpSocket,
+    tick_count: u64,
+    chunks: Vec<(std::net::SocketAddr, crate::network::packets::ObstacleSyncChunk)>,
+    out_buf: &mut Vec<u8>,
+) {
+    for (target_addr, chunk) in chunks {
+        out_buf.clear();
+        let packet = ServerPacket {
+            sequence_id: tick_count,
+            ack_movement_sequence_id: 0,
+            payload: Some(server_packet::Payload::ObstacleSync(chunk)),
+        };
+        if packet.encode(out_buf).is_ok() {
+            let _ = socket.send_to(out_buf, target_addr);
+        }
+    }
+}
 
 pub struct GameLoop {
     tick_rate: u32,
@@ -119,10 +140,12 @@ impl GameLoop {
                                     sequence_id: pkt.sequence_id,
                                     status: format!("rejected: {}", reason),
                                     session_token: String::new(),
+                                    room_id: 0,
                                 },
                             );
                             let packet = ServerPacket {
                                 sequence_id: pkt.sequence_id,
+                                ack_movement_sequence_id: 0,
                                 payload: Some(response_packet),
                             };
                             let buf = packet.encode_to_vec();
@@ -143,10 +166,16 @@ impl GameLoop {
                 for (target_addr, response) in instance.drain_pending_responses() {
                     let packet = ServerPacket {
                         sequence_id: response.sequence_id,
+                        ack_movement_sequence_id: 0,
                         payload: Some(server_packet::Payload::Response(response)),
                     };
                     let buf = packet.encode_to_vec();
                     let _ = socket.send_to(&buf, target_addr);
+                }
+
+                let pending_chunks = instance.drain_pending_obstacle_chunks();
+                if !pending_chunks.is_empty() {
+                    send_obstacle_chunks(&socket, tick_count, pending_chunks, &mut out_buf);
                 }
 
                 if !self.running.load(Ordering::Relaxed) {
@@ -189,11 +218,13 @@ impl GameLoop {
                     out_buf.clear();
                     let packet = ServerPacket {
                         sequence_id: tick_count,
+                        ack_movement_sequence_id: 0,
                         payload: Some(server_packet::Payload::Response(
                             crate::network::packets::ServerResponse {
                                 sequence_id: tick_count,
                                 status: "Disconnect: Server Error".to_string(),
                                 session_token: String::new(),
+                                room_id: 0,
                             },
                         )),
                     };
@@ -232,19 +263,47 @@ impl GameLoop {
                     let _ = recorder.save_to_file(path);
                 }
 
-                // 5. Generate WorldState snapshot
-                let world_state = instance.create_snapshot(tick_count);
-                instance.clear_tick_actions();
-                let packet = ServerPacket {
-                    sequence_id: tick_count,
-                    payload: Some(server_packet::Payload::WorldState(world_state)),
-                };
+                // 5. Push updated obstacle chunks to versioned clients when geometry changed
+                instance.queue_obstacle_sync_for_outdated_sessions();
+                let updated_chunks = instance.drain_pending_obstacle_chunks();
+                if !updated_chunks.is_empty() {
+                    send_obstacle_chunks(&socket, tick_count, updated_chunks, &mut out_buf);
+                }
 
-                // 6. Encode packet and broadcast
-                out_buf.clear();
-                if let Ok(()) = packet.encode(&mut out_buf) {
-                    for client_addr in instance.get_broadcast_addresses() {
-                        let _ = socket.send_to(&out_buf, client_addr);
+                // 6. Encode WorldState once per variant and frame per-session ack_movement_sequence_id
+                let targets = instance.get_broadcast_targets();
+                if targets.is_empty() {
+                    instance.clear_tick_actions();
+                } else {
+                    let need_full = targets.iter().any(|t| !t.versioned_obstacles);
+                    let need_compact = targets.iter().any(|t| t.versioned_obstacles);
+                    let full_ws_bytes = if need_full {
+                        let ws = instance.create_snapshot(tick_count);
+                        Some(ws.encode_to_vec())
+                    } else {
+                        None
+                    };
+                    let compact_ws_bytes = if need_compact {
+                        let ws = instance.create_snapshot_without_obstacles(tick_count);
+                        Some(ws.encode_to_vec())
+                    } else {
+                        None
+                    };
+                    instance.clear_tick_actions();
+
+                    for target in targets {
+                        let ws_bytes = if target.versioned_obstacles {
+                            compact_ws_bytes.as_deref().expect("compact snapshot encoded")
+                        } else {
+                            full_ws_bytes.as_deref().expect("full snapshot encoded")
+                        };
+                        encode_world_state_server_packet(
+                            tick_count,
+                            ws_bytes,
+                            target.ack_movement_sequence_id,
+                            &mut out_buf,
+                        );
+                        let _ = socket.send_to(&out_buf, target.addr);
                     }
                 }
 

@@ -28,6 +28,7 @@ fn join_pkt(name: &str, token: &str) -> ClientIntent {
             player_name: name.to_string(),
             schema_version: SCHEMA_VERSION,
             session_token: token.to_string(),
+                client_capabilities: 0,
         })),
     }
 }
@@ -82,6 +83,7 @@ fn wait_for_response(sock: &UdpSocket, timeout: Duration) -> Option<(u64, Server
             ServerPacket {
                 sequence_id,
                 payload: Some(server_packet::Payload::Response(resp)),
+                ..
             },
             _,
         )) = recv_server_packet(sock, Duration::from_millis(50))
@@ -725,6 +727,7 @@ fn test_udp_live_reordered_move_does_not_overwrite_stop() {
             sequence_id: seq,
             timestamp: seq,
             intent: Some(intent),
+            room_id: 0,
         };
         client_sock
             .send_to(&pkt.encode_to_vec(), server_addr)
@@ -923,6 +926,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
             sequence_id: *seq,
             timestamp: 0,
             intent: Some(join_pkt(&format!("Player_{}", i + 1), "")),
+            room_id: 0,
         };
         sock.send_to(&pkt.encode_to_vec(), server_addr).unwrap();
 
@@ -1033,6 +1037,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                     sequence_id: seqs[i],
                     timestamp: step,
                     intent: Some(move_pkt(dx, dy)),
+                    room_id: 0,
                 };
                 sock.send_to(&move_packet.encode_to_vec(), server_addr)
                     .unwrap();
@@ -1044,6 +1049,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                         sequence_id: seqs[i] - 1,
                         timestamp: step,
                         intent: Some(move_pkt(-dx, -dy)),
+                        room_id: 0,
                     };
                     sock.send_to(&stale_packet.encode_to_vec(), server_addr)
                         .unwrap();
@@ -1057,6 +1063,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                         sequence_id: seqs[i],
                         timestamp: step,
                         intent: Some(action_pkt(1, dx, dy)),
+                        room_id: 0,
                     };
                     sock.send_to(&action_packet.encode_to_vec(), server_addr)
                         .unwrap();

@@ -394,9 +394,7 @@ impl CommandBuffer {
                     key,
                     value,
                 } => {
-                    if let Some(obstacle) = instance.static_obstacles.get_mut(&obstacle_id) {
-                        obstacle.properties.insert(key, value);
-                    }
+                    instance.set_obstacle_property(obstacle_id, key, value);
                 }
                 Command::SetMapBounds { bounds } => {
                     instance.set_map_bounds(bounds);

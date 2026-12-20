@@ -108,7 +108,7 @@ Este documento descreve as fases de desenvolvimento, metas e marcos técnicos pa
 ---
 
 ### Fase 7: Gerenciador de Múltiplas Instâncias e Salas
-> **Spec em Rascunho:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(plano de 7–10 dias para MVP multi-salas + prontidão para playtest WAN)*
+> **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(plano de 7–10 dias para MVP multi-salas + prontidão para playtest WAN; [ADR-0022](adr/pt/0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md))*
 
 * [ ] **Ciclo de Vida Dinâmico de Salas**:
   - Alocar, configurar (mapa, scripts, tick rate, limite de jogadores) e destruir salas de jogo dinamicamente.

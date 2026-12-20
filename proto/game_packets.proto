@@ -13,6 +13,7 @@ message JoinIntent {
   string player_name = 1;
   uint32 schema_version = 2;
   string session_token = 3;
+  uint32 client_capabilities = 4; // Bitmask (bit 0: CAP_VERSIONED_OBSTACLES)
 }
 
 message DisconnectIntent {
@@ -36,6 +37,12 @@ message ActionIntent {
 
 message PingIntent {}
 
+// Phase 7 (ADR-0022): Client-driven static obstacle sync & loss recovery
+message ObstacleSyncRequest {
+  uint32 expected_version = 1;
+  repeated uint32 missing_chunks = 2;
+}
+
 message ClientIntent {
   oneof intent {
     MoveIntent move = 1;
@@ -44,6 +51,7 @@ message ClientIntent {
     PingIntent ping = 4;
     JoinIntent join = 5;
     DisconnectIntent disconnect = 6;
+    ObstacleSyncRequest obstacle_sync = 7;
   }
 }
 
@@ -52,6 +60,7 @@ message GamePacket {
   uint64 sequence_id = 1;
   uint64 timestamp = 2;
   ClientIntent intent = 3;
+  uint64 room_id = 4; // Phase 7 (ADR-0022): 0 = default/lobby room
 }
 
 // ==========================================
@@ -124,6 +133,15 @@ message WorldState {
   MatchLifecycleState match_state = 6;
   string match_winner = 7;
   repeated StaticObstacleState obstacles = 8;
+  uint32 obstacles_version = 9; // Phase 7 (ADR-0022): current static geometry version
+}
+
+// Phase 7 (ADR-0022): Bounded UDP chunk carrying static obstacles
+message ObstacleSyncChunk {
+  uint32 obstacles_version = 1;
+  uint32 chunk_index = 2;
+  uint32 chunk_count = 3;
+  repeated StaticObstacleState obstacles = 4;
 }
 
 // Direct Acknowledgment / Server Response
@@ -131,6 +149,7 @@ message ServerResponse {
   uint64 sequence_id = 1;
   string status = 2;
   string session_token = 3;
+  uint64 room_id = 4; // Phase 7 (ADR-0022): resolved room/instance ID on join/resume
 }
 
 // Top-level Outbound Server Packet Envelope
@@ -139,6 +158,8 @@ message ServerPacket {
   oneof payload {
     WorldState world_state = 2;
     ServerResponse response = 3;
+    ObstacleSyncChunk obstacle_sync = 5;
   }
+  uint64 ack_movement_sequence_id = 4; // Phase 7 (ADR-0022): movement-specific ACK on WorldState
 }
 

@@ -30,6 +30,11 @@ pub struct ClientSession {
     /// mixing sequenced (`> 0`) and unsequenced (`== 0`) movement intents within the
     /// same session weakens ordering guarantees.
     pub last_movement_sequence_id: Option<u64>,
+    /// Bitmask negotiated via `JoinIntent.client_capabilities` (ADR-0022).
+    pub client_capabilities: u32,
+    /// Last `Instance::obstacles_version` pushed to this session when
+    /// `CAP_VERSIONED_OBSTACLES` is enabled.
+    pub last_pushed_obstacles_version: u32,
 }
 
 impl ClientSession {
@@ -51,7 +56,13 @@ impl ClientSession {
             last_seen: now,
             state: SessionState::Active,
             last_movement_sequence_id: None,
+            client_capabilities: 0,
+            last_pushed_obstacles_version: 0,
         }
+    }
+
+    pub fn supports_versioned_obstacles(&self) -> bool {
+        (self.client_capabilities & crate::network::CAP_VERSIONED_OBSTACLES) != 0
     }
 
     /// Update the heartbeat timestamp when any valid packet is received.

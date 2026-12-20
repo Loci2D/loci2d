@@ -100,6 +100,7 @@ fn test_lua_template_loads_via_vfs_and_runs_full_gameplay_loop() {
             player_name: "Alice".to_string(),
             schema_version: SCHEMA_VERSION,
             session_token: String::new(),
+                client_capabilities: 0,
         }),
         &mut unused,
     )
@@ -112,6 +113,7 @@ fn test_lua_template_loads_via_vfs_and_runs_full_gameplay_loop() {
             player_name: "Bob".to_string(),
             schema_version: SCHEMA_VERSION,
             session_token: String::new(),
+                client_capabilities: 0,
         }),
         &mut unused,
     )
@@ -360,6 +362,7 @@ fn test_lua_template_replay_determinism_with_embedded_vfs() {
                         player_name: "Alice".to_string(),
                         schema_version: SCHEMA_VERSION,
                         session_token: String::new(),
+                client_capabilities: 0,
                     }),
                     &mut entries,
                 );
@@ -370,6 +373,7 @@ fn test_lua_template_replay_determinism_with_embedded_vfs() {
                         player_name: "Bob".to_string(),
                         schema_version: SCHEMA_VERSION,
                         session_token: String::new(),
+                client_capabilities: 0,
                     }),
                     &mut entries,
                 );
@@ -468,6 +472,7 @@ fn join_player(instance: &mut Instance, port: u16, name: &str) -> (SocketAddr, u
             player_name: name.to_string(),
             schema_version: SCHEMA_VERSION,
             session_token: String::new(),
+                client_capabilities: 0,
         }),
         &mut unused,
     )
@@ -966,8 +971,10 @@ fn test_readme_cli_record_and_verify_with_lua_template_map() {
                     player_name: "Alice".to_string(),
                     schema_version: SCHEMA_VERSION,
                     session_token: String::new(),
+                client_capabilities: 0,
                 })),
             }),
+            room_id: 0,
         },
         GamePacket {
             sequence_id: 2,
@@ -977,6 +984,7 @@ fn test_readme_cli_record_and_verify_with_lua_template_map() {
                     direction: Some(to_vec2(1.0, 0.0)),
                 })),
             }),
+            room_id: 0,
         },
         GamePacket {
             sequence_id: 3,
@@ -987,6 +995,7 @@ fn test_readme_cli_record_and_verify_with_lua_template_map() {
                     target_direction: Some(to_vec2(1.0, 0.0)),
                 })),
             }),
+            room_id: 0,
         },
         GamePacket {
             sequence_id: 4,
@@ -994,6 +1003,7 @@ fn test_readme_cli_record_and_verify_with_lua_template_map() {
             intent: Some(ClientIntent {
                 intent: Some(client_intent::Intent::Ping(PingIntent {})),
             }),
+            room_id: 0,
         },
     ];
     for pkt in &packets {

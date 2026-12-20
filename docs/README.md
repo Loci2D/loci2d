@@ -19,5 +19,5 @@ Documentation focused on architecture, governance, phase planning, and QA record
 - **Phase 6.5 Sub-Roadmap:** [English](phase6.5-roadmap.md) | [Português (Brasil)](phase6.5-roadmap.pt-BR.md)
 - **Phase 6.5 Validation Report:** [English](phase6.5-validation-report.md) | [Português (Brasil)](phase6.5-validation-report.pt-BR.md)
 - **Architecture Decision Records (ADRs):** [`adr/en/`](adr/en/) | [`adr/pt/`](adr/pt/)
-- **Phase Roadmap Specifications:** [`roadmap-specs/`](roadmap-specs/) (includes [Phase 7 Draft Spec](roadmap-specs/phase7-multi-room-and-wan-spec.md))
+- **Phase Roadmap Specifications:** [`roadmap-specs/`](roadmap-specs/) (includes [Phase 7 Spec](roadmap-specs/phase7-multi-room-and-wan-spec.md))
 - **Demand & Issue Specifications:** [`demand-specs/`](demand-specs/)

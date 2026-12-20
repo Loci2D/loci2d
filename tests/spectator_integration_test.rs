@@ -44,7 +44,7 @@ fn test_live_spectator_replay_broadcasting() {
                 intent: Some(ClientIntent {
                     intent: Some(client_intent::Intent::Join(JoinIntent {
                         player_name: "Alice".to_string(),
-                    schema_version: 1, session_token: String::new() })),
+                    schema_version: 1, session_token: String::new() , client_capabilities: 0})),
                 }),
             },
             ReplayIntentEntry {
@@ -53,7 +53,7 @@ fn test_live_spectator_replay_broadcasting() {
                 intent: Some(ClientIntent {
                     intent: Some(client_intent::Intent::Join(JoinIntent {
                         player_name: "Bob".to_string(),
-                    schema_version: 1, session_token: String::new() })),
+                    schema_version: 1, session_token: String::new() , client_capabilities: 0})),
                 }),
             },
         ],
@@ -135,8 +135,9 @@ fn test_live_spectator_replay_broadcasting() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "GodotSpectator".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0})),
         }),
+        room_id: 0,
     };
     let mut join_buf = Vec::new();
     join_packet.encode(&mut join_buf).unwrap();
@@ -154,6 +155,7 @@ fn test_live_spectator_replay_broadcasting() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Ping(PingIntent {})),
         }),
+        room_id: 0,
     };
     let mut ping_buf = Vec::new();
     ping_packet.encode(&mut ping_buf).unwrap();
@@ -209,6 +211,7 @@ fn test_live_spectator_replay_broadcasting() {
                 reason: "Spectator closed window".to_string(),
             })),
         }),
+        room_id: 0,
     };
     let mut disc_buf = Vec::new();
     disc_packet.encode(&mut disc_buf).unwrap();
