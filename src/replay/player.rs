@@ -535,7 +535,7 @@ mod tests {
                 entity_id: 1,
                 player_name: String::new(),
                 intent: Some(ClientIntent {
-                    intent: Some(client_intent::Intent::Ping(crate::network::packets::PingIntent {})),
+                    intent: Some(client_intent::Intent::Ping(crate::network::packets::PingIntent { client_rtt_us: 0 })),
                 }),
             }],
         );

@@ -263,6 +263,7 @@ fn test_live_game_loop_record_csv() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let buf = join_packet.encode_to_vec();
     client_sock.send_to(&buf, server_addr).unwrap();

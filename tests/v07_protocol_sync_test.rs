@@ -66,7 +66,7 @@ fn action_intent(ability_id: u32, dx: f32, dy: f32) -> ClientIntent {
 
 fn ping_intent() -> ClientIntent {
     ClientIntent {
-        intent: Some(client_intent::Intent::Ping(PingIntent {})),
+        intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
     }
 }
 
@@ -95,6 +95,7 @@ fn send_packet(
         room_id,
         session_epoch,
         ack_snapshot_tick,
+        request_keyframe: false,
     };
     sock.send_to(&pkt.encode_to_vec(), server_addr).unwrap();
 }
@@ -886,6 +887,8 @@ fn test_r2_room_and_session_epoch_isolation_and_recycled_ids() {
         room_id: 1,
         session_epoch: epoch_a,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
+        received_at: Instant::now(),
         intent: move_intent(1.0, 0.0),
     });
     assert!(matches!(stale_res, ApplyIntentResult::Ok(None)));
@@ -899,6 +902,8 @@ fn test_r2_room_and_session_epoch_isolation_and_recycled_ids() {
         room_id: 1,
         session_epoch: epoch_b,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
+        received_at: Instant::now(),
         intent: move_intent(1.0, 0.0),
     });
     assert!(matches!(valid_res, ApplyIntentResult::Ok(Some(_))));
@@ -1074,6 +1079,386 @@ fn test_r8_ping_returns_correlated_pong_without_advancing_movement_ack_or_replay
     // Movement ACK remains 0
     let (ack, _) = wait_for_world_state(&client, Duration::from_secs(2), |_, _| true).unwrap();
     assert_eq!(ack, 0);
+
+    running.store(false, Ordering::Relaxed);
+    loop_handle.join().unwrap();
+}
+
+#[test]
+fn test_p11_room_and_zero_epoch_validation_and_legacy_compatibility() {
+    let addr_v07: std::net::SocketAddr = "127.0.0.1:41101".parse().unwrap();
+    let addr_legacy: std::net::SocketAddr = "127.0.0.1:41102".parse().unwrap();
+    let mut instance = Instance::new(1, 30, 60, 42);
+
+    // Join v0.7 session with WAN capabilities
+    instance.apply_inbound_packet(InboundClientPacket {
+        addr: addr_v07,
+        sequence_id: 1,
+        timestamp: 0,
+        room_id: 1,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
+        received_at: Instant::now(),
+        intent: join_intent("WanUser", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
+    });
+    let epoch = instance.get_session(&addr_v07).unwrap().session_epoch;
+    let _ = instance.drain_pending_responses();
+
+    let pkt = |addr, room_id, session_epoch, seq, intent| InboundClientPacket {
+        addr,
+        sequence_id: seq,
+        timestamp: 0,
+        room_id,
+        session_epoch,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
+        received_at: Instant::now(),
+        intent,
+    };
+
+    // 1. Wrong room_id (2 on room 1) MUST be ignored
+    instance.apply_inbound_packet(pkt(addr_v07, 2, epoch, 20, move_intent(1.0, 0.0)));
+    assert_eq!(
+        instance
+            .get_session(&addr_v07)
+            .unwrap()
+            .last_movement_sequence_id,
+        None
+    );
+
+    // 2. Zero epoch on established v0.7 session MUST be ignored for Move, Action, Ping, ObstacleSync, and Disconnect
+    instance.apply_inbound_packet(pkt(addr_v07, 1, 0, 21, move_intent(1.0, 0.0)));
+    instance.apply_inbound_packet(pkt(addr_v07, 1, 0, 22, action_intent(1, 1.0, 0.0)));
+    instance.apply_inbound_packet(pkt(addr_v07, 1, 0, 23, ping_intent()));
+    instance.apply_inbound_packet(pkt(addr_v07, 1, 0, 24, obstacle_sync_intent(0, vec![])));
+    instance.apply_inbound_packet(pkt(
+        addr_v07,
+        1,
+        0,
+        25,
+        ClientIntent {
+            intent: Some(client_intent::Intent::Disconnect(
+                loci2d::network::DisconnectIntent {
+                    reason: "spoof".to_string(),
+                },
+            )),
+        },
+    ));
+    assert!(instance.get_session(&addr_v07).is_some());
+    assert_eq!(
+        instance
+            .get_session(&addr_v07)
+            .unwrap()
+            .last_movement_sequence_id,
+        None
+    );
+    assert!(instance.drain_pending_pongs().is_empty());
+
+    // 3. Correct room_id (1 or 0 alias) + correct epoch succeeds
+    instance.apply_inbound_packet(pkt(addr_v07, 0, epoch, 30, move_intent(1.0, 0.0)));
+    assert_eq!(
+        instance
+            .get_session(&addr_v07)
+            .unwrap()
+            .last_movement_sequence_id,
+        Some(30)
+    );
+    instance.apply_inbound_packet(pkt(
+        addr_v07,
+        1,
+        epoch,
+        31,
+        ClientIntent {
+            intent: Some(client_intent::Intent::Disconnect(
+                loci2d::network::DisconnectIntent {
+                    reason: "clean".to_string(),
+                },
+            )),
+        },
+    ));
+    assert!(instance.get_session(&addr_v07).is_none());
+
+    // 4. Legacy v0.6 client (capabilities=0, epoch=0) still works
+    instance.apply_inbound_packet(pkt(
+        addr_legacy,
+        0,
+        0,
+        1,
+        join_intent("Legacy", "", 0, ""),
+    ));
+    instance.apply_inbound_packet(pkt(addr_legacy, 0, 0, 2, move_intent(1.0, 0.0)));
+    assert_eq!(
+        instance
+            .get_session(&addr_legacy)
+            .unwrap()
+            .last_movement_sequence_id,
+        Some(2)
+    );
+}
+
+#[test]
+fn test_p12_replays_strip_credentials_and_capabilities_while_preserving_determinism() {
+    let mut author = Instance::new(1, 30, 60, 42)
+        .try_with_access_token("secret_invite_marker_99")
+        .unwrap()
+        .with_grace_period_secs(30);
+    let script = r#"
+        function on_player_join(entity_id)
+            if Loci.get_entity_name(entity_id) == "BlockedUser" then
+                return false, "Blocked"
+            end
+            return true
+        end
+    "#;
+    author.load_script(script).unwrap();
+
+    let mut hasher = Sha256::new();
+    hasher.update(script.as_bytes());
+    let script_hash = format!("{:x}", hasher.finalize());
+
+    let mut recorder =
+        ReplayRecorder::new(1, 30, 42, "p12_sanitize".to_string(), 1, script_hash, script.to_string());
+
+    let a1: std::net::SocketAddr = "127.0.0.1:41110".parse().unwrap();
+    let a2: std::net::SocketAddr = "127.0.0.1:41111".parse().unwrap();
+    let mut captured_tokens: Vec<String> = Vec::new();
+
+    // Tick 1: Accepted join with access_token + WAN capabilities + Lua-rejected join
+    let mut t1_entries = Vec::new();
+    if let ApplyIntentResult::Ok(Some(e)) = author.apply_intent_with_seq(
+        a1,
+        1,
+        join_intent("Alice", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, "secret_invite_marker_99"),
+    ) {
+        t1_entries.push(e);
+    }
+    captured_tokens.push(author.get_session(&a1).unwrap().session_token.clone());
+    if let ApplyIntentResult::Rejected {
+        replay_entry: Some(e),
+        ..
+    } = author.apply_intent_with_seq(
+        a2,
+        1,
+        join_intent("BlockedUser", "", CAP_DELTA_STATE, "secret_invite_marker_99"),
+    ) {
+        t1_entries.push(e);
+    }
+    assert_eq!(
+        t1_entries.len(),
+        2,
+        "both accepted Alice join and Lua-rejected BlockedUser join must produce sanitized replay entries"
+    );
+    recorder.record_tick(1, t1_entries);
+    author.tick(1).unwrap();
+    recorder.maybe_record_checkpoint(1, &author);
+
+    // Tick 2: Same-address rename
+    let mut t2_entries = Vec::new();
+    if let ApplyIntentResult::Ok(Some(e)) = author.apply_intent_with_seq(
+        a1,
+        2,
+        join_intent("AliceRenamed", "", CAP_DELTA_STATE, "secret_invite_marker_99"),
+    ) {
+        t2_entries.push(e);
+    }
+    recorder.record_tick(2, t2_entries);
+    author.tick(2).unwrap();
+    recorder.maybe_record_checkpoint(2, &author);
+
+    // Tick 3: Active socket rebind with session_token (must keep AliceRenamed and strip session_token from .loci)
+    let mut t3_entries = Vec::new();
+    let tok = captured_tokens[0].clone();
+    if let ApplyIntentResult::Ok(Some(e)) = author.apply_intent_with_seq(
+        a2,
+        1,
+        join_intent("IgnorableName", &tok, CAP_DELTA_STATE, ""),
+    ) {
+        t3_entries.push(e);
+    }
+    recorder.record_tick(3, t3_entries);
+    author.tick(3).unwrap();
+    recorder.maybe_record_checkpoint(3, &author);
+
+    let replay_bytes = recorder.to_bytes().unwrap();
+    assert!(
+        !replay_bytes
+            .windows(b"secret_invite_marker_99".len())
+            .any(|w| w == b"secret_invite_marker_99"),
+        "access_token must never appear in serialized .loci bytes"
+    );
+    assert!(
+        !replay_bytes
+            .windows(tok.len())
+            .any(|w| w == tok.as_bytes()),
+        "session_token must never appear in serialized .loci bytes"
+    );
+
+    let decoded = loci2d::network::ReplayFile::decode(&replay_bytes[..]).unwrap();
+    for frame in &decoded.frames {
+        for entry in &frame.entries {
+            if let Some(client_intent::Intent::Join(j)) =
+                entry.intent.as_ref().and_then(|ci| ci.intent.as_ref())
+            {
+                assert!(j.access_token.is_empty());
+                assert!(j.session_token.is_empty());
+                assert_eq!(j.client_capabilities, 0);
+            }
+        }
+    }
+
+    let mut player = ReplayPlayer::from_bytes(&replay_bytes).unwrap();
+    let mut verify_inst = Instance::new(1, 30, 60, 42);
+    verify_inst.load_script(script).unwrap();
+    let report = player
+        .verify_determinism_with_instance(&mut verify_inst)
+        .expect("sanitized replay must verify bit-exactly");
+    assert_eq!(report.verified_checkpoints, 3);
+    assert_eq!(verify_inst.get_entity(1).unwrap().name, "AliceRenamed");
+}
+
+#[test]
+fn test_p13_explicit_request_keyframe_resets_baseline_and_ignores_delayed_acks() {
+    let mut instance = Instance::new(1, 30, 60, 42);
+    let addr: std::net::SocketAddr = "127.0.0.1:41120".parse().unwrap();
+
+    instance.apply_inbound_packet(InboundClientPacket {
+        addr,
+        sequence_id: 1,
+        timestamp: 0,
+        room_id: 1,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
+        received_at: Instant::now(),
+        intent: join_intent("Alice", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
+    });
+    let epoch = instance.get_session(&addr).unwrap().session_epoch;
+    for t in 1..=6 {
+        instance.tick(t).unwrap();
+    }
+
+    // ACK 4 fixes baseline at 4
+    instance.apply_inbound_packet(InboundClientPacket {
+        addr,
+        sequence_id: 2,
+        timestamp: 0,
+        room_id: 1,
+        session_epoch: epoch,
+        ack_snapshot_tick: 4,
+        request_keyframe: false,
+        received_at: Instant::now(),
+        intent: ping_intent(),
+    });
+    assert_eq!(
+        instance.get_session(&addr).unwrap().last_acked_snapshot_tick,
+        4
+    );
+
+    // Explicit request_keyframe=true resets baseline to 0 and sets keyframe_floor_tick = 7
+    instance.apply_inbound_packet(InboundClientPacket {
+        addr,
+        sequence_id: 3,
+        timestamp: 0,
+        room_id: 1,
+        session_epoch: epoch,
+        ack_snapshot_tick: 0,
+        request_keyframe: true,
+        received_at: Instant::now(),
+        intent: ping_intent(),
+    });
+    assert_eq!(
+        instance.get_session(&addr).unwrap().last_acked_snapshot_tick,
+        0
+    );
+
+    // Delayed pre-reset ACK 4 MUST NOT restore baseline 4
+    instance.apply_inbound_packet(InboundClientPacket {
+        addr,
+        sequence_id: 4,
+        timestamp: 0,
+        room_id: 1,
+        session_epoch: epoch,
+        ack_snapshot_tick: 4,
+        request_keyframe: false,
+        received_at: Instant::now(),
+        intent: ping_intent(),
+    });
+    assert_eq!(
+        instance.get_session(&addr).unwrap().last_acked_snapshot_tick,
+        0
+    );
+
+    // Tick 7 simulates; subsequent ACK 7 advances baseline cleanly
+    instance.tick(7).unwrap();
+    instance.apply_inbound_packet(InboundClientPacket {
+        addr,
+        sequence_id: 5,
+        timestamp: 0,
+        room_id: 1,
+        session_epoch: epoch,
+        ack_snapshot_tick: 7,
+        request_keyframe: false,
+        received_at: Instant::now(),
+        intent: ping_intent(),
+    });
+    assert_eq!(
+        instance.get_session(&addr).unwrap().last_acked_snapshot_tick,
+        7
+    );
+}
+
+#[test]
+fn test_p22_and_p23_pong_server_hold_client_rtt_and_empty_token_rejection() {
+    assert!(Instance::new(1, 30, 60, 42).try_with_access_token("").is_err());
+    assert!(Instance::new(1, 30, 60, 42).try_with_access_token("   ").is_err());
+
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = socket.local_addr().unwrap();
+    let (intent_tx, intent_rx) = mpsc::channel();
+    let net_socket = Arc::clone(&socket);
+    thread::spawn(move || run_server(net_socket, intent_tx));
+
+    let mut game_loop = GameLoop::new(30);
+    let running = game_loop.running_handle();
+    let loop_socket = Arc::clone(&socket);
+    let loop_handle = thread::spawn(move || {
+        let instance = Instance::new(1, 30, 10, 42);
+        game_loop.start(instance, intent_rx, loop_socket);
+    });
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    send_packet(&client, server_addr, 1, 1, 0, 0, join_intent("RttUser", "", 0, ""));
+    let resp = wait_for_response(&client, Duration::from_secs(2)).unwrap();
+    let epoch = resp.session_epoch;
+
+    send_packet(
+        &client,
+        server_addr,
+        99,
+        1,
+        epoch,
+        0,
+        ClientIntent {
+            intent: Some(client_intent::Intent::Ping(PingIntent {
+                client_rtt_us: 12_345,
+            })),
+        },
+    );
+
+    let mut got_pong: Option<Pong> = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Some((pkt, _)) = recv_server_packet(&client, Duration::from_millis(40))
+            && let Some(server_packet::Payload::Pong(pong)) = pkt.payload
+        {
+            got_pong = Some(pong);
+            break;
+        }
+    }
+    let pong = got_pong.expect("Pong with server_hold_us");
+    assert_eq!(pong.client_sequence_id, 99);
+    assert!(pong.server_hold_us > 0, "server_hold_us must instrument queue/tick hold");
 
     running.store(false, Ordering::Relaxed);
     loop_handle.join().unwrap();

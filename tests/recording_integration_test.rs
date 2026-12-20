@@ -64,6 +64,7 @@ fn test_live_match_recording_flow() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -85,6 +86,7 @@ fn test_live_match_recording_flow() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     move_packet.encode(&mut buf).unwrap();
@@ -103,6 +105,7 @@ fn test_live_match_recording_flow() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     disc_packet.encode(&mut buf).unwrap();

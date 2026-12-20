@@ -61,7 +61,7 @@ fn action_pkt(ability_id: u32, dx: f32, dy: f32) -> ClientIntent {
 
 fn ping_pkt() -> ClientIntent {
     ClientIntent {
-        intent: Some(client_intent::Intent::Ping(PingIntent {})),
+        intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
     }
 }
 
@@ -731,6 +731,7 @@ fn test_udp_live_reordered_move_does_not_overwrite_stop() {
             room_id: 0,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         };
         client_sock
             .send_to(&pkt.encode_to_vec(), server_addr)
@@ -932,6 +933,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
             room_id: 0,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         };
         sock.send_to(&pkt.encode_to_vec(), server_addr).unwrap();
 
@@ -1045,6 +1047,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                     room_id: 0,
                     session_epoch: 0,
                     ack_snapshot_tick: 0,
+                    request_keyframe: false,
                 };
                 sock.send_to(&move_packet.encode_to_vec(), server_addr)
                     .unwrap();
@@ -1059,6 +1062,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                         room_id: 0,
                         session_epoch: 0,
                         ack_snapshot_tick: 0,
+                        request_keyframe: false,
                     };
                     sock.send_to(&stale_packet.encode_to_vec(), server_addr)
                         .unwrap();
@@ -1075,6 +1079,7 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                         room_id: 0,
                         session_epoch: 0,
                         ack_snapshot_tick: 0,
+                        request_keyframe: false,
                     };
                     sock.send_to(&action_packet.encode_to_vec(), server_addr)
                         .unwrap();

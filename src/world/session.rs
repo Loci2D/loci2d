@@ -37,8 +37,15 @@ pub struct ClientSession {
     pub last_pushed_obstacles_version: u32,
     /// Non-zero connection epoch assigned to this active socket binding (ADR-0022 R2).
     pub session_epoch: u32,
+    /// True once the client has sent at least one packet tagged with `session_epoch != 0` (P1.1).
+    pub seen_nonzero_epoch: bool,
     /// Highest snapshot tick acknowledged by this session in the current `session_epoch` (ADR-0022 R1).
     pub last_acked_snapshot_tick: u64,
+    /// Minimum snapshot tick eligible to advance `last_acked_snapshot_tick` after an explicit
+    /// keyframe request or rejoin reset, preventing delayed pre-reset ACKs from cancelling recovery (P1.3).
+    pub keyframe_floor_tick: u64,
+    /// Most recent client-measured transport RTT in microseconds reported via `PingIntent` (P2.2).
+    pub last_reported_rtt_us: Option<u32>,
 }
 
 impl ClientSession {
@@ -64,7 +71,10 @@ impl ClientSession {
             client_capabilities: 0,
             last_pushed_obstacles_version: 0,
             session_epoch,
+            seen_nonzero_epoch: false,
             last_acked_snapshot_tick: 0,
+            keyframe_floor_tick: 0,
+            last_reported_rtt_us: None,
         }
     }
 

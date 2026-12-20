@@ -40,10 +40,11 @@ fn send_obstacle_chunks(
 fn send_pongs(
     socket: &UdpSocket,
     room_id: u64,
-    pongs: Vec<(std::net::SocketAddr, u32, Pong)>,
+    pongs: Vec<(std::net::SocketAddr, u32, Pong, Instant)>,
     out_buf: &mut Vec<u8>,
 ) {
-    for (target_addr, session_epoch, pong) in pongs {
+    for (target_addr, session_epoch, mut pong, received_at) in pongs {
+        pong.server_hold_us = received_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
         out_buf.clear();
         let packet = ServerPacket {
             sequence_id: pong.client_sequence_id,
@@ -372,16 +373,47 @@ impl GameLoop {
                             .expect("snapshot variant encoded");
 
                         if target.delta_state {
-                            let datagrams = encode_or_fragment_world_state_packets(
+                            match encode_or_fragment_world_state_packets(
                                 tick_count,
                                 ws_bytes,
                                 target.ack_movement_sequence_id,
                                 instance.id,
                                 target.session_epoch,
                                 MAX_UDP_DATAGRAM_BYTES,
-                            );
-                            for d in datagrams {
-                                let _ = socket.send_to(&d, target.addr);
+                            ) {
+                                Ok(datagrams) => {
+                                    for d in datagrams {
+                                        let _ = socket.send_to(&d, target.addr);
+                                    }
+                                }
+                                Err(e) => {
+                                    crate::log_error!(
+                                        "Network",
+                                        "Dropping oversized WorldState for {} at tick {}: {}",
+                                        target.addr,
+                                        tick_count,
+                                        e
+                                    );
+                                    let err_pkt = ServerPacket {
+                                        sequence_id: tick_count,
+                                        ack_movement_sequence_id: 0,
+                                        room_id: instance.id,
+                                        session_epoch: target.session_epoch,
+                                        payload: Some(server_packet::Payload::Response(
+                                            crate::network::packets::ServerResponse {
+                                                sequence_id: tick_count,
+                                                status: format!("error: {}", e),
+                                                session_token: String::new(),
+                                                room_id: instance.id,
+                                                session_epoch: target.session_epoch,
+                                            },
+                                        )),
+                                    };
+                                    out_buf.clear();
+                                    if err_pkt.encode(&mut out_buf).is_ok() {
+                                        let _ = socket.send_to(&out_buf, target.addr);
+                                    }
+                                }
                             }
                         } else {
                             encode_world_state_server_packet(

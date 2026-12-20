@@ -29,6 +29,11 @@ const OBSTACLE_CHUNK_FIXED_OVERHEAD: usize = 56;
 /// and `WorldStateFragment` scalar/bytes overhead (`tick`, `fragment_index`, `fragment_count`, `payload` tag/len).
 const WORLD_STATE_FRAGMENT_FIXED_OVERHEAD: usize = 72;
 
+/// Maximum serialized `WorldState` bytes that can be transported within `MAX_WORLD_STATE_FRAGMENTS`
+/// datagrams of `MAX_UDP_DATAGRAM_BYTES` (72,192 bytes).
+pub const MAX_LOGICAL_WORLD_STATE_BYTES: usize =
+    (MAX_UDP_DATAGRAM_BYTES - WORLD_STATE_FRAGMENT_FIXED_OVERHEAD) * (MAX_WORLD_STATE_FRAGMENTS as usize);
+
 /// Maximum encoded wire bytes (including field 4 tag + length prefix) allowed for a single
 /// `StaticObstacleState` entry inside `ObstacleSyncChunk` (ADR-0022 R7).
 pub const MAX_SINGLE_OBSTACLE_ENCODED_BYTES: usize =
@@ -67,7 +72,9 @@ pub fn encode_world_state_server_packet(
 
 /// Encodes pre-serialized `WorldState` bytes into a single `ServerPacket` if it fits within
 /// `max_datagram_bytes`, or splits them into bounded `WorldStateFragment` datagrams for atomic
-/// reassembly on the client (ADR-0022 R1).
+/// reassembly on the client (ADR-0022 R1, P2.1).
+///
+/// Returns `Err` if `world_state_bytes` requires more than `MAX_WORLD_STATE_FRAGMENTS` fragments.
 pub fn encode_or_fragment_world_state_packets(
     tick: u64,
     world_state_bytes: &[u8],
@@ -75,7 +82,7 @@ pub fn encode_or_fragment_world_state_packets(
     room_id: u64,
     session_epoch: u32,
     max_datagram_bytes: usize,
-) -> Vec<Vec<u8>> {
+) -> Result<Vec<Vec<u8>>, String> {
     use prost::Message;
 
     let mut single = Vec::with_capacity(world_state_bytes.len() + 32);
@@ -88,7 +95,7 @@ pub fn encode_or_fragment_world_state_packets(
         &mut single,
     );
     if single.len() <= max_datagram_bytes {
-        return vec![single];
+        return Ok(vec![single]);
     }
 
     let max_chunk_bytes = max_datagram_bytes
@@ -99,9 +106,17 @@ pub fn encode_or_fragment_world_state_packets(
     } else {
         world_state_bytes.chunks(max_chunk_bytes).collect()
     };
+    if slices.len() > MAX_WORLD_STATE_FRAGMENTS as usize {
+        return Err(format!(
+            "Serialized WorldState ({} bytes) requires {} fragments, exceeding MAX_WORLD_STATE_FRAGMENTS ({})",
+            world_state_bytes.len(),
+            slices.len(),
+            MAX_WORLD_STATE_FRAGMENTS
+        ));
+    }
     let fragment_count = slices.len() as u32;
 
-    slices
+    Ok(slices
         .into_iter()
         .enumerate()
         .map(|(idx, slice)| {
@@ -121,7 +136,7 @@ pub fn encode_or_fragment_world_state_packets(
             };
             pkt.encode_to_vec()
         })
-        .collect()
+        .collect())
 }
 
 /// Returns the encoded wire size (including field 4 tag + length prefix) of a `StaticObstacleState`
@@ -238,6 +253,7 @@ mod tests {
             room_id: 0,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         };
 
         let mut buf = Vec::new();
@@ -277,6 +293,7 @@ mod tests {
             room_id: 7,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         };
         let mut buf = Vec::new();
         join_packet.encode(&mut buf).unwrap();
@@ -334,6 +351,7 @@ mod tests {
             room_id: 0,
             session_epoch: 3,
             ack_snapshot_tick: 10,
+            request_keyframe: false,
         };
         let mut dc_buf = Vec::new();
         dc_packet.encode(&mut dc_buf).unwrap();
@@ -655,7 +673,8 @@ mod tests {
             u64::MAX,
             u32::MAX,
             MAX_UDP_DATAGRAM_BYTES,
-        );
+        )
+        .unwrap();
         assert!(datagrams.len() > 1);
         let mut reassembled = Vec::new();
         for (idx, d) in datagrams.iter().enumerate() {
@@ -684,6 +703,36 @@ mod tests {
         let decoded = WorldState::decode(&reassembled[..]).unwrap();
         assert_eq!(decoded.entities.len(), 6);
         assert_eq!(decoded.entities[0].properties.len(), 44);
+    }
+
+    #[test]
+    fn test_p21_world_state_fragment_64_allowed_65_rejected() {
+        let max_payload = MAX_UDP_DATAGRAM_BYTES - WORLD_STATE_FRAGMENT_FIXED_OVERHEAD;
+        let bytes_64 = vec![0xAA; max_payload * (MAX_WORLD_STATE_FRAGMENTS as usize)];
+        let ok_64 = encode_or_fragment_world_state_packets(
+            10,
+            &bytes_64,
+            0,
+            1,
+            1,
+            MAX_UDP_DATAGRAM_BYTES,
+        )
+        .expect("64 fragments must be allowed");
+        assert_eq!(ok_64.len(), MAX_WORLD_STATE_FRAGMENTS as usize);
+
+        let bytes_65 = vec![0xAA; max_payload * (MAX_WORLD_STATE_FRAGMENTS as usize) + 1];
+        assert!(
+            encode_or_fragment_world_state_packets(
+                10,
+                &bytes_65,
+                0,
+                1,
+                1,
+                MAX_UDP_DATAGRAM_BYTES,
+            )
+            .is_err(),
+            "65 fragments must be explicitly rejected by server"
+        );
     }
 
     #[test]

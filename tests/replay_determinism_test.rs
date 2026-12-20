@@ -280,6 +280,7 @@ fn test_inactivity_timeout_disconnect_synchronization() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -973,6 +974,7 @@ fn test_rejected_lua_intents_preserve_replay_determinism() {
             room_id: 0,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         };
         let mut buf = Vec::new();
         pkt.encode(&mut buf).unwrap();

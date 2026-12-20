@@ -983,6 +983,7 @@ fn test_readme_cli_record_and_verify_with_lua_template_map() {
             room_id: 0,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         },
         GamePacket {
             sequence_id: 2,
@@ -995,6 +996,7 @@ fn test_readme_cli_record_and_verify_with_lua_template_map() {
             room_id: 0,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         },
         GamePacket {
             sequence_id: 3,
@@ -1008,16 +1010,18 @@ fn test_readme_cli_record_and_verify_with_lua_template_map() {
             room_id: 0,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         },
         GamePacket {
             sequence_id: 4,
             timestamp: 0,
             intent: Some(ClientIntent {
-                intent: Some(client_intent::Intent::Ping(PingIntent {})),
+                intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
             }),
             room_id: 0,
             session_epoch: 0,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
         },
     ];
     for pkt in &packets {

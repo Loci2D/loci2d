@@ -97,6 +97,7 @@ fn test_client_receives_world_state_on_join() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -133,6 +134,7 @@ fn test_client_receives_position_updates_after_move() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -156,6 +158,7 @@ fn test_client_receives_position_updates_after_move() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     move_packet.encode(&mut buf).unwrap();
@@ -202,6 +205,7 @@ fn test_multi_client_world_state_broadcasting() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join1.encode(&mut buf).unwrap();
@@ -219,6 +223,7 @@ fn test_multi_client_world_state_broadcasting() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     join2.encode(&mut buf).unwrap();
@@ -265,6 +270,7 @@ fn test_despawn_synchronization_on_disconnect() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join1.encode(&mut buf).unwrap();
@@ -282,6 +288,7 @@ fn test_despawn_synchronization_on_disconnect() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     join2.encode(&mut buf).unwrap();
@@ -305,6 +312,7 @@ fn test_despawn_synchronization_on_disconnect() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     dc.encode(&mut buf).unwrap();

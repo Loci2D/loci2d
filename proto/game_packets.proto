@@ -36,7 +36,9 @@ message ActionIntent {
   Vector2 target_direction = 2; // Normalized aim direction from client input
 }
 
-message PingIntent {}
+message PingIntent {
+  uint32 client_rtt_us = 1; // Phase 7 (ADR-0022): Optional client-measured transport RTT in microseconds
+}
 
 // Phase 7 (ADR-0022): Client-driven static obstacle sync & loss recovery
 message ObstacleSyncRequest {
@@ -63,7 +65,8 @@ message GamePacket {
   ClientIntent intent = 3;
   uint64 room_id = 4; // Phase 7 (ADR-0022): 0 = default/lobby room
   uint32 session_epoch = 5; // Phase 7 (ADR-0022): Confirmed connection epoch (0 = pre-join / legacy)
-  uint64 ack_snapshot_tick = 6; // Phase 7 (ADR-0022): Highest applied snapshot tick (0 = request keyframe)
+  uint64 ack_snapshot_tick = 6; // Phase 7 (ADR-0022): Highest applied snapshot tick in current epoch
+  bool request_keyframe = 7; // Phase 7 (ADR-0022): Explicit request to reset delta baseline and send keyframe
 }
 
 // ==========================================
@@ -162,6 +165,7 @@ message Pong {
   uint64 client_sequence_id = 1;
   uint64 client_timestamp = 2;
   uint64 server_tick = 3;
+  uint32 server_hold_us = 4; // Microseconds elapsed between UDP receive and Pong emission
 }
 
 // Direct Acknowledgment / Server Response

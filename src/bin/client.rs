@@ -166,6 +166,9 @@ struct SessionState {
     spectator_mode: bool,
     last_ack_movement_seq: u64,
     last_applied_snapshot_tick: Option<u64>,
+    latest_state: Option<WorldState>,
+    needs_keyframe: bool,
+    last_keyframe_request_at: Option<Instant>,
     cached_entities: BTreeMap<u64, EntityState>,
     cached_globals: BTreeMap<String, String>,
     pending_ws_fragments: BTreeMap<u64, PendingWsFragments>,
@@ -177,7 +180,8 @@ struct SessionState {
     pending_obstacle_chunks: BTreeMap<u32, Vec<StaticObstacleState>>,
     last_obstacle_sync_request_at: Option<Instant>,
     inflight_pings: BTreeMap<u64, Instant>,
-    last_rtt_ms: Option<f64>,
+    last_app_rtt_ms: Option<f64>,
+    last_transport_rtt_ms: Option<f64>,
 }
 
 impl SessionState {
@@ -203,6 +207,9 @@ impl SessionState {
     fn reset_sync_caches(&mut self) {
         self.last_ack_movement_seq = 0;
         self.last_applied_snapshot_tick = None;
+        self.latest_state = None;
+        self.needs_keyframe = false;
+        self.last_keyframe_request_at = None;
         self.cached_entities.clear();
         self.cached_globals.clear();
         self.pending_ws_fragments.clear();
@@ -214,7 +221,8 @@ impl SessionState {
         self.pending_obstacle_chunks.clear();
         self.last_obstacle_sync_request_at = None;
         self.inflight_pings.clear();
-        self.last_rtt_ms = None;
+        self.last_app_rtt_ms = None;
+        self.last_transport_rtt_ms = None;
     }
 
     fn clear_on_leave(&mut self) {
@@ -251,9 +259,17 @@ impl SessionState {
 
     fn apply_pong(&mut self, pong: &Pong, now: Instant) -> Option<f64> {
         let sent_at = self.inflight_pings.remove(&pong.client_sequence_id)?;
-        let rtt_ms = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
-        self.last_rtt_ms = Some(rtt_ms);
-        Some(rtt_ms)
+        let app_rtt_ms = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
+        let hold_ms = pong.server_hold_us as f64 / 1000.0;
+        let transport_rtt_ms = (app_rtt_ms - hold_ms).max(0.0);
+        self.last_app_rtt_ms = Some(app_rtt_ms);
+        self.last_transport_rtt_ms = Some(transport_rtt_ms);
+        Some(transport_rtt_ms)
+    }
+
+    fn current_client_rtt_us(&self) -> u32 {
+        self.last_transport_rtt_ms
+            .map_or(0, |ms| (ms * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32)
     }
 
     fn apply_server_response(&mut self, resp: &ServerResponse) -> bool {
@@ -284,6 +300,9 @@ impl SessionState {
             } else {
                 // Same-address rejoin: clear applied tick/fragments so a fresh keyframe is accepted
                 self.last_applied_snapshot_tick = None;
+                self.latest_state = None;
+                self.needs_keyframe = false;
+                self.last_keyframe_request_at = None;
                 self.pending_ws_fragments.clear();
             }
             self.session_token = Some(resp.session_token.clone());
@@ -309,6 +328,7 @@ impl SessionState {
                     .last_applied_snapshot_tick
                     .is_some_and(|last| ws.baseline_tick <= last);
             if !has_baseline {
+                self.needs_keyframe = true;
                 return None;
             }
             let mut next_entities = BTreeMap::new();
@@ -353,6 +373,10 @@ impl SessionState {
 
         self.last_applied_snapshot_tick = Some(ws.tick);
         self.last_ack_movement_seq = ack_movement_seq;
+        if !ws.is_delta {
+            self.needs_keyframe = false;
+            self.last_keyframe_request_at = None;
+        }
         if ws.obstacles_version > 0
             && self
                 .latest_snapshot_obstacles_version
@@ -539,15 +563,36 @@ impl SessionState {
             missing_chunks,
         })
     }
+
+    /// Returns `true` when the delta receiver lost its baseline and should send an
+    /// explicit `request_keyframe = true` packet (throttled by `retry_interval`, P1.3).
+    fn next_keyframe_request(
+        &mut self,
+        now: Instant,
+        delta_enabled: bool,
+        retry_interval: Duration,
+    ) -> bool {
+        if !delta_enabled
+            || !self.needs_keyframe
+            || self.spectator_mode
+            || self.legacy_server
+            || self.active_session_epoch.is_none()
+        {
+            return false;
+        }
+        if self
+            .last_keyframe_request_at
+            .is_some_and(|last| now.duration_since(last) < retry_interval)
+        {
+            return false;
+        }
+        self.last_keyframe_request_at = Some(now);
+        true
+    }
 }
 
-fn clear_session_state(
-    is_connected: &AtomicBool,
-    latest_state: &Mutex<Option<WorldState>>,
-    session: &Mutex<SessionState>,
-) {
+fn clear_session_state(is_connected: &AtomicBool, session: &Mutex<SessionState>) {
     is_connected.store(false, Ordering::Relaxed);
-    *latest_state.lock().unwrap() = None;
     session.lock().unwrap().clear_on_leave();
 }
 
@@ -583,7 +628,6 @@ fn process_server_datagram(
     src_addr: SocketAddr,
     expected_server: SocketAddr,
     data: &[u8],
-    latest_state: &Mutex<Option<WorldState>>,
     session: &Mutex<SessionState>,
 ) -> Option<(ServerPacket, bool, Option<WorldState>)> {
     if src_addr != expected_server {
@@ -593,56 +637,42 @@ fn process_server_datagram(
     let server_packet = ServerPacket::decode(data).ok()?;
     let mut accepted = false;
     let mut applied_ws = None;
+    let mut sess = session.lock().unwrap();
     match &server_packet.payload {
         Some(server_packet::Payload::Response(resp)) => {
-            let mut sess = session.lock().unwrap();
-            let prev_epoch = sess.active_session_epoch;
-            let prev_room = sess.active_room_id;
-            let prev_legacy = sess.legacy_server;
             accepted = sess.apply_server_response(resp);
-            if accepted
-                && (prev_legacy != sess.legacy_server
-                    || prev_room != sess.active_room_id
-                    || prev_epoch != sess.active_session_epoch)
-            {
-                *latest_state.lock().unwrap() = None;
-            }
         }
         Some(server_packet::Payload::WorldState(ws)) => {
-            let mut sess = session.lock().unwrap();
             if sess.matches_active_session(server_packet.room_id, server_packet.session_epoch)
                 && let Some(full_ws) =
                     sess.apply_world_state(ws, server_packet.ack_movement_sequence_id)
             {
-                *latest_state.lock().unwrap() = Some(full_ws.clone());
+                sess.latest_state = Some(full_ws.clone());
                 applied_ws = Some(full_ws);
                 accepted = true;
             }
         }
         Some(server_packet::Payload::WorldStateFragment(frag)) => {
-            let mut sess = session.lock().unwrap();
             if sess.matches_active_session(server_packet.room_id, server_packet.session_epoch)
                 && let Some(full_ws) =
                     sess.apply_world_state_fragment(frag, server_packet.ack_movement_sequence_id)
             {
-                *latest_state.lock().unwrap() = Some(full_ws.clone());
+                sess.latest_state = Some(full_ws.clone());
                 applied_ws = Some(full_ws);
                 accepted = true;
             }
         }
         Some(server_packet::Payload::ObstacleSync(chunk)) => {
-            let mut sess = session.lock().unwrap();
             if sess.matches_active_session(server_packet.room_id, server_packet.session_epoch) {
                 accepted = sess.apply_obstacle_chunk(chunk);
             }
         }
-        Some(server_packet::Payload::Pong(pong)) => {
-            let mut sess = session.lock().unwrap();
-            if sess.matches_active_session(server_packet.room_id, server_packet.session_epoch) {
-                accepted = sess.apply_pong(pong, Instant::now()).is_some();
-            }
+        Some(server_packet::Payload::Pong(pong))
+            if sess.matches_active_session(server_packet.room_id, server_packet.session_epoch) =>
+        {
+            accepted = sess.apply_pong(pong, Instant::now()).is_some();
         }
-        None => {}
+        _ => {}
     }
 
     Some((server_packet, accepted, applied_ws))
@@ -703,22 +733,36 @@ fn from_fixed_vec2(v: Option<&Vector2>) -> (f32, f32) {
 fn send_packet(
     socket: &UdpSocket,
     server_addr: SocketAddr,
-    room_id: u64,
+    target_room_id: u64,
     session_state: &Mutex<SessionState>,
     sequence_id: &mut u64,
-    intent_inner: client_intent::Intent,
+    mut intent_inner: client_intent::Intent,
 ) {
     let seq = *sequence_id;
     *sequence_id += 1;
 
-    let (session_epoch, ack_snapshot_tick) = {
+    let (room_id, session_epoch, ack_snapshot_tick, request_keyframe) = {
         let mut sess = session_state.lock().unwrap();
-        if matches!(intent_inner, client_intent::Intent::Ping(_)) {
+        let is_join = matches!(intent_inner, client_intent::Intent::Join(_));
+        if let client_intent::Intent::Ping(ref mut ping) = intent_inner {
+            ping.client_rtt_us = sess.current_client_rtt_us();
             sess.record_ping_sent(seq, Instant::now());
         }
+        let room_id = if is_join {
+            target_room_id
+        } else {
+            sess.active_room_id.unwrap_or(target_room_id)
+        };
+        let (ack_tick, req_kf) = if sess.needs_keyframe {
+            (0, true)
+        } else {
+            (sess.last_applied_snapshot_tick.unwrap_or(0), false)
+        };
         (
+            room_id,
             sess.active_session_epoch.unwrap_or(0),
-            sess.last_applied_snapshot_tick.unwrap_or(0),
+            ack_tick,
+            req_kf,
         )
     };
 
@@ -731,6 +775,7 @@ fn send_packet(
         room_id,
         session_epoch,
         ack_snapshot_tick,
+        request_keyframe,
     };
 
     let mut serialized = Vec::new();
@@ -904,6 +949,7 @@ fn main() {
     let room_id = opts.room_id;
     let access_token = opts.access_token.clone();
     let versioned_enabled = (client_capabilities & CAP_VERSIONED_OBSTACLES) != 0;
+    let delta_enabled = (client_capabilities & CAP_DELTA_STATE) != 0;
 
     let socket = UdpSocket::bind("0.0.0.0:0").expect("Failed to bind UDP client socket");
     println!(
@@ -920,7 +966,6 @@ fn main() {
         client_capabilities
     );
 
-    let latest_state: Arc<Mutex<Option<WorldState>>> = Arc::new(Mutex::new(None));
     let session_state: Arc<Mutex<SessionState>> = Arc::new(Mutex::new(SessionState {
         spectator_mode: opts.spectate,
         ..Default::default()
@@ -940,7 +985,6 @@ fn main() {
         .try_clone()
         .expect("Failed to clone socket for receiver");
     let _ = recv_socket.set_read_timeout(Some(Duration::from_millis(100)));
-    let state_clone = Arc::clone(&latest_state);
     let stream_clone = Arc::clone(&stream_enabled);
     let session_clone = Arc::clone(&session_state);
 
@@ -957,7 +1001,6 @@ fn main() {
                             src_addr,
                             server_addr,
                             &buf[..num_bytes],
-                            &state_clone,
                             &session_clone,
                         )
                     {
@@ -1033,8 +1076,8 @@ fn main() {
                 Err(_) => break,
             }
 
-            if versioned_enabled {
-                let maybe_req = {
+            if versioned_enabled
+                && let Some((req, active_room, epoch, ack_tick, req_kf)) = {
                     let mut sess = session_clone.lock().unwrap();
                     let req = sess.next_obstacle_sync_request(
                         Instant::now(),
@@ -1044,21 +1087,68 @@ fn main() {
                     req.map(|r| {
                         (
                             r,
+                            sess.active_room_id.unwrap_or(room_id),
                             sess.active_session_epoch.unwrap_or(0),
-                            sess.last_applied_snapshot_tick.unwrap_or(0),
+                            if sess.needs_keyframe {
+                                0
+                            } else {
+                                sess.last_applied_snapshot_tick.unwrap_or(0)
+                            },
+                            sess.needs_keyframe,
                         )
                     })
+                }
+            {
+                let pkt = GamePacket {
+                    sequence_id: sync_seq,
+                    timestamp: 0,
+                    intent: Some(ClientIntent {
+                        intent: Some(client_intent::Intent::ObstacleSync(req)),
+                    }),
+                    room_id: active_room,
+                    session_epoch: epoch,
+                    ack_snapshot_tick: ack_tick,
+                    request_keyframe: req_kf,
                 };
-                if let Some((req, epoch, ack_tick)) = maybe_req {
+                sync_seq += 1;
+                let mut out = Vec::new();
+                if pkt.encode(&mut out).is_ok() {
+                    let _ = recv_socket.send_to(&out, server_addr);
+                }
+            }
+
+            if delta_enabled {
+                let maybe_kf = {
+                    let mut sess = session_clone.lock().unwrap();
+                    if sess.next_keyframe_request(
+                        Instant::now(),
+                        delta_enabled,
+                        Duration::from_millis(OBSTACLE_SYNC_RETRY_MS),
+                    ) {
+                        let client_rtt_us = sess.current_client_rtt_us();
+                        sess.record_ping_sent(sync_seq, Instant::now());
+                        Some((
+                            sess.active_room_id.unwrap_or(room_id),
+                            sess.active_session_epoch.unwrap_or(0),
+                            client_rtt_us,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((active_room, epoch, client_rtt_us)) = maybe_kf {
                     let pkt = GamePacket {
                         sequence_id: sync_seq,
                         timestamp: 0,
                         intent: Some(ClientIntent {
-                            intent: Some(client_intent::Intent::ObstacleSync(req)),
+                            intent: Some(client_intent::Intent::Ping(PingIntent {
+                                client_rtt_us,
+                            })),
                         }),
-                        room_id,
+                        room_id: active_room,
                         session_epoch: epoch,
-                        ack_snapshot_tick: ack_tick,
+                        ack_snapshot_tick: 0,
+                        request_keyframe: true,
                     };
                     sync_seq += 1;
                     let mut out = Vec::new();
@@ -1085,23 +1175,33 @@ fn main() {
                 && (is_spec_hb.load(Ordering::Relaxed) || is_conn_hb.load(Ordering::Relaxed));
 
             if should_ping {
-                let (epoch, ack_tick) = {
+                let (active_room, epoch, ack_tick, req_kf, client_rtt_us) = {
                     let mut sess = session_hb.lock().unwrap();
+                    let rtt_us = sess.current_client_rtt_us();
                     sess.record_ping_sent(seq, Instant::now());
+                    let (ack_tick, req_kf) = if sess.needs_keyframe {
+                        (0, true)
+                    } else {
+                        (sess.last_applied_snapshot_tick.unwrap_or(0), false)
+                    };
                     (
+                        sess.active_room_id.unwrap_or(room_id),
                         sess.active_session_epoch.unwrap_or(0),
-                        sess.last_applied_snapshot_tick.unwrap_or(0),
+                        ack_tick,
+                        req_kf,
+                        rtt_us,
                     )
                 };
                 let packet = GamePacket {
                     sequence_id: seq,
                     timestamp: 0,
                     intent: Some(ClientIntent {
-                        intent: Some(client_intent::Intent::Ping(PingIntent {})),
+                        intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us })),
                     }),
-                    room_id,
+                    room_id: active_room,
                     session_epoch: epoch,
                     ack_snapshot_tick: ack_tick,
+                    request_keyframe: req_kf,
                 };
                 seq += 1;
                 let mut buf = Vec::new();
@@ -1134,7 +1234,6 @@ fn main() {
                     "[{}] Sending disconnect and shutting down...",
                     Local::now().format("%Y-%m-%d %H:%M:%S")
                 );
-                clear_session_state(&is_connected, &latest_state, &session_state);
                 send_packet(
                     &socket,
                     server_addr,
@@ -1145,6 +1244,7 @@ fn main() {
                         reason: "normal quit".to_string(),
                     }),
                 );
+                clear_session_state(&is_connected, &session_state);
             }
             break;
         }
@@ -1165,24 +1265,37 @@ fn main() {
         }
 
         if input == "status" || input == "state" || input == "entities" {
-            let guard = latest_state.lock().unwrap();
-            match &*guard {
-                Some(ws) => {
-                    let mut display_ws = ws.clone();
-                    let sess = session_state.lock().unwrap();
+            let status_snapshot = {
+                let sess = session_state.lock().unwrap();
+                sess.latest_state.clone().map(|mut display_ws| {
                     if display_ws.obstacles.is_empty()
                         && sess.assembled_obstacles_version == Some(display_ws.obstacles_version)
                     {
                         display_ws.obstacles = sess.assembled_obstacles.clone();
                     }
-                    let ack_seq = sess.last_ack_movement_seq;
-                    let rtt_ms = sess.last_rtt_ms;
-                    drop(sess);
+                    (
+                        display_ws,
+                        sess.last_ack_movement_seq,
+                        sess.last_app_rtt_ms,
+                        sess.last_transport_rtt_ms,
+                    )
+                })
+            };
+            match status_snapshot {
+                Some((display_ws, ack_seq, app_rtt_ms, transport_rtt_ms)) => {
                     print!("{}", format_world_state(&display_ws));
-                    if ack_seq > 0 || display_ws.obstacles_version > 0 || rtt_ms.is_some() {
-                        let rtt_note = rtt_ms
-                            .map(|r| format!(", rtt={:.2}ms", r))
-                            .unwrap_or_default();
+                    if ack_seq > 0
+                        || display_ws.obstacles_version > 0
+                        || app_rtt_ms.is_some()
+                        || transport_rtt_ms.is_some()
+                    {
+                        let rtt_note = match (app_rtt_ms, transport_rtt_ms) {
+                            (Some(app), Some(tr)) => {
+                                format!(", app_rtt={:.2}ms, transport_rtt={:.2}ms", app, tr)
+                            }
+                            (Some(app), None) => format!(", app_rtt={:.2}ms", app),
+                            _ => String::new(),
+                        };
                         println!(
                             "  Sync: obstacles_version={}, ack_movement_sequence_id={}{}",
                             display_ws.obstacles_version, ack_seq, rtt_note
@@ -1281,10 +1394,18 @@ fn main() {
                 } else {
                     "leaving".to_string()
                 };
-                clear_session_state(&is_connected, &latest_state, &session_state);
-                client_intent::Intent::Disconnect(DisconnectIntent { reason })
+                send_packet(
+                    &socket,
+                    server_addr,
+                    room_id,
+                    &session_state,
+                    &mut sequence_id,
+                    client_intent::Intent::Disconnect(DisconnectIntent { reason }),
+                );
+                clear_session_state(&is_connected, &session_state);
+                continue;
             }
-            "ping" => client_intent::Intent::Ping(PingIntent {}),
+            "ping" => client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 }),
             cmd if cmd.starts_with("moveto") || cmd.starts_with("goto") => {
                 let parts: Vec<&str> = cmd.split_whitespace().collect();
                 if parts.len() >= 3 {
@@ -1435,7 +1556,6 @@ mod tests {
         let client_addr = client_sock.local_addr().unwrap();
         let trusted_addr = trusted_server.local_addr().unwrap();
 
-        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
         let session: Mutex<SessionState> = Mutex::new(SessionState::default());
         session
             .lock()
@@ -1481,12 +1601,11 @@ mod tests {
                 src,
                 trusted_addr,
                 &recv_buf[..n],
-                &latest_state,
                 &session,
             );
             assert!(parsed.is_none(), "Packet from untrusted sender must be dropped");
         }
-        assert!(latest_state.lock().unwrap().is_none());
+        assert!(session.lock().unwrap().latest_state.is_none());
         assert!(session.lock().unwrap().session_token.is_none());
 
         // 2. Trusted server sends ServerResponse (establishing room_id=1, epoch=7) then WorldState
@@ -1527,12 +1646,11 @@ mod tests {
                 src,
                 trusted_addr,
                 &recv_buf[..n],
-                &latest_state,
                 &session,
             );
             assert!(parsed.is_some(), "Packet from trusted server must be accepted");
         }
-        assert_eq!(latest_state.lock().unwrap().as_ref().unwrap().tick, 7);
+        assert_eq!(session.lock().unwrap().latest_state.as_ref().unwrap().tick, 7);
         assert_eq!(
             session.lock().unwrap().session_token.as_deref(),
             Some("trusted_token")
@@ -1542,7 +1660,6 @@ mod tests {
     #[test]
     fn test_delayed_join_response_after_leave_does_not_restore_token_or_allow_resume() {
         let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
         let session = Mutex::new(SessionState::default());
         let is_connected = AtomicBool::new(true);
 
@@ -1551,7 +1668,7 @@ mod tests {
             .lock()
             .unwrap()
             .begin_join("Ana Maria".to_string(), 0, "");
-        clear_session_state(&is_connected, &latest_state, &session);
+        clear_session_state(&is_connected, &session);
 
         // 2. Delayed `joined` ServerResponse for seq 0 arrives from the trusted server
         let delayed_resp = ServerPacket {
@@ -1571,7 +1688,7 @@ mod tests {
         delayed_resp.encode(&mut buf).unwrap();
 
         let (_pkt, accepted, _) =
-            process_server_datagram(trusted_addr, trusted_addr, &buf, &latest_state, &session)
+            process_server_datagram(trusted_addr, trusted_addr, &buf, &session)
                 .unwrap();
         assert!(!accepted, "Delayed join response after leave must be ignored");
         assert!(
@@ -1587,7 +1704,6 @@ mod tests {
     #[test]
     fn test_timeout_resume_flow_accepts_joined_and_resumed_tokens() {
         let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
         let session = Mutex::new(SessionState::default());
 
         session
@@ -1610,7 +1726,7 @@ mod tests {
         let mut buf = Vec::new();
         join_ack.encode(&mut buf).unwrap();
         let (_pkt, accepted, _) =
-            process_server_datagram(trusted_addr, trusted_addr, &buf, &latest_state, &session)
+            process_server_datagram(trusted_addr, trusted_addr, &buf, &session)
                 .unwrap();
         assert!(accepted);
 
@@ -1634,7 +1750,7 @@ mod tests {
         buf.clear();
         resume_ack.encode(&mut buf).unwrap();
         let (_pkt, accepted_resume, _) =
-            process_server_datagram(trusted_addr, trusted_addr, &buf, &latest_state, &session)
+            process_server_datagram(trusted_addr, trusted_addr, &buf, &session)
                 .unwrap();
         assert!(accepted_resume);
         assert_eq!(
@@ -1647,7 +1763,6 @@ mod tests {
     #[test]
     fn test_leave_clears_saved_session_token_and_distinguishes_response_status() {
         let is_connected = AtomicBool::new(true);
-        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
         let session = Mutex::new(SessionState {
             last_player_name: Some("Alice".to_string()),
             session_token: Some("tok_abc".to_string()),
@@ -1655,7 +1770,7 @@ mod tests {
             ..Default::default()
         });
 
-        clear_session_state(&is_connected, &latest_state, &session);
+        clear_session_state(&is_connected, &session);
         assert!(!is_connected.load(Ordering::Relaxed));
         assert!(session.lock().unwrap().session_token.is_none());
         assert!(session.lock().unwrap().pending_join_seq.is_none());
@@ -1755,7 +1870,6 @@ mod tests {
     #[test]
     fn test_obstacle_sync_chunk_reassembly_clear_and_r4_monotonicity() {
         let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
         let session = Mutex::new(SessionState::default());
         {
             let mut s = session.lock().unwrap();
@@ -1798,7 +1912,6 @@ mod tests {
                 trusted_addr,
                 trusted_addr,
                 &pkt.encode_to_vec(),
-                &latest_state,
                 &session,
             )
             .unwrap()
@@ -1911,7 +2024,6 @@ mod tests {
         client_sock
             .set_read_timeout(Some(Duration::from_millis(40)))
             .unwrap();
-        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
         let session_state: Mutex<SessionState> = Mutex::new(SessionState::default());
         let mut seq = 1u64;
 
@@ -1944,7 +2056,7 @@ mod tests {
                 if matches!(pkt.payload, Some(server_packet::Payload::ObstacleSync(_))) {
                     continue; // Simulated UDP loss of initial push
                 }
-                process_server_datagram(src, server_addr, &buf[..n], &latest_state, &session_state);
+                process_server_datagram(src, server_addr, &buf[..n], &session_state);
                 if session_state
                     .lock()
                     .unwrap()
@@ -1989,7 +2101,7 @@ mod tests {
                     dropped_chunk0_once = true;
                     continue;
                 }
-                process_server_datagram(src, server_addr, &buf[..n], &latest_state, &session_state);
+                process_server_datagram(src, server_addr, &buf[..n], &session_state);
                 if session_state.lock().unwrap().assembled_obstacles_version == Some(35) {
                     break;
                 }
@@ -2047,7 +2159,7 @@ mod tests {
                     dropped_clear_once = true;
                     continue;
                 }
-                process_server_datagram(src, server_addr, &buf[..n], &latest_state, &session_state);
+                process_server_datagram(src, server_addr, &buf[..n], &session_state);
                 if session_state.lock().unwrap().assembled_obstacles_version == Some(70) {
                     break;
                 }
@@ -2154,7 +2266,6 @@ mod tests {
     #[test]
     fn test_r1_r2_r8_epoch_isolation_atomic_fragments_delta_and_pong_rtt() {
         let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let latest_state: Mutex<Option<WorldState>> = Mutex::new(None);
         let session = Mutex::new(SessionState::default());
 
         // Join Room 1, Epoch 10
@@ -2180,7 +2291,6 @@ mod tests {
                 trusted_addr,
                 trusted_addr,
                 &join_a.encode_to_vec(),
-                &latest_state,
                 &session,
             )
             .unwrap()
@@ -2253,23 +2363,21 @@ mod tests {
             trusted_addr,
             trusted_addr,
             &frag0.encode_to_vec(),
-            &latest_state,
             &session,
         )
         .unwrap()
         .1);
-        assert!(latest_state.lock().unwrap().is_none());
+        assert!(session.lock().unwrap().latest_state.is_none());
         // Second fragment atomically publishes tick 52, but does NOT resolve ping 52
         assert!(process_server_datagram(
             trusted_addr,
             trusted_addr,
             &frag1.encode_to_vec(),
-            &latest_state,
             &session,
         )
         .unwrap()
         .1);
-        assert!(session.lock().unwrap().last_rtt_ms.is_none());
+        assert!(session.lock().unwrap().last_transport_rtt_ms.is_none());
 
         // Delta snapshot tick 53 updates only hp=4500 while preserving name="Alice" and mana="100"
         let delta_ws = ServerPacket {
@@ -2302,14 +2410,13 @@ mod tests {
             trusted_addr,
             trusted_addr,
             &delta_ws.encode_to_vec(),
-            &latest_state,
             &session,
         )
         .unwrap()
         .1);
         {
-            let guard = latest_state.lock().unwrap();
-            let ws = guard.as_ref().unwrap();
+            let guard = session.lock().unwrap();
+            let ws = guard.latest_state.as_ref().unwrap();
             assert_eq!(ws.tick, 53);
             assert_eq!(ws.entities[0].name, "Alice");
             let props: BTreeMap<&str, &str> = ws.entities[0]
@@ -2331,18 +2438,18 @@ mod tests {
                 client_sequence_id: 52,
                 client_timestamp: 0,
                 server_tick: 53,
+                server_hold_us: 1500,
             })),
         };
         assert!(process_server_datagram(
             trusted_addr,
             trusted_addr,
             &pong_pkt.encode_to_vec(),
-            &latest_state,
             &session,
         )
         .unwrap()
         .1);
-        assert!(session.lock().unwrap().last_rtt_ms.is_some());
+        assert!(session.lock().unwrap().last_transport_rtt_ms.is_some());
 
         // R2: Switch to Room 2 (Epoch 11) on same socket -> stale Room 1 / Epoch 10 packet with high ACK MUST be rejected
         session
@@ -2366,12 +2473,11 @@ mod tests {
             trusted_addr,
             trusted_addr,
             &join_b.encode_to_vec(),
-            &latest_state,
             &session,
         )
         .unwrap()
         .1);
-        assert!(latest_state.lock().unwrap().is_none());
+        assert!(session.lock().unwrap().latest_state.is_none());
         assert_eq!(session.lock().unwrap().last_ack_movement_seq, 0);
 
         let stale_room_a = ServerPacket {
@@ -2388,12 +2494,200 @@ mod tests {
             trusted_addr,
             trusted_addr,
             &stale_room_a.encode_to_vec(),
-            &latest_state,
             &session,
         )
         .unwrap()
         .1);
-        assert!(latest_state.lock().unwrap().is_none());
+        assert!(session.lock().unwrap().latest_state.is_none());
         assert_eq!(session.lock().unwrap().last_ack_movement_seq, 0);
+    }
+
+    #[test]
+    fn test_p13_delta_missing_baseline_triggers_keyframe_request_and_recovers() {
+        let mut sess = SessionState::default();
+        sess.begin_join("Alice".to_string(), 1, "");
+        assert!(sess.apply_server_response(&ServerResponse {
+            sequence_id: 1,
+            status: "joined".to_string(),
+            session_token: "tok_kf".to_string(),
+            room_id: 1,
+            session_epoch: 5,
+        }));
+
+        let delta = WorldState {
+            tick: 10,
+            is_delta: true,
+            baseline_tick: 8,
+            ..Default::default()
+        };
+        assert!(sess.apply_world_state(&delta, 0).is_none());
+        assert!(sess.needs_keyframe);
+        let t0 = Instant::now();
+        assert!(sess.next_keyframe_request(t0, true, Duration::from_millis(200)));
+        assert!(!sess.next_keyframe_request(
+            t0 + Duration::from_millis(50),
+            true,
+            Duration::from_millis(200)
+        ));
+
+        let kf = WorldState {
+            tick: 11,
+            is_delta: false,
+            baseline_tick: 0,
+            ..Default::default()
+        };
+        assert!(sess.apply_world_state(&kf, 0).is_some());
+        assert!(!sess.needs_keyframe);
+        assert!(!sess.next_keyframe_request(
+            t0 + Duration::from_millis(500),
+            true,
+            Duration::from_millis(200)
+        ));
+    }
+
+    #[test]
+    fn test_p14_single_mutex_concurrent_receiver_status_rejoin_leave_no_deadlock() {
+        let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let is_connected = Arc::new(AtomicBool::new(true));
+
+        session.lock().unwrap().begin_join("Alice".to_string(), 1, "");
+        let join_pkt = ServerPacket {
+            sequence_id: 1,
+            ack_movement_sequence_id: 0,
+            room_id: 1,
+            session_epoch: 1,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 1,
+                status: "joined".to_string(),
+                session_token: "tok_1".to_string(),
+                room_id: 1,
+                session_epoch: 1,
+            })),
+        };
+        process_server_datagram(trusted_addr, trusted_addr, &join_pkt.encode_to_vec(), &session);
+
+        let rx_session = Arc::clone(&session);
+        let rx_stop = Arc::clone(&stop);
+        let rx_thread = thread::spawn(move || {
+            for tick in 1..=200u64 {
+                if rx_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ws_pkt = ServerPacket {
+                    sequence_id: tick,
+                    ack_movement_sequence_id: tick,
+                    room_id: 1,
+                    session_epoch: 1,
+                    payload: Some(server_packet::Payload::WorldState(WorldState {
+                        tick,
+                        ..Default::default()
+                    })),
+                };
+                process_server_datagram(
+                    trusted_addr,
+                    trusted_addr,
+                    &ws_pkt.encode_to_vec(),
+                    &rx_session,
+                );
+            }
+        });
+
+        for _ in 0..200 {
+            let sess = session.lock().unwrap();
+            let _ = sess.latest_state.as_ref().map(|ws| (ws.tick, sess.last_ack_movement_seq));
+        }
+        clear_session_state(&is_connected, &session);
+        stop.store(true, Ordering::Relaxed);
+        rx_thread.join().unwrap();
+        assert!(session.lock().unwrap().latest_state.is_none());
+    }
+
+    #[test]
+    fn test_p21_client_accepts_64_fragments_and_rejects_65() {
+        let mut sess = SessionState::default();
+        let ws = WorldState {
+            tick: 10,
+            ..Default::default()
+        };
+        let bytes = ws.encode_to_vec();
+        let frag_bytes = vec![bytes.clone(), vec![]];
+        // 64 fragments (using empty padding after serialized message? Prost ignores trailing? Better: split real bytes across 64 fragments? Just test fragment_count == 65 rejection and fragment_count == 64 acceptance when payload is split)
+        let _ = frag_bytes;
+        // 65 fragments MUST be rejected immediately
+        let res_65 = sess.apply_world_state_fragment(
+            &WorldStateFragment {
+                tick: 10,
+                fragment_index: 0,
+                fragment_count: MAX_WORLD_STATE_FRAGMENTS + 1,
+                payload: vec![1, 2, 3],
+            },
+            0,
+        );
+        assert!(res_65.is_none());
+        assert!(!sess.pending_ws_fragments.contains_key(&10));
+
+        // 64 fragments MUST be accepted and reassembled atomically
+        let big_ws = WorldState {
+            tick: 11,
+            globals: vec![Property {
+                key: "g".to_string(),
+                value: "v".repeat(256),
+            }],
+            ..Default::default()
+        };
+        let big_bytes = big_ws.encode_to_vec();
+        // Build exact 64 slices covering big_bytes
+        let mut exact_64 = Vec::with_capacity(64);
+        let mut offset = 0usize;
+        for i in 0..64 {
+            let end = if i == 63 {
+                big_bytes.len()
+            } else {
+                (offset + (big_bytes.len() / 64)).min(big_bytes.len())
+            };
+            exact_64.push(big_bytes[offset..end].to_vec());
+            offset = end;
+        }
+        for (idx, part) in exact_64.into_iter().enumerate() {
+            let out = sess.apply_world_state_fragment(
+                &WorldStateFragment {
+                    tick: 11,
+                    fragment_index: idx as u32,
+                    fragment_count: 64,
+                    payload: part,
+                },
+                7,
+            );
+            if idx < 63 {
+                assert!(out.is_none());
+            } else {
+                let decoded = out.expect("64 fragments must reassemble");
+                assert_eq!(decoded.tick, 11);
+                assert_eq!(decoded.globals[0].value.len(), 256);
+            }
+        }
+    }
+
+    #[test]
+    fn test_p22_pong_separates_transport_rtt_from_server_hold() {
+        let mut sess = SessionState::default();
+        let t0 = Instant::now();
+        sess.record_ping_sent(10, t0);
+        let transport_ms = sess
+            .apply_pong(
+                &Pong {
+                    client_sequence_id: 10,
+                    client_timestamp: 0,
+                    server_tick: 5,
+                    server_hold_us: 15_000, // 15 ms server hold
+                },
+                t0 + Duration::from_millis(25),
+            )
+            .expect("pong matched");
+        assert!((sess.last_app_rtt_ms.unwrap() - 25.0).abs() < 0.01);
+        assert!((transport_ms - 10.0).abs() < 0.01);
+        assert_eq!(sess.current_client_rtt_us(), 10_000);
     }
 }

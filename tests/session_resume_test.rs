@@ -117,6 +117,7 @@ fn test_session_resume_across_new_udp_socket_and_grace_period() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock1
         .send_to(&join_pkt.encode_to_vec(), server_addr)
@@ -140,6 +141,7 @@ fn test_session_resume_across_new_udp_socket_and_grace_period() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock1
         .send_to(&action_pkt.encode_to_vec(), server_addr)
@@ -159,6 +161,7 @@ fn test_session_resume_across_new_udp_socket_and_grace_period() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock1
         .send_to(&move_pkt.encode_to_vec(), server_addr)
@@ -186,6 +189,7 @@ fn test_session_resume_across_new_udp_socket_and_grace_period() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock2
         .send_to(&resume_pkt.encode_to_vec(), server_addr)

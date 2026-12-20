@@ -50,6 +50,7 @@ fn test_end_to_end_session_lifecycle() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -73,6 +74,7 @@ fn test_end_to_end_session_lifecycle() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     move_packet.encode(&mut buf).unwrap();
@@ -93,6 +95,7 @@ fn test_end_to_end_session_lifecycle() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     dc_packet.encode(&mut buf).unwrap();

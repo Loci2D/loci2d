@@ -140,6 +140,7 @@ fn test_live_spectator_replay_broadcasting() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut join_buf = Vec::new();
     join_packet.encode(&mut join_buf).unwrap();
@@ -155,11 +156,12 @@ fn test_live_spectator_replay_broadcasting() {
         sequence_id: 1,
         timestamp: 0,
         intent: Some(ClientIntent {
-            intent: Some(client_intent::Intent::Ping(PingIntent {})),
+            intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
         }),
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut ping_buf = Vec::new();
     ping_packet.encode(&mut ping_buf).unwrap();
@@ -218,6 +220,7 @@ fn test_live_spectator_replay_broadcasting() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut disc_buf = Vec::new();
     disc_packet.encode(&mut disc_buf).unwrap();

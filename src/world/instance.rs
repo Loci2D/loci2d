@@ -178,7 +178,7 @@ pub struct Instance {
     // Phase 7 (ADR-0022): Non-canonical obstacle sync versioning, delta tracking, epoch & access control
     pub obstacles_version: u32,
     pending_obstacle_chunks: Vec<(SocketAddr, u32, ObstacleSyncChunk)>,
-    pending_pongs: Vec<(SocketAddr, u32, Pong)>,
+    pending_pongs: Vec<(SocketAddr, u32, Pong, Instant)>,
     pub(crate) active_tick: u64,
     last_simulated_tick: Option<u64>,
     global_changed_tick: BTreeMap<String, u64>,
@@ -264,15 +264,19 @@ impl Instance {
         self
     }
 
-    pub fn with_access_token(mut self, token: impl Into<String>) -> Self {
+    pub fn try_with_access_token(mut self, token: impl Into<String>) -> Result<Self, String> {
         let token = token.into();
         let trimmed = token.trim();
-        self.access_token = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
-        self
+        if trimmed.is_empty() {
+            return Err("Room access_token must not be empty or whitespace-only".to_string());
+        }
+        self.access_token = Some(trimmed.to_string());
+        Ok(self)
+    }
+
+    pub fn with_access_token(self, token: impl Into<String>) -> Self {
+        self.try_with_access_token(token)
+            .expect("access_token must not be empty or whitespace-only")
     }
 
     pub fn access_token(&self) -> Option<&str> {
@@ -332,8 +336,59 @@ impl Instance {
         std::mem::take(&mut self.pending_obstacle_chunks)
     }
 
-    pub fn drain_pending_pongs(&mut self) -> Vec<(SocketAddr, u32, Pong)> {
+    pub fn drain_pending_pongs(&mut self) -> Vec<(SocketAddr, u32, Pong, Instant)> {
         std::mem::take(&mut self.pending_pongs)
+    }
+
+    fn room_matches(&self, pkt_room_id: u64) -> bool {
+        pkt_room_id == 0 || pkt_room_id == self.id
+    }
+
+    fn validate_and_touch_session(
+        session: &mut ClientSession,
+        pkt_epoch: u32,
+        ack_snapshot_tick: u64,
+        request_keyframe: bool,
+        active_tick: u64,
+        max_valid_ack: u64,
+    ) -> bool {
+        if pkt_epoch == 0 && (session.client_capabilities != 0 || session.seen_nonzero_epoch) {
+            return false;
+        }
+        if pkt_epoch != 0 && pkt_epoch != session.session_epoch {
+            return false;
+        }
+        if pkt_epoch != 0 {
+            session.seen_nonzero_epoch = true;
+        }
+        session.refresh_activity();
+        if session.supports_delta_state() {
+            if request_keyframe {
+                session.last_acked_snapshot_tick = 0;
+                session.keyframe_floor_tick = active_tick;
+            } else if ack_snapshot_tick > session.last_acked_snapshot_tick
+                && ack_snapshot_tick >= session.keyframe_floor_tick
+                && ack_snapshot_tick <= max_valid_ack
+            {
+                session.last_acked_snapshot_tick = ack_snapshot_tick;
+            }
+        }
+        true
+    }
+
+    fn sanitize_intent_for_replay(
+        mut intent: ClientIntent,
+        authoritative_player_name: Option<&str>,
+    ) -> ClientIntent {
+        if let Some(Intent::Join(ref mut join_intent)) = intent.intent {
+            if let Some(name) = authoritative_player_name {
+                join_intent.player_name = name.to_string();
+            }
+            join_intent.session_token.clear();
+            join_intent.access_token.clear();
+            join_intent.client_capabilities = 0;
+        }
+        intent
     }
 
     fn bump_obstacles_version(&mut self) {
@@ -480,30 +535,40 @@ impl Instance {
         sequence_id: u64,
         intent: ClientIntent,
     ) -> ApplyIntentResult {
+        let session_epoch = self.sessions.get(&addr).map_or(0, |s| s.session_epoch);
         self.apply_inbound_packet(InboundClientPacket {
             addr,
             sequence_id,
             timestamp: 0,
             room_id: self.id,
-            session_epoch: 0,
+            session_epoch,
             ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: Instant::now(),
             intent,
         })
     }
 
-    /// Handles a full `InboundClientPacket` including envelope `timestamp`, `session_epoch`,
-    /// and `ack_snapshot_tick` for R1 delta tracking, R2 epoch isolation, R3 access control,
-    /// R6 sync semantics, and R8 `Pong` RTT correlation (ADR-0022).
+    /// Handles a full `InboundClientPacket` including envelope `timestamp`, `room_id`,
+    /// `session_epoch`, `ack_snapshot_tick`, `request_keyframe`, and `received_at` for
+    /// R1 delta tracking, R2/P1.1 room & epoch isolation, R3 access control, P1.2 replay
+    /// sanitization, P1.3 keyframe recovery, R6 sync semantics, and R8/P2.2 `Pong` RTT (ADR-0022).
     pub fn apply_inbound_packet(&mut self, pkt: InboundClientPacket) -> ApplyIntentResult {
         let InboundClientPacket {
             addr,
             sequence_id,
             timestamp,
-            room_id: _,
+            room_id: pkt_room_id,
             session_epoch: pkt_epoch,
             ack_snapshot_tick,
+            request_keyframe,
+            received_at,
             intent,
         } = pkt;
+
+        if !self.room_matches(pkt_room_id) {
+            return ApplyIntentResult::Ok(None);
+        }
 
         let inner_intent = match intent.intent.as_ref() {
             Some(i) => i,
@@ -517,6 +582,9 @@ impl Instance {
             ) {
                 return ApplyIntentResult::Ok(None);
             }
+
+        let active_tick = self.active_tick;
+        let max_valid_ack = self.last_simulated_tick.unwrap_or(0);
 
         let (entity_id, player_name, join_result, join_capabilities) = match inner_intent {
             Intent::Join(join_intent) => {
@@ -561,30 +629,39 @@ impl Instance {
                 (eid, player_name, Some(res), Some(join_intent.client_capabilities))
             }
             Intent::Disconnect(disconnect_intent) => {
-                let session = match self.sessions.get(&addr) {
-                    Some(s) => s,
-                    None => return ApplyIntentResult::Ok(None),
+                let (entity_id, player_name) = {
+                    let Some(session) = self.sessions.get_mut(&addr) else {
+                        return ApplyIntentResult::Ok(None);
+                    };
+                    if !Self::validate_and_touch_session(
+                        session,
+                        pkt_epoch,
+                        ack_snapshot_tick,
+                        request_keyframe,
+                        active_tick,
+                        max_valid_ack,
+                    ) {
+                        return ApplyIntentResult::Ok(None);
+                    }
+                    (session.entity_id, session.player_name.clone())
                 };
-                if pkt_epoch != 0 && pkt_epoch != session.session_epoch {
-                    return ApplyIntentResult::Ok(None);
-                }
-                let entity_id = session.entity_id;
-                let player_name = session.player_name.clone();
                 self.handle_disconnect(addr, &disconnect_intent.reason);
                 (entity_id, player_name, None, None)
             }
-            Intent::Ping(_) => {
-                let max_valid_ack = self.last_simulated_tick.unwrap_or(0);
+            Intent::Ping(ping_intent) => {
                 if let Some(session) = self.sessions.get_mut(&addr) {
-                    if pkt_epoch != 0 && pkt_epoch != session.session_epoch {
+                    if !Self::validate_and_touch_session(
+                        session,
+                        pkt_epoch,
+                        ack_snapshot_tick,
+                        request_keyframe,
+                        active_tick,
+                        max_valid_ack,
+                    ) {
                         return ApplyIntentResult::Ok(None);
                     }
-                    session.refresh_activity();
-                    if session.supports_delta_state()
-                        && ack_snapshot_tick > session.last_acked_snapshot_tick
-                        && ack_snapshot_tick <= max_valid_ack
-                    {
-                        session.last_acked_snapshot_tick = ack_snapshot_tick;
+                    if ping_intent.client_rtt_us > 0 {
+                        session.last_reported_rtt_us = Some(ping_intent.client_rtt_us);
                     }
                     let server_tick = self.last_simulated_tick.unwrap_or(self.active_tick);
                     self.pending_pongs.push((
@@ -594,23 +671,24 @@ impl Instance {
                             client_sequence_id: sequence_id,
                             client_timestamp: timestamp,
                             server_tick,
+                            server_hold_us: 0,
                         },
+                        received_at,
                     ));
                 }
                 return ApplyIntentResult::Ok(None);
             }
             Intent::ObstacleSync(req) => {
-                let max_valid_ack = self.last_simulated_tick.unwrap_or(0);
                 let sync_target = if let Some(session) = self.sessions.get_mut(&addr) {
-                    if pkt_epoch != 0 && pkt_epoch != session.session_epoch {
+                    if !Self::validate_and_touch_session(
+                        session,
+                        pkt_epoch,
+                        ack_snapshot_tick,
+                        request_keyframe,
+                        active_tick,
+                        max_valid_ack,
+                    ) {
                         return ApplyIntentResult::Ok(None);
-                    }
-                    session.refresh_activity();
-                    if session.supports_delta_state()
-                        && ack_snapshot_tick > session.last_acked_snapshot_tick
-                        && ack_snapshot_tick <= max_valid_ack
-                    {
-                        session.last_acked_snapshot_tick = ack_snapshot_tick;
                     }
                     if !session.supports_versioned_obstacles() {
                         None
@@ -646,20 +724,19 @@ impl Instance {
                 return ApplyIntentResult::Ok(None);
             }
             _ => {
-                let max_valid_ack = self.last_simulated_tick.unwrap_or(0);
                 let session = match self.sessions.get_mut(&addr) {
                     Some(s) => s,
                     None => return ApplyIntentResult::Ok(None),
                 };
-                if pkt_epoch != 0 && pkt_epoch != session.session_epoch {
+                if !Self::validate_and_touch_session(
+                    session,
+                    pkt_epoch,
+                    ack_snapshot_tick,
+                    request_keyframe,
+                    active_tick,
+                    max_valid_ack,
+                ) {
                     return ApplyIntentResult::Ok(None);
-                }
-                session.refresh_activity();
-                if session.supports_delta_state()
-                    && ack_snapshot_tick > session.last_acked_snapshot_tick
-                    && ack_snapshot_tick <= max_valid_ack
-                {
-                    session.last_acked_snapshot_tick = ack_snapshot_tick;
                 }
                 let is_movement = matches!(inner_intent, Intent::Move(_) | Intent::MoveToPos(_));
                 if is_movement {
@@ -761,8 +838,11 @@ impl Instance {
                 } else {
                     Some(ReplayIntentEntry {
                         entity_id,
-                        player_name,
-                        intent: Some(intent),
+                        player_name: player_name.clone(),
+                        intent: Some(Self::sanitize_intent_for_replay(
+                            intent,
+                            Some(&player_name),
+                        )),
                     })
                 };
                 return ApplyIntentResult::Rejected {
@@ -778,10 +858,22 @@ impl Instance {
         let intent_for_replay = if matches!(inner_intent, Intent::Ping(_)) {
             None
         } else {
+            let sanitized_intent = {
+                let auth_name = self
+                    .entities
+                    .get(&entity_id)
+                    .map(|e| e.name.as_str())
+                    .or(if player_name.is_empty() {
+                        None
+                    } else {
+                        Some(player_name.as_str())
+                    });
+                Self::sanitize_intent_for_replay(intent, auth_name)
+            };
             Some(ReplayIntentEntry {
                 entity_id,
                 player_name,
-                intent: Some(intent),
+                intent: Some(sanitized_intent),
             })
         };
 
@@ -809,8 +901,10 @@ impl Instance {
                     session.addr = addr;
                     session.state = SessionState::Active;
                     session.session_epoch = allocate_session_epoch();
+                    session.seen_nonzero_epoch = false;
                     session.last_movement_sequence_id = None;
                     session.last_acked_snapshot_tick = 0;
+                    session.keyframe_floor_tick = self.active_tick;
                     session.last_pushed_obstacles_version = 0;
                     session.refresh_activity();
                     let session_token = session.session_token.clone();
@@ -837,10 +931,12 @@ impl Instance {
                     session.state = SessionState::Active;
                     if rebind_socket {
                         session.session_epoch = allocate_session_epoch();
+                        session.seen_nonzero_epoch = false;
                         session.last_movement_sequence_id = None;
                         session.last_pushed_obstacles_version = 0;
                     }
                     session.last_acked_snapshot_tick = 0;
+                    session.keyframe_floor_tick = self.active_tick;
                     session.refresh_activity();
                     let session_token = session.session_token.clone();
                     self.sessions.insert(addr, session);
@@ -868,6 +964,7 @@ impl Instance {
         if let Some(session) = self.sessions.get_mut(&addr) {
             session.player_name = player_name.clone();
             session.last_acked_snapshot_tick = 0;
+            session.keyframe_floor_tick = self.active_tick;
             session.refresh_activity();
             if let Some(entity) = self.entities.get_mut(&session.entity_id)
                 && entity.name != player_name
@@ -1570,7 +1667,7 @@ mod tests {
 
         // Send ping intent without prior join — should be dropped
         let ping_intent = ClientIntent {
-            intent: Some(client_intent::Intent::Ping(PingIntent {})),
+            intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
         };
         let _ = instance.apply_intent(addr, ping_intent);
         assert_eq!(instance.sessions.len(), 0);
@@ -1613,7 +1710,7 @@ mod tests {
         assert_eq!(instance.sessions.len(), 1);
 
         let ping_intent = ClientIntent {
-            intent: Some(client_intent::Intent::Ping(PingIntent {})),
+            intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
         };
         let _ = instance.apply_intent(addr, ping_intent);
         assert_eq!(instance.sessions.len(), 1);
@@ -2049,7 +2146,7 @@ mod tests {
         };
 
         let ping_intent = ClientIntent {
-            intent: Some(client_intent::Intent::Ping(PingIntent {})),
+            intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
         };
 
         let addr: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();

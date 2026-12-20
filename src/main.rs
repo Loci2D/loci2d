@@ -42,6 +42,26 @@ fn print_help() {
     println!("  --help, -h                   Show this help message");
 }
 
+fn resolve_access_token(
+    explicit: Option<String>,
+    generate: bool,
+) -> Result<Option<(String, bool)>, String> {
+    if explicit.is_some() && generate {
+        return Err("Cannot specify both --access-token and --generate-access-token".to_string());
+    }
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("--access-token cannot be empty or whitespace-only".to_string());
+        }
+        return Ok(Some((trimmed.to_string(), false)));
+    }
+    if generate {
+        return Ok(Some((Instance::generate_random_access_token(), true)));
+    }
+    Ok(None)
+}
+
 fn next_arg<'a>(args: &'a [String], index: usize, flag: &str) -> &'a str {
     if index + 1 < args.len() {
         &args[index + 1]
@@ -259,6 +279,15 @@ fn main() {
         eprintln!("Error: Failed to open log file '{}': {}", path, e);
         process::exit(1);
     }
+
+    let resolved_access_token = match resolve_access_token(access_token_opt, generate_access_token) {
+        Ok(val) => val,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            logging::flush();
+            process::exit(1);
+        }
+    };
 
     // 1. Validation for --verify / --export-csv
     if verify_mode && replay_file.is_none() {
@@ -533,25 +562,31 @@ fn main() {
         "Server running; type 'stop' or 'quit' (or press Ctrl+C) to shut down cleanly"
     );
 
-    if generate_access_token && access_token_opt.is_none() {
-        access_token_opt = Some(Instance::generate_random_access_token());
-    }
-    if let Some(ref token) = access_token_opt {
-        log_info!(
-            "Auth",
-            "Room 1 protected by server-side access token: {}",
-            token
-        );
+    if let Some((ref token, was_generated)) = resolved_access_token {
+        if was_generated {
+            println!(
+                "[Auth] Generated room 1 access token (operator console only, not written to log files): {}",
+                token
+            );
+            log_info!(
+                "Auth",
+                "Room 1 protected by generated server-side access token"
+            );
+        } else {
+            log_info!("Auth", "Room 1 protected by server-side access token");
+        }
     }
 
     let loop_socket = Arc::clone(&socket);
     let loop_payload = script_payload.clone();
-    let loop_access_token = access_token_opt.clone();
+    let loop_access_token = resolved_access_token.map(|(token, _)| token);
     let loop_thread = thread::spawn(move || {
         let mut instance = Instance::new(1, tick_rate, client_timeout_secs, seed);
         instance.set_grace_period_secs(grace_period_secs);
         if let Some(token) = loop_access_token {
-            instance = instance.with_access_token(token);
+            instance = instance
+                .try_with_access_token(token)
+                .expect("validated access token");
         }
         instance.logging_enabled = true;
         if !loop_payload.is_empty()
@@ -566,4 +601,24 @@ fn main() {
     log_info!("Server", "Shutdown complete");
     logging::flush();
     process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_access_token;
+
+    #[test]
+    fn test_p23_resolve_access_token_validation_and_conflicts() {
+        assert_eq!(resolve_access_token(None, false).unwrap(), None);
+        assert!(resolve_access_token(Some(String::new()), false).is_err());
+        assert!(resolve_access_token(Some("   \t ".to_string()), false).is_err());
+        assert_eq!(
+            resolve_access_token(Some("  invite_42 ".to_string()), false).unwrap(),
+            Some(("invite_42".to_string(), false))
+        );
+        let generated = resolve_access_token(None, true).unwrap().unwrap();
+        assert!(generated.1);
+        assert_eq!(generated.0.len(), 16);
+        assert!(resolve_access_token(Some("invite_42".to_string()), true).is_err());
+    }
 }

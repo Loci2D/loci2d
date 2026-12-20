@@ -99,6 +99,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock_alice
         .send_to(&join_alice.encode_to_vec(), server_addr)
@@ -126,6 +127,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock_alice
         .send_to(&move_pkt.encode_to_vec(), server_addr)
@@ -151,6 +153,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock_alice
         .send_to(&nav_pkt.encode_to_vec(), server_addr)
@@ -174,6 +177,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock_alice
         .send_to(&action_pkt.encode_to_vec(), server_addr)
@@ -201,6 +205,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock_banned
         .send_to(&join_banned.encode_to_vec(), server_addr)
@@ -228,6 +233,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock_old
         .send_to(&join_old.encode_to_vec(), server_addr)
@@ -255,6 +261,7 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
         room_id: 0,
         session_epoch: 0,
         ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     sock_resume
         .send_to(&resume_pkt.encode_to_vec(), server_addr)

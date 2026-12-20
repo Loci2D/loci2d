@@ -31,11 +31,14 @@ Frozen and formalized in **[ADR-0022](../adr/en/0022-v07-unified-protocol-multi-
   - Legacy `v0.6` clients (`client_capabilities = 0`) continue receiving unfragmented full `WorldState` snapshots with all obstacles and properties.
 - `JoinIntent.access_token = 5` (`string`): optional per-room invite code for controlled Internet playtests ([ADR-0009 2026-12-20 Amendment](../adr/en/0009-simplified-authentication-and-auto-join-strategy.md)), validated in constant time before allocating any entity or session.
 
-### 2.2 Shared-Port Room Demultiplexing & Session Epoch Isolation
-- `GamePacket`: `room_id = 4` (`0` = default/lobby alias), `session_epoch = 5` (`0` pre-join/legacy), `ack_snapshot_tick = 6` (`0` requests full keyframe).
+### 2.2 Shared-Port Room Demultiplexing, Session Epoch Isolation & Credential Hygiene
+- `GamePacket`: `room_id = 4` (`0` = default/lobby alias), `session_epoch = 5` (`0` pre-join/legacy), `ack_snapshot_tick = 6` (`0` requests full keyframe), `request_keyframe = 7` (`true` resets `last_acked_snapshot_tick = 0` and advances `keyframe_floor_tick` so delayed pre-reset ACKs cannot re-establish stale delta baselines).
 - `ServerResponse`: `room_id = 4`, `session_epoch = 5` echoed on `"joined"` and `"resumed"` responses.
 - `ServerPacket`: `room_id = 8`, `session_epoch = 9` on every outbound envelope (`WorldState`, `WorldStateFragment`, `ServerResponse`, `ObstacleSyncChunk`, `Pong`).
-- **Isolation Rule:** A process-wide non-zero `u32` epoch allocator guarantees distinct epochs across fresh joins, grace-period resumes, active `SocketAddr` rebinds, and recycled `room_id` instances (same-address active rejoins preserve `session_epoch` and `last_movement_sequence_id` while resetting `last_acked_snapshot_tick` to `0`). Non-handshake packets with mismatched `(room_id, session_epoch)` are discarded on both server and `v0.7` clients.
+- **Isolation & Hygiene Rules:**
+  - A process-wide non-zero `u32` epoch allocator guarantees distinct epochs across fresh joins, grace-period resumes, active `SocketAddr` rebinds, and recycled `room_id` instances (same-address active rejoins preserve `session_epoch` and `last_movement_sequence_id` while resetting `last_acked_snapshot_tick` to `0`).
+  - Non-handshake packets validate `room_id` (`0` or `instance_id`) and `session_epoch` (established `v0.7` sessions with `client_capabilities != 0 || seen_nonzero_epoch` reject `session_epoch == 0` as well as mismatched epochs) **before** touching session activity, ACKs, Lua, or replay logs.
+  - Empty/whitespace `--access-token` values and conflicting `--access-token` + `--generate-access-token` flags are rejected at startup; `.loci` `ReplayIntentEntry` records strip `access_token`, `session_token`, and `client_capabilities`, and secrets are never emitted to `--log-file`.
 
 ### 2.3 Movement-Specific Input ACK (`ServerPacket.ack_movement_sequence_id = 4`)
 1. Represents the highest non-zero movement sequence (`MoveIntent` or `MoveToPositionIntent`) consumed by the simulation reflected in that `WorldState` / `WorldStateFragment` snapshot, **including movement intents deliberately rejected by authoritative Lua logic**.
@@ -44,10 +47,10 @@ Frozen and formalized in **[ADR-0022](../adr/en/0022-v07-unified-protocol-multi-
 4. Set to `0` on non-snapshot envelopes (`ServerResponse`, `ObstacleSyncChunk`, `Pong`).
 
 ### 2.4 Generic Delta Snapshots & Atomic `<= 1,200 B` Fragmentation (`CAP_DELTA_STATE`)
-Empirical measurement on `loci-arena` 6-player Round 2 replays (`mata_mata` and `mata_mata_grande`, 44 properties/player) showed compact snapshots still reaching `5,779–7,039 B` (`1,557/1,557` ticks `> 1,200 B`) due to unchanged string properties:
+Empirical measurement on `loci-arena` 6-player Round 2 replays (`mata_mata` `681` ticks and `mata_mata_grande` `876` ticks, 44 properties/player) showed compact snapshots still reaching `5,779–7,039 B` (`1,557/1,557` ticks `> 1,200 B`) due to unchanged string properties. With `last_changed_tick` delta tracking (max steady-state delta `1,198 B <= 1,200 B`), single-datagram fit reaches `99.55%` at 1-tick ACK lag, `98.97%` at 3-tick lag, `98.39%` at 6-tick lag, and `83.69%` at 60-tick periodic ACK:
 1. **ADR-0016 Agnostic Change Tracking:** `Entity` tracks `name_changed_tick` and `property_changed_tick`, and `Instance` tracks `global_changed_tick` (excluded from canonical hashing).
-2. **Self-Healing Delta Delivery:** `WorldState.is_delta = 10` and `WorldState.baseline_tick = 11`. When `0 < baseline_tick < tick`, the server sends all active entities (`id`, `position`, `velocity`, `entity_type`, `radius_bits`) plus only names, properties, and globals with `changed_tick > baseline_tick`. Dropped delta packets never advance `ack_snapshot_tick`, so the next tick automatically self-heals without server-side history ring buffers.
-3. **Atomic Fragmentation:** Any `CAP_DELTA_STATE` `WorldState` exceeding `MAX_UDP_DATAGRAM_BYTES = 1200` (initial keyframe or rare combat spike) is split into `ServerPacket.world_state_fragment = 6` (`WorldStateFragment { tick, fragment_index, fragment_count, payload }`) datagrams strictly `<= 1,200 B`. Clients cap in-flight fragment memory (`MAX_WORLD_STATE_FRAGMENTS = 64`, max 2 ticks), never mix ticks, and apply atomically.
+2. **Self-Healing Delta Delivery:** `WorldState.is_delta = 10` and `WorldState.baseline_tick = 11`. When `0 < baseline_tick < tick`, the server sends all active entities (`id`, `position`, `velocity`, `entity_type`, `radius_bits`) plus only names, properties, and globals with `changed_tick > baseline_tick`. Dropped delta packets never advance `ack_snapshot_tick`, so the next tick automatically self-heals without server-side history ring buffers. Clients that receive a delta without a matching local baseline set `GamePacket.request_keyframe = true` until a keyframe arrives, and emit snapshot ACKs (`ack_snapshot_tick` via `PingIntent` or heartbeat) at least every `<= 150–200 ms` even when idle.
+3. **Atomic Fragmentation:** Any `CAP_DELTA_STATE` `WorldState` exceeding `MAX_UDP_DATAGRAM_BYTES = 1200` (initial keyframe or rare combat spike) is split into `ServerPacket.world_state_fragment = 6` (`WorldStateFragment { tick, fragment_index, fragment_count, payload }`) datagrams strictly `<= 1,200 B`. Both server and client enforce `MAX_WORLD_STATE_FRAGMENTS = 64` (`MAX_LOGICAL_WORLD_STATE_BYTES = 72,192 B`); clients cap in-flight fragment memory (max 2 ticks), never mix ticks, and apply atomically.
 
 ### 2.5 MTU-Safe Static Obstacle Sync & Strict Budget Rejection
 1. **Version Detection:** `WorldState.obstacles_version = 9` (`uint32`), bumped (`wrapping_add(1).max(1)`) on `try_add_static_obstacle`, `remove_static_obstacle`, and value-changing `try_set_obstacle_property`.
@@ -55,7 +58,8 @@ Empirical measurement on `loci-arena` 6-player Round 2 replays (`mata_mata` and 
 3. **Loss Recovery & Anti-Amplification (R4/R5/R6):** `ObstacleSyncRequest` is accepted only from active `CAP_VERSIONED_OBSTACLES` sessions. Empty `missing_chunks` or `expected_version != current` resends all chunks and updates `last_pushed_obstacles_version`; partial/invalid `missing_chunks` deduplicates via `BTreeSet` and **never** suppresses pending full pushes. Clients use modular `is_u32_version_newer` (`u32::MAX -> 1` wrap-safe) and throttled automatic retries.
 
 ### 2.6 Explicit RTT Correlation (`PingIntent` → `ServerPacket.pong = 7`)
-- `Pong { client_sequence_id = 1, client_timestamp = 2, server_tick = 3 }` is returned for active-session `PingIntent` packets, separating network RTT from tick-wait jitter and preventing false RTT samples when `WorldState.tick` coincides with an outbound intent sequence.
+- `PingIntent { client_rtt_us = 1 }` reports the client's latest transport RTT in microseconds to the server.
+- `Pong { client_sequence_id = 1, client_timestamp = 2, server_tick = 3, server_hold_us = 4 }` is returned for active-session `PingIntent` packets, exposing server hold time from UDP receipt to `Pong` emission so clients separate transport RTT from tick-wait jitter and avoid false RTT samples when `WorldState.tick` coincides with an outbound intent sequence.
 
 ---
 
@@ -74,7 +78,7 @@ Empirical measurement on `loci-arena` 6-player Round 2 replays (`mata_mata` and 
 
 ### Block 2 — Days 6–10: `sdk-love2d` WAN Netcode over `v0.7`
 - **Controlled Schema Sync:** Propagate `proto/game_packets.proto` via `tools/sync_sdk_proto.sh`, verify the loaded runtime Lua protobuf descriptor, and pin the `sdk-love2d` commit/tag consumed by `loci-arena`.
-- **WAN Sync & Reconciliation:** Implement `CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE`, `WorldStateFragment` atomic reassembly, delta property/global merge, `(room_id, session_epoch)` filtering, `ack_movement_sequence_id` input reconciliation (`netcode/reconciler.lua`), jitter-adaptive `interpolation_delay` (`66–120 ms`), monotonic `ObstacleSyncChunk` recovery, and `Pong`-based RTT/loss/jitter CSV telemetry (`R8`).
+- **WAN Sync & Reconciliation:** Implement `CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE`, `WorldStateFragment` atomic reassembly, delta property/global merge, `GamePacket.request_keyframe = true` missing-baseline recovery, periodic `ack_snapshot_tick` / `PingIntent` cadence (`<= 150–200 ms` even when idle), `(room_id, session_epoch)` filtering, `ack_movement_sequence_id` input reconciliation (`netcode/reconciler.lua`), jitter-adaptive `interpolation_delay` (`66–120 ms`), monotonic `ObstacleSyncChunk` recovery, and `Pong` (`server_hold_us` + `client_rtt_us`) RTT/loss/jitter CSV telemetry (`R8`).
 - **Block 2 Acceptance Criteria:** Headless SDK torture suite passes under simulated WAN (`80–120 ms` RTT, jitter, loss/reorder) with bounded reconciliation error, `Pong`-only RTT accuracy, and full obstacle/delta recovery after simulated packet drops.
 
 ### Block 3 — Days 11–14: `loci-arena` Integration, Round 3 QA & Controlled Playtest
