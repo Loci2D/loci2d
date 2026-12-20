@@ -3007,23 +3007,22 @@ mod tests {
             }
         }
 
-        // Disable keepalive and verify no further pings arrive
+        // Wait longer than one WAN heartbeat interval with the sender still running.
         keepalive_enabled.store(false, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(220));
-        while let Ok((n, _)) = server_sock.recv_from(&mut buf) {
-            if let Ok(pkt) = GamePacket::decode(&buf[..n]) {
-                received.push((Instant::now(), pkt));
-            }
-        }
+        server_sock
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let after_disable = server_sock.recv_from(&mut buf);
 
         stop_flag.store(true, Ordering::Relaxed);
         handle.join().unwrap();
 
+        let err = after_disable.expect_err("received a ping after disabling keepalive");
         assert!(
-            received.len() >= 4,
-            "expected >= 4 idle WAN ACKs within 2s, got {}",
-            received.len()
+            matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            "expected a receive timeout after disabling keepalive, got {err}"
         );
+        assert_eq!(received.len(), 4, "expected 4 idle WAN ACKs within 2s");
         // First confirmed ACK + consecutive spacing <= 250ms (150ms nominal + OS scheduling tolerance)
         assert!(
             received[0].0.duration_since(start) <= Duration::from_millis(250),
