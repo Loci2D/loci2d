@@ -30,6 +30,22 @@ pub struct ClientSession {
     /// mixing sequenced (`> 0`) and unsequenced (`== 0`) movement intents within the
     /// same session weakens ordering guarantees.
     pub last_movement_sequence_id: Option<u64>,
+    /// Bitmask negotiated via `JoinIntent.client_capabilities` (ADR-0022).
+    pub client_capabilities: u32,
+    /// Last `Instance::obstacles_version` pushed to this session when
+    /// `CAP_VERSIONED_OBSTACLES` is enabled.
+    pub last_pushed_obstacles_version: u32,
+    /// Non-zero connection epoch assigned to this active socket binding (ADR-0022 R2).
+    pub session_epoch: u32,
+    /// True once the client has sent at least one packet tagged with `session_epoch != 0` (P1.1).
+    pub seen_nonzero_epoch: bool,
+    /// Highest snapshot tick acknowledged by this session in the current `session_epoch` (ADR-0022 R1).
+    pub last_acked_snapshot_tick: u64,
+    /// Minimum snapshot tick eligible to advance `last_acked_snapshot_tick` after an explicit
+    /// keyframe request or rejoin reset, preventing delayed pre-reset ACKs from cancelling recovery (P1.3).
+    pub keyframe_floor_tick: u64,
+    /// Most recent client-measured transport RTT in microseconds reported via `PingIntent` (P2.2).
+    pub last_reported_rtt_us: Option<u32>,
 }
 
 impl ClientSession {
@@ -39,6 +55,7 @@ impl ClientSession {
         entity_id: u64,
         player_name: String,
         session_token: String,
+        session_epoch: u32,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -51,7 +68,22 @@ impl ClientSession {
             last_seen: now,
             state: SessionState::Active,
             last_movement_sequence_id: None,
+            client_capabilities: 0,
+            last_pushed_obstacles_version: 0,
+            session_epoch,
+            seen_nonzero_epoch: false,
+            last_acked_snapshot_tick: 0,
+            keyframe_floor_tick: 0,
+            last_reported_rtt_us: None,
         }
+    }
+
+    pub fn supports_versioned_obstacles(&self) -> bool {
+        (self.client_capabilities & crate::network::CAP_VERSIONED_OBSTACLES) != 0
+    }
+
+    pub fn supports_delta_state(&self) -> bool {
+        (self.client_capabilities & crate::network::CAP_DELTA_STATE) != 0
     }
 
     /// Update the heartbeat timestamp when any valid packet is received.

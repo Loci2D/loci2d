@@ -108,7 +108,7 @@ This document outlines the development phases, goals, and technical milestones f
 ---
 
 ### Phase 7: Multi-Instance & Room Management
-> **Draft Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(7–10 day Multi-Room MVP + WAN playtest readiness plan)*
+> **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(10–14 day Multi-Room MVP + WAN playtest readiness plan; [ADR-0022](adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md))*
 
 * [ ] **Dynamic Room Lifecycle**:
   - Allocate, configure (map, scripts, tick rate, max players), and teardown game rooms dynamically.

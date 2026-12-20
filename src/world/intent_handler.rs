@@ -140,6 +140,9 @@ pub fn apply_resolved_intent(
         Intent::Ping(_) => {
             // Heartbeat, no state mutation
         }
+        Intent::ObstacleSync(_) => {
+            // Handled before intent_handler; never mutates simulation state
+        }
     }
     IntentResult::Ok
 }

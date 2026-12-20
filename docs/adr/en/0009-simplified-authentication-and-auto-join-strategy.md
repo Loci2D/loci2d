@@ -109,3 +109,14 @@ Phase 5 will introduce full authentication & security:
 - **No audit trail**: No logging of which human user is behind which connection
 - **Trust model assumption**: Requires trusted network environment (localhost/private LAN)
 - **Production blocker**: Must be replaced before any public deployment
+
+---
+
+## Amendment (2026-12-20): Controlled Ephemeral Internet Playtests (Phase 7)
+
+To collect empirical WAN telemetry and `.loci` replays during Phase 7 (`v0.7`, see [phase7-multi-room-and-wan-spec.md](../../roadmap-specs/phase7-multi-room-and-wan-spec.md) and [ADR-0022](0022-v07-unified-protocol-multi-room-and-wan-sync.md)) without building full Phase 8 account infrastructure prematurely, this ADR is amended exclusively for **ephemeral, invite-only playtests** under the following mandatory controls:
+
+1. **Server-Side Room Creation Only:** Rooms are allocated exclusively on the server host via CLI/operator configuration (e.g., `--access-token <CODE>` or `--generate-access-token`); clients cannot create rooms over the network.
+2. **Per-Room Random Access Token (`JoinIntent.access_token = 5`):** When configured on an `Instance`, `JoinIntent` is validated in constant time **before** allocating any entity or session (only active/grace-period `session_token` resumes bypass the invite code). In localhost/LAN mode (no token configured), existing auto-join behavior remains unchanged.
+3. **Operational & Edge Guardrails (Phase 7 Step 2):** Publicly reachable playtest hosts (temporary VPS or self-hosted operator machine with port-forwarding) must enforce hard caps on concurrent rooms and players per room, per-IP UDP rate-limiting, and non-sensitive ephemeral match data, and run only during scheduled playtest windows.
+4. **Phase 8 Production Blocker Preserved:** Open public production deployment (persistent user accounts, OAuth/JWT, DTLS/packet encryption, and anti-tamper protections) remains strictly blocked until **Phase 8**.
