@@ -33,7 +33,7 @@ Escolha a **Opção A (Docker sem instalação)** ou a **Opção B (Cargo local)
 ```bash
 docker compose up --build
 ```
-O servidor sobe em `0.0.0.0:8080/udp` executando [`examples/lua-template/main.lua`](../examples/lua-template/main.lua) (`--map lua_template`).
+O servidor sobe em `0.0.0.0:8080/udp` executando [`examples/lua-template/main.lua`](../../examples/lua-template/main.lua) (`--map lua_template`).
 
 **Terminal 2 e Terminal 3 — Abrir dois clientes CLI:**
 ```bash
@@ -98,7 +98,7 @@ cargo run --bin client
 
 ## Passo 2 — As 4 Regras de Ouro do Scripting no Loci2D (~3 min)
 
-Veja a estrutura de [`examples/lua-template/`](../examples/lua-template/):
+Veja a estrutura de [`examples/lua-template/`](../../examples/lua-template/):
 - `main.lua` — Roteador fino documentando todos os 14 hooks da engine (`on_init`, `on_tick`, `on_timer_complete`, `on_player_join`, `on_move_intent`, `on_action`, `on_collision`, `on_trigger_enter`, etc.).
 - `src/config.lua` — Constantes, `set_map_bounds`, obstáculos/triggers estáticos, `set_global` e `start_match()`.
 - `src/player.lua` — Ciclo de vida, propriedades replicadas, dano, cura, placar e `end_match()`.
@@ -361,6 +361,6 @@ E no modo espectador verá os eventos `ActionBroadcast` ao vivo (incluindo `abil
 ## Próximos Passos
 
 - [Referência da API Lua do Servidor](lua-scripting-api.pt-BR.md) — Lista completa de `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*` e callbacks.
-- [README do Template Lua](../examples/lua-template/README.md) — Detalhes do template modular de referência.
-- [Exemplo Love2D](../examples/love2d/README.md) & [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) — Crie um cliente gráfico com predição e interpolação.
+- [README do Template Lua](../../examples/lua-template/README.md) — Detalhes do template modular de referência.
+- [Exemplo Love2D](../../examples/love2d/README.md) & [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) — Crie um cliente gráfico com predição e interpolação.
 - [`Loci2D/loci-arena`](https://github.com/Loci2D/loci-arena) — Jogo completo Arena 3v3 construído sobre `loci2d` + `sdk-love2d`.

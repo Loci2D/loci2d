@@ -1,16 +1,16 @@
 # loci2d
 
-> **loci2d takes the hardest part of making a multiplayer game — networking — off your plate so you can focus on building the game itself.**
+> **An authoritative, deterministic 2D multiplayer server in Rust — skip writing netcode with an official SDK, or integrate your own client and protocol stack freely.**
 >
-> 🌐 *Read this in [Português (Brasil)](README.pt-BR.md)*
+> *Read this in [Português (Brasil)](README.pt-BR.md)*
 >
-> 🚀 **New here?** Follow the **[15-Minute Quickstart Tutorial](docs/quickstart.md)** (supports zero-install **Docker** or local **Cargo**).
+> **New here?** Follow the **[15-Minute Quickstart Tutorial](docs/guides/quickstart.md)** (supports zero-install **Docker** or local **Cargo**).
 
-Ever shelved a co-op or PvP game idea because "the networking is too hard"? That's exactly the problem loci2d exists to solve. It's an authoritative, deterministic 2D multiplayer game server written in Rust that sits in front of any client engine — Godot, Love2D, Python, or your own C++/WASM client. Your engine handles rendering and feel; loci2d owns the simulation, synchronization, and fairness.
+Ever shelved a co-op or PvP game idea because "the networking is too hard"? That's the problem loci2d is built to make optional. It's an authoritative, deterministic 2D multiplayer game server written in Rust that sits in front of any client engine — Godot, Love2D, Python, or your own C++/WASM client. Your engine handles rendering and feel; loci2d owns the simulation, synchronization, and fairness.
 
 **Why loci2d?**
 - **Bring your own engine.** loci2d speaks Protobuf over UDP, so it doesn't care whether your client is Godot, Love2D, Python, or something else — build the game feel in whatever tool you already know. *(Official SDKs: [Love2D Client SDK](https://github.com/Loci2D/sdk-love2d))*
-- **You don't write netcode.** Clients send *intentions* ("move this way", "use ability 1"); the server stays 100% authoritative while official client SDKs (such as [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d)) handle client-side prediction and snapshot interpolation transparently.
+- **Optional zero-netcode workflow — full freedom to customize.** Clients send *intentions* ("move this way", "use ability 1") while the server stays 100% authoritative. When using an official client SDK (such as [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d)), you don't need to write netcode — UDP sockets, Protobuf parsing, client-side prediction, and snapshot interpolation are handled for you. You are never locked in: because the protocol (`proto/game_packets.proto`) is open and documented, you can integrate, modify, or reuse the server with any engine, language, or custom netcode you prefer.
 - **Game rules live in a sandboxed Lua script, not in the server.** The Rust core stays generic — health, teams, abilities, and win conditions are defined by you in Lua, without touching Rust or recompiling the server.
 - **Deterministic by design.** Every match runs on fixed-point math, so the exact same match replays bit-for-bit on a different machine — enabling live spectating, verifiable replays, and tournament-grade trust in results.
 
@@ -19,7 +19,7 @@ Ever shelved a co-op or PvP game idea because "the networking is too hard"? That
 - Game jam teams where each person wants to work in the engine they're fastest in
 - Indie devs prototyping a multiplayer idea without months of infrastructure work
 
-loci2d is engine-agnostic and flexible for any session-based 2D game — brawlers, arenas, co-op prototypes, party games. It's currently in active development (v0.6.x), heading toward its first real-world validation with student teams.
+loci2d is engine-agnostic and flexible for any session-based 2D game — brawlers, arenas, co-op prototypes, party games. At `v0.6.x`, it has completed Phase 6.5 validation (including initial 3v3 LAN playtesting and automated determinism QA, with noted caveats) and is preparing for multi-room and WAN support (`v0.7`).
 
 ---
 
@@ -48,8 +48,9 @@ sequenceDiagram
 
 - **Protocol Definition (`proto/game_packets.proto`)**: Authoritative `.proto` schema defining envelopes (`GamePacket`, `ServerPacket`), outbound snapshots (`WorldState`, `EntityState`), responses (`ServerResponse`), and extensible client intents (`MoveIntent`, `MoveToPositionIntent`, `ActionIntent`, `PingIntent`, `JoinIntent`, `DisconnectIntent`).
 - **Rust Code Generation**: Handled automatically at build time via `build.rs`, `prost-build`, and `protoc-bin-vendored` (no manual `protoc` installation required).
+- **Documentation Index**: See [docs/README.md](docs/README.md) for user guides separated from engineering specs and roadmaps.
 - **Architectural Decision Records**: See [ADR 0005: Cross-Language Binary Serialization](docs/adr/en/0005-cross-language-binary-serialization.md) and [ADR 0006: Two-Thread Network/Game-Loop Separation](docs/adr/en/0006-two-thread-network-gameloop-separation.md) for full design rationale.
-- **Server Lua Scripting API**: See [docs/lua-scripting-api.md](docs/lua-scripting-api.md) for the authoritative `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*`, and lifecycle callback reference.
+- **Server Lua Scripting API**: See [docs/guides/lua-scripting-api.md](docs/guides/lua-scripting-api.md) for the authoritative `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*`, and lifecycle callback reference.
 - **Project Roadmap**: See [docs/roadmap.md](docs/roadmap.md) for planned milestones and development stages.
 
 ---
@@ -156,7 +157,7 @@ docker compose up --build
 # Terminal 2 — Connect an interactive CLI client
 docker compose run --rm client
 ```
-See the **[15-Minute Quickstart Tutorial](docs/quickstart.md)** for customizing abilities and verifying `.loci` replays inside Docker.
+See the **[15-Minute Quickstart Tutorial](docs/guides/quickstart.md)** for customizing abilities and verifying `.loci` replays inside Docker.
 
 ---
 
@@ -302,4 +303,24 @@ OPTIONS:
   --log-file <PATH>            Write structured server logs to a file on disk
   --help, -h                   Show this help message
 ```
+
+---
+
+## AI-Assisted Development
+
+Loci2D is developed with the assistance of AI coding agents, including models from Google Gemini, Anthropic Claude, and OpenAI GPT.
+
+AI agents are used as engineering tools throughout the development process, assisting with tasks such as:
+
+- Code implementation and refactoring
+- Architecture exploration and technical discussions
+- Documentation and specification writing
+- Test development and debugging
+- Code review and identification of potential issues
+
+However, AI-generated contributions are not treated as inherently correct. Architecture, design decisions, integration, validation, and project direction remain under human responsibility.
+
+The project maintains explicit architectural documentation, ADRs, specifications, and automated tests to help keep development consistent and verifiable.
+
+AI assistance is part of the development workflow, not a substitute for engineering responsibility.
 

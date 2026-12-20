@@ -1,16 +1,16 @@
 # loci2d
 
-> **loci2d elimina a parte mais difícil de fazer um jogo multiplayer — a rede — pra você focar no jogo em si.**
+> **Um servidor 2D multiplayer autoritativo e determinístico em Rust — pule o netcode com um SDK oficial, ou integre seu próprio cliente e stack de protocolo livremente.**
 >
-> 🌐 *Read this in [English](README.md)*
+> *Read this in [English](README.md)*
 >
-> 🚀 **Começando agora?** Siga o **[Tutorial de Início Rápido em 15 Minutos](docs/quickstart.pt-BR.md)** (funciona com **Docker** sem instalação ou **Cargo** local).
+> **Começando agora?** Siga o **[Tutorial de Início Rápido em 15 Minutos](docs/guides/quickstart.pt-BR.md)** (funciona com **Docker** sem instalação ou **Cargo** local).
 
-Já engavetou uma ideia de jogo cooperativo ou PvP porque "a parte de rede é complicada demais"? É exatamente esse problema que o loci2d resolve. Ele é um servidor de jogos 2D multiplayer autoritativo e determinístico, escrito em Rust, que você conecta com qualquer engine cliente — Godot, Love2D, Python, ou seu próprio cliente em C++/WASM. Sua engine cuida da renderização e da movimentação do jogo; o loci2d cuida da simulação, da sincronização e das regras da partida.
+Já engavetou uma ideia de jogo cooperativo ou PvP porque "a parte de rede é complicada demais"? É exatamente esse obstáculo que o loci2d torna opcional. Ele é um servidor de jogos 2D multiplayer autoritativo e determinístico, escrito em Rust, que você conecta com qualquer engine cliente — Godot, Love2D, Python, ou seu próprio cliente em C++/WASM. Sua engine cuida da renderização e da movimentação do jogo; o loci2d cuida da simulação, da sincronização e das regras da partida.
 
 **Por que o loci2d?**
 - **Use a engine que quiser.** O loci2d fala Protobuf sobre UDP, então não importa se seu cliente é Godot, Love2D, Python ou qualquer outra coisa — construa a experiência do jogo na ferramenta que você já domina. *(SDKs Oficiais: [SDK de Cliente Love2D](https://github.com/Loci2D/sdk-love2d))*
-- **Você não escreve netcode.** Os clientes enviam *intenções* (ex: "mover nessa direção", "usar habilidade 1"); o servidor permanece 100% autoritativo enquanto os SDKs oficiais de cliente (como o [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d)) cuidam de predição no cliente e interpolação de snapshots de forma transparente.
+- **Zero netcode quando quiser — liberdade total para personalizar.** Os clientes enviam *intenções* (ex: "mover nessa direção", "usar habilidade 1") enquanto o servidor permanece 100% autoritativo. Ao usar um SDK oficial de cliente (como o [`sdk-love2d`](https://github.com/Loci2D/sdk-love2d)), você não precisa escrever netcode — sockets UDP, parsing de Protobuf, predição no cliente e interpolação de snapshots são tratados por ele. Você nunca fica preso: como o protocolo (`proto/game_packets.proto`) é aberto e documentado, é possível integrar, modificar ou reutilizar o servidor com qualquer engine, linguagem ou netcode próprio.
 - **As regras do jogo vivem num script Lua sandboxed, não no servidor.** O núcleo em Rust permanece genérico — vida, times, habilidades e condições de vitória são definidas por você em Lua, sem tocar em Rust nem recompilar o servidor.
 - **Determinístico por design.** Toda partida roda em matemática de ponto fixo, então a mesma partida pode ser reproduzida byte a byte em outra máquina — habilitando espectadores ao vivo, replays verificáveis e confiança de nível competitivo nos resultados.
 
@@ -19,7 +19,7 @@ Já engavetou uma ideia de jogo cooperativo ou PvP porque "a parte de rede é co
 - Equipes de game jam onde cada pessoa quer trabalhar na engine em que é mais rápida
 - Devs indie prototipando uma ideia multiplayer sem meses de trabalho de infraestrutura
 
-O loci2d é agnóstico em relação à engine e flexível pra qualquer jogo 2D baseado em partidas — brawlers, arenas, protótipos cooperativos, party games. Está atualmente em desenvolvimento ativo (v0.6.x), a caminho da primeira validação real com equipes de estudantes.
+O loci2d é agnóstico em relação à engine e flexível pra qualquer jogo 2D baseado em partidas — brawlers, arenas, protótipos cooperativos, party games. Na versão `v0.6.x`, concluiu a validação da Fase 6.5 (incluindo playtest inicial 3v3 em LAN e QA automatizada de determinismo, com ressalvas documentadas) e agora se prepara para suporte a múltiplas salas e WAN (`v0.7`).
 
 ---
 
@@ -48,8 +48,9 @@ sequenceDiagram
 
 - **Definição de Protocolo (`proto/game_packets.proto`)**: Esquema `.proto` autoritativo definindo envelopes (`GamePacket`, `ServerPacket`), snapshots de saída (`WorldState`, `EntityState`), respostas (`ServerResponse`) e intenções extensíveis de cliente (`MoveIntent`, `MoveToPositionIntent`, `ActionIntent`, `PingIntent`, `JoinIntent`, `DisconnectIntent`).
 - **Geração de Código Rust**: Executada automaticamente no tempo de compilação via `build.rs`, `prost-build` e `protoc-bin-vendored` (sem necessidade de instalação manual do `protoc`).
+- **Índice da Documentação**: Veja [docs/README.md](docs/README.md) para os guias de uso separados das especificações de engenharia e roadmaps.
 - **Registros de Decisão de Arquitetura (ADRs)**: Veja a [ADR 0005: Serialização Binária Multilinguagem](docs/adr/pt/0005-serializacao-binaria-multilinguagem.md) e [ADR 0006: Separação Duas Threads Rede/GameLoop](docs/adr/pt/0006-separacao-duas-threads-rede-gameloop.md) para a justificativa do design.
-- **API de Scripting Lua do Servidor**: Veja [docs/lua-scripting-api.pt-BR.md](docs/lua-scripting-api.pt-BR.md) para a referência autoritativa de `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*` e callbacks de ciclo de vida.
+- **API de Scripting Lua do Servidor**: Veja [docs/guides/lua-scripting-api.pt-BR.md](docs/guides/lua-scripting-api.pt-BR.md) para a referência autoritativa de `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*` e callbacks de ciclo de vida.
 - **Roadmap do Projeto**: Veja [docs/roadmap.pt-BR.md](docs/roadmap.pt-BR.md) para os marcos planejados e etapas de desenvolvimento.
 
 ---
@@ -156,7 +157,7 @@ docker compose up --build
 # Terminal 2 — Conectar um cliente CLI interativo
 docker compose run --rm client
 ```
-Veja o **[Tutorial de Início Rápido em 15 Minutos](docs/quickstart.pt-BR.md)** para customizar habilidades e verificar replays `.loci` no Docker.
+Veja o **[Tutorial de Início Rápido em 15 Minutos](docs/guides/quickstart.pt-BR.md)** para customizar habilidades e verificar replays `.loci` no Docker.
 
 ---
 
@@ -302,4 +303,24 @@ OPÇÕES:
   --log-file <CAMINHO>         Grava logs estruturados do servidor em arquivo no disco
   --help, -h                   Exibe esta mensagem de ajuda
 ```
+
+---
+
+## Desenvolvimento Assistido por IA
+
+O Loci2D é desenvolvido com o auxílio de agentes de codificação por IA, incluindo modelos de Google Gemini, Anthropic Claude e OpenAI GPT.
+
+Os agentes de IA são utilizados como ferramentas de engenharia ao longo do processo de desenvolvimento, auxiliando em tarefas como:
+
+- Implementação e refatoração de código
+- Exploração de arquitetura e discussões técnicas
+- Redação de documentação e especificações
+- Desenvolvimento de testes e depuração
+- Revisão de código e identificação de possíveis problemas
+
+No entanto, contribuições geradas por IA não são tratadas como inerentemente corretas. Arquitetura, decisões de design, integração, validação e direção do projeto permanecem sob responsabilidade humana.
+
+O projeto mantém documentação arquitetural explícita, ADRs, especificações e testes automatizados para ajudar a manter o desenvolvimento consistente e verificável.
+
+A assistência de IA faz parte do fluxo de desenvolvimento, não é um substituto para a responsabilidade de engenharia.
 

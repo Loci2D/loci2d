@@ -33,7 +33,7 @@ Choose **Option A (Zero-Install Docker)** or **Option B (Local Cargo)** to launc
 ```bash
 docker compose up --build
 ```
-The server starts on `0.0.0.0:8080/udp` running [`examples/lua-template/main.lua`](../examples/lua-template/main.lua) (`--map lua_template`).
+The server starts on `0.0.0.0:8080/udp` running [`examples/lua-template/main.lua`](../../examples/lua-template/main.lua) (`--map lua_template`).
 
 **Terminal 2 & Terminal 3 — Open two CLI clients:**
 ```bash
@@ -98,7 +98,7 @@ cargo run --bin client
 
 ## Step 2 — The 4 Golden Rules of Loci2D Scripting (~3 min)
 
-Look at [`examples/lua-template/`](../examples/lua-template/):
+Look at [`examples/lua-template/`](../../examples/lua-template/):
 - `main.lua` — Thin router documenting all 14 engine hooks (`on_init`, `on_tick`, `on_timer_complete`, `on_player_join`, `on_move_intent`, `on_action`, `on_collision`, `on_trigger_enter`, etc.).
 - `src/config.lua` — Constants, `set_map_bounds`, static obstacles/triggers, `set_global`, and `start_match()`.
 - `src/player.lua` — Lifecycle, replicated properties, damage, healing, scoring, and `end_match()`.
@@ -361,6 +361,6 @@ And in spectator mode you will see live `ActionBroadcast` events (including `abi
 ## Next Steps
 
 - [Server Lua Scripting API Reference](lua-scripting-api.md) — Complete list of `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*`, and callbacks.
-- [Lua Template README](../examples/lua-template/README.md) — Reference modular template details.
-- [Love2D Client Example](../examples/love2d/README.md) & [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) — Build a graphical client with prediction and interpolation.
+- [Lua Template README](../../examples/lua-template/README.md) — Reference modular template details.
+- [Love2D Client Example](../../examples/love2d/README.md) & [`Loci2D/sdk-love2d`](https://github.com/Loci2D/sdk-love2d) — Build a graphical client with prediction and interpolation.
 - [`Loci2D/loci-arena`](https://github.com/Loci2D/loci-arena) — Full 3v3 Arena game built on `loci2d` + `sdk-love2d`.

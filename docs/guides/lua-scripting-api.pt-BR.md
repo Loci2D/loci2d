@@ -10,7 +10,7 @@ As regras autoritativas de jogo no `loci2d` rodam dentro de uma **VM Lua 5.4 san
 
 ## 1. Modelo de Execução, Sandbox e Determinismo
 
-- **Padrão CommandBuffer ([ADR-0014](adr/pt/0014-scripting-embutido-lua-e-command-buffer.md)):** Toda chamada `Loci.Commands.*` enfileira um comando no `CommandBuffer` do callback atual. Os comandos são aplicados sequencialmente em fronteiras determinísticas após o retorno do callback Lua.
+- **Padrão CommandBuffer ([ADR-0014](../adr/pt/0014-scripting-embutido-lua-e-command-buffer.md)):** Toda chamada `Loci.Commands.*` enfileira um comando no `CommandBuffer` do callback atual. Os comandos são aplicados sequencialmente em fronteiras determinísticas após o retorno do callback Lua.
 - **Bibliotecas Padrão Sandboxed:** Apenas `table`, `string` e `math` são carregadas. `io`, `os`, `package` (sistema de arquivos do host) e `debug` são excluídas.
 - **Iteração Determinística (`dpairs`):** A função global `pairs` é desabilitada (`nil`) pois a ordem de hash em Lua não é determinística. Use `dpairs(tbl)` para iterar chaves em ordem determinística ordenada (`ipairs` continua disponível para arrays 1-indexados).
 - **PRNG Determinístico:** `math.random([min, [max]])` é substituído por um PRNG LCG 64-bit determinístico inicializado por `--seed` (padrão `42`).

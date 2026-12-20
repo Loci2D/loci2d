@@ -66,6 +66,6 @@ cargo run -- --replay template.loci --verify
 ```
 
 ## Reference
-- [15-Minute Quickstart Tutorial](../../docs/quickstart.md) ([PT-BR](../../docs/quickstart.pt-BR.md))
-- [Server Lua Scripting API Reference](../../docs/lua-scripting-api.md) ([PT-BR](../../docs/lua-scripting-api.pt-BR.md))
+- [15-Minute Quickstart Tutorial](../../docs/guides/quickstart.md) ([PT-BR](../../docs/guides/quickstart.pt-BR.md))
+- [Server Lua Scripting API Reference](../../docs/guides/lua-scripting-api.md) ([PT-BR](../../docs/guides/lua-scripting-api.pt-BR.md))
 - [Phase 6.5.4 Lua Template Spec](../../docs/roadmap-specs/phase6.5.4-lua-template-spec.md)

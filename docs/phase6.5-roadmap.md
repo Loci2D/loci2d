@@ -97,11 +97,11 @@ This document details the sub-milestones for Phase 6.5 of the **loci2d** project
 ## 6.5.5: User-Friendly Documentation
 
 * [x] **Quickstart Tutorial:**
-  - Authored the "Your First Multiplayer Game in 15 Minutes" tutorial ([quickstart.md](quickstart.md) · [quickstart.pt-BR.md](quickstart.pt-BR.md)).
+  - Authored the "Your First Multiplayer Game in 15 Minutes" tutorial ([quickstart.md](guides/quickstart.md) · [quickstart.pt-BR.md](guides/quickstart.pt-BR.md)).
 * [x] **Quickstart Container (Docker):**
   - Added [`Dockerfile`](../Dockerfile), [`.dockerignore`](../.dockerignore), and [`docker-compose.yml`](../docker-compose.yml) for zero-install server + CLI client quickstart testing and replay verification.
 * [x] **Lua API Reference:**
-  - Create a comprehensive, copy-paste-ready Lua scripting API reference guide with clear use cases for every engine callback ([lua-scripting-api.md](lua-scripting-api.md)).
+  - Create a comprehensive, copy-paste-ready Lua scripting API reference guide with clear use cases for every engine callback ([lua-scripting-api.md](guides/lua-scripting-api.md)).
 
 ---
 
