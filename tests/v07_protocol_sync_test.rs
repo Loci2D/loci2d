@@ -584,9 +584,7 @@ fn test_dynamic_obstacle_mutation_and_clear_version_push() {
     assert!(clear_chunks[0].2.obstacles.is_empty());
 }
 
-#[test]
-fn test_v07_obstacle_sync_preserves_replay_determinism() {
-    let script = r#"
+const SYNC_SCRIPT: &str = r#"
         function on_init()
             Loci.Commands.spawn_static_obstacle({
                 blueprint = "wall",
@@ -604,6 +602,91 @@ fn test_v07_obstacle_sync_preserves_replay_determinism() {
         end
     "#;
 
+#[test]
+fn legacy_and_v07_transport_produce_identical_gameplay_each_tick() {
+    use loci2d::replay::compute_canonical_state_hash;
+
+    let addr = "127.0.0.1:41031".parse().unwrap();
+    let mut legacy = Instance::new(1, 30, 60, 42);
+    let mut wan = Instance::new(1, 30, 60, 42);
+    let caps = CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE;
+    for (instance, capabilities) in [(&mut legacy, 0), (&mut wan, caps)] {
+        instance.load_script(SYNC_SCRIPT).unwrap();
+        let join = join_intent("Alice", "", capabilities, "");
+        assert!(matches!(
+            instance.apply_intent_with_seq(addr, 1, join),
+            ApplyIntentResult::Ok(Some(_))
+        ));
+    }
+
+    let epoch = wan.get_session(&addr).unwrap().session_epoch;
+    for tick in 0..=20u64 {
+        let seq = 2 + tick * 2;
+        let packet = |intent, sequence_id, session_epoch| InboundClientPacket {
+            addr,
+            sequence_id,
+            timestamp: sequence_id * 10,
+            room_id: if session_epoch == 0 { 0 } else { 1 },
+            session_epoch,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: Instant::now(),
+            intent,
+        };
+        if matches!(tick, 1 | 10 | 16) {
+            let movement = move_intent(if tick == 10 { -1.0 } else { 1.0 }, 0.0);
+            let ApplyIntentResult::Ok(Some(entry)) =
+                legacy.apply_inbound_packet(packet(movement.clone(), seq, 0))
+            else {
+                panic!("legacy movement rejected at tick {tick}");
+            };
+            let ApplyIntentResult::Ok(Some(wan_entry)) =
+                wan.apply_inbound_packet(packet(movement, seq, epoch))
+            else {
+                panic!("WAN movement rejected at tick {tick}");
+            };
+            assert_eq!(entry, wan_entry);
+        }
+
+        // Only the WAN client acknowledges snapshots and requests recovery.
+        let control = if tick == 5 {
+            obstacle_sync_intent(0, vec![])
+        } else {
+            ping_intent()
+        };
+        let mut inbound = packet(control, seq + 1, epoch);
+        inbound.ack_snapshot_tick = tick.saturating_sub(1);
+        inbound.request_keyframe = tick == 9;
+        assert!(
+            matches!(
+                wan.apply_inbound_packet(inbound),
+                ApplyIntentResult::Ok(None)
+            ),
+            "transport traffic must not produce replay entries"
+        );
+        if tick == 5 {
+            assert!(!wan.drain_pending_obstacle_chunks().is_empty());
+        } else {
+            assert_eq!(wan.drain_pending_pongs().len(), 1);
+        }
+
+        legacy.tick(tick).unwrap();
+        wan.tick(tick).unwrap();
+        let baseline = wan.get_session(&addr).unwrap().last_acked_snapshot_tick;
+        let snapshot = wan.create_delta_snapshot(tick, baseline, false);
+        assert_eq!(snapshot.is_delta, tick >= 2 && tick != 9);
+        assert!(!legacy.create_snapshot(tick).is_delta);
+        assert_eq!(
+            compute_canonical_state_hash(&legacy, tick),
+            compute_canonical_state_hash(&wan, tick),
+            "transport changed gameplay at tick {tick}"
+        );
+    }
+}
+
+#[test]
+fn test_v07_obstacle_sync_preserves_replay_determinism() {
+    let script = SYNC_SCRIPT;
     let mut hasher = Sha256::new();
     hasher.update(script.as_bytes());
     let script_hash = format!("{:x}", hasher.finalize());

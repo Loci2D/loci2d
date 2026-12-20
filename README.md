@@ -249,6 +249,8 @@ cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --sp
 cargo run --bin loci2d -- --replay match_01.loci --export-csv match_01.csv
 ```
 
+Graceful shutdown records the last completed tick, even before the first periodic checkpoint. `--verify` requires at least one checkpoint and exits with code 1 if none are present. Older replays remain verifiable up to their last recorded checkpoint.
+
 ### E2E & Cross-Architecture Replay Verification
 
 To exercise the compiled `loci2d` CLI end-to-end (spawning the server with `--record`, multi-file VFS scripts, real UDP clients, graceful shutdown, and `--replay --verify` from the embedded VFS payload):

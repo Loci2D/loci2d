@@ -31,6 +31,9 @@ pub struct DesyncReport {
 
 impl std::fmt::Display for DesyncReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.expected_hash.is_empty() && self.actual_hash.is_empty() {
+            return write!(f, "Replay verification unavailable: no checkpoints recorded");
+        }
         writeln!(
             f,
             "================================================================================"
@@ -126,6 +129,18 @@ impl ReplayPlayer {
         instance: &mut Instance,
     ) -> Result<VerificationReport, DesyncReport> {
         let header = self.replay.header.as_ref().unwrap();
+        // Playback and CSV export can still consume a replay without hashes.
+        // Verification, however, must compare at least one recorded state.
+        if self.replay.checkpoints.is_empty() {
+            return Err(DesyncReport {
+                tick: 0,
+                expected_hash: String::new(),
+                actual_hash: String::new(),
+                expected_entities: 0,
+                actual_entities: 0,
+                entity_summary: vec!["Replay contains no checkpoints".into()],
+            });
+        }
         if !instance.script_hash.is_empty() && instance.script_hash != header.script_hash {
             return Err(DesyncReport {
                 tick: 0,

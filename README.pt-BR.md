@@ -249,6 +249,8 @@ cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --sp
 cargo run --bin loci2d -- --replay match_01.loci --export-csv match_01.csv
 ```
 
+O encerramento normal grava um checkpoint no último tick concluído, mesmo antes do primeiro checkpoint periódico. O `--verify` exige pelo menos um checkpoint e retorna código 1 se não houver nenhum. Replays antigos continuam verificáveis até o último checkpoint gravado.
+
 ### Verificação E2E e Cross-Architecture de Replays
 
 Para testar o binário `loci2d` de ponta a ponta (iniciando o servidor com `--record`, scripts VFS multi-arquivo, clientes UDP reais, encerramento gracioso e `--replay --verify` a partir do payload VFS embutido):

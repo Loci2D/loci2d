@@ -435,15 +435,19 @@ fn wait_for_exit(proc: &mut ServerProcess, timeout: Duration) -> std::process::E
     }
 }
 
-fn verify_embedded_replay_cli(replay_path: &Path) {
+fn run_verify(replay_path: &Path) -> std::process::Output {
     let bin = env!("CARGO_BIN_EXE_loci2d");
-    let output = Command::new(bin)
+    Command::new(bin)
         .env("LOCI_LOG", "info")
         .env_remove("RUST_LOG")
         .env_remove("SCRIPT_PATH")
         .args(["--replay", replay_path.to_str().unwrap(), "--verify"])
         .output()
-        .expect("run loci2d --replay --verify");
+        .expect("run loci2d --replay --verify")
+}
+
+fn verify_embedded_replay_cli(replay_path: &Path) {
+    let output = run_verify(replay_path);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -469,18 +473,15 @@ fn assert_recorded_replay_flushed_post_checkpoint(replay_path: &Path) -> ReplayP
         "expected >= 4 recorded frames, got {}",
         player.frames().len()
     );
+    let checkpoints = player.checkpoints();
+    assert!(checkpoints.len() >= 3);
+    assert_eq!((checkpoints[0].tick, checkpoints[1].tick), (20, 40));
     assert!(
-        player.checkpoints().len() >= 2,
-        "expected >= 2 recorded checkpoints, got {}",
-        player.checkpoints().len()
+        checkpoints
+            .windows(2)
+            .all(|pair| pair[0].tick < pair[1].tick)
     );
-
-    let last_checkpoint_tick = player
-        .checkpoints()
-        .iter()
-        .map(|c| c.tick)
-        .max()
-        .expect("at least one checkpoint");
+    let terminal_tick = checkpoints.last().unwrap().tick;
 
     let disconnect_tick = player
         .frames()
@@ -500,11 +501,34 @@ fn assert_recorded_replay_flushed_post_checkpoint(replay_path: &Path) -> ReplayP
         .expect("finalized replay must contain Bob's post-checkpoint DisconnectIntent");
 
     assert!(
-        disconnect_tick > last_checkpoint_tick,
-        "expected DisconnectIntent at tick {disconnect_tick} > last checkpoint tick {last_checkpoint_tick} to prove shutdown flush"
+        disconnect_tick > 40 && disconnect_tick <= terminal_tick,
+        "disconnect at tick {disconnect_tick} must follow tick 40 and be covered by tick {terminal_tick}"
     );
 
     player
+}
+
+#[test]
+fn verify_rejects_replay_without_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unverified.loci");
+    let recorder = loci2d::replay::ReplayRecorder::new(
+        1,
+        30,
+        42,
+        "no_checkpoints".into(),
+        60,
+        String::new(),
+        String::new(),
+    );
+    recorder.save_to_file(&path).unwrap();
+    let mut player = ReplayPlayer::load_from_file(&path).unwrap();
+    assert!(player.verify_determinism().is_err());
+
+    let output = run_verify(&path);
+    assert_eq!(output.status.code(), Some(1));
+    let logs = [output.stdout, output.stderr].concat();
+    assert!(String::from_utf8_lossy(&logs).contains("no checkpoints"));
 }
 
 #[test]
@@ -550,6 +574,22 @@ fn test_cli_e2e_record_stop_and_verify_vfs() {
     // Remove local scripts directory so --verify must rely on embedded VFS payload
     std::fs::remove_dir_all(&scripts_dir).expect("remove temporary scripts dir");
     verify_embedded_replay_cli(&replay_path);
+
+    // The final hash must actually be checked, even after the last periodic save.
+    let bytes = std::fs::read(&replay_path).unwrap();
+    let mut replay = loci2d::network::ReplayFile::decode(&bytes[..]).unwrap();
+    let terminal = replay.checkpoints.last_mut().unwrap();
+    let tick = terminal.tick;
+    terminal.state_sha256[0] ^= 1;
+    let tampered = dir.path().join("tampered.loci");
+    std::fs::write(&tampered, replay.encode_to_vec()).unwrap();
+    let output = run_verify(&tampered);
+    assert_eq!(output.status.code(), Some(1));
+    let logs = [output.stdout, output.stderr].concat();
+    assert!(String::from_utf8_lossy(&logs).lines().any(|line| {
+        line.strip_prefix("Desync Tick:")
+            .is_some_and(|value| value.trim() == tick.to_string())
+    }));
 }
 
 #[cfg(unix)]

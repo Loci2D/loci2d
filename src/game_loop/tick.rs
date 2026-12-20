@@ -132,16 +132,20 @@ impl GameLoop {
         let mut accumulator = Duration::ZERO;
         let mut last_time = Instant::now();
         let mut tick_count = 0u64;
+        let mut completed_tick = None;
         let mut out_buf = Vec::with_capacity(2048);
 
-        while self.running.load(Ordering::Relaxed) {
+        'game: while self.running.load(Ordering::Relaxed) {
             let now = Instant::now();
             let delta = now.duration_since(last_time);
             last_time = now;
 
             accumulator = (accumulator + delta).min(max_accumulator);
 
-            while accumulator >= tick_duration {
+            // Observe graceful shutdown between ticks. Once inputs mutate the instance,
+            // finish that tick before saving, or skip the terminal hash on a script error.
+            while accumulator >= tick_duration && self.running.load(Ordering::Relaxed) {
+                completed_tick = None;
                 instance.set_active_tick(tick_count);
                 let mut tick_entries = Vec::new();
 
@@ -194,7 +198,7 @@ impl GameLoop {
                                 e
                             );
                             self.running.store(false, Ordering::Relaxed);
-                            break;
+                            break 'game;
                         }
                     }
                 }
@@ -227,10 +231,6 @@ impl GameLoop {
                     );
                 }
 
-                if !self.running.load(Ordering::Relaxed) {
-                    break;
-                }
-
                 // 1.5. Sweep timeouts before simulation & recording so live and replay
                 // execute timeout disconnects and tick_running in identical order.
                 match instance.sweep_timeouts_for_loop() {
@@ -250,12 +250,7 @@ impl GameLoop {
                     }
                 }
 
-                // 2. Record tick inputs if recording is enabled
-                if let Some(ref mut recorder) = self.recorder {
-                    recorder.record_tick(tick_count, tick_entries);
-                }
-
-                // 3. Advance deterministic simulation physics
+                // 2. Advance deterministic simulation physics
                 if let Err(e) = instance.tick_without_timeouts(tick_count) {
                     crate::log_error!(
                         "Server",
@@ -286,6 +281,12 @@ impl GameLoop {
                         }
                     }
                     break;
+                }
+
+                // 3. Only commit inputs for successfully simulated ticks.
+                completed_tick = Some(tick_count);
+                if let Some(ref mut recorder) = self.recorder {
+                    recorder.record_tick(tick_count, tick_entries);
                 }
 
                 if let Some(ref mut csv) = self.csv_writer
@@ -438,7 +439,10 @@ impl GameLoop {
         }
 
         // Flush recorded replay file on shutdown
-        if let (Some(recorder), Some(path)) = (&self.recorder, &self.record_path) {
+        if let (Some(recorder), Some(path)) = (&mut self.recorder, &self.record_path) {
+            if let Some(tick) = completed_tick {
+                recorder.record_state_checkpoint(tick, &instance);
+            }
             if let Err(e) = recorder.save_to_file(path) {
                 crate::log_error!("Replay", "Failed to save replay file '{}': {}", path, e);
             } else {
