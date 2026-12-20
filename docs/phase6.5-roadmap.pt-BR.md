@@ -87,27 +87,39 @@ Este documento detalha os sub-marcos para a Fase 6.5 do projeto **loci2d**. A Fa
 
 ## 6.5.4: Exemplos de Referência & Templates
 
-* [ ] **MVP Arena 3v3 (Love2D):** Construir um jogo Arena 3v3 totalmente funcional usando o SDK do Love2D para validar a engine.
-* [ ] **Template Padrão de Jogo em Lua:** Criar um arquivo `main.lua` modelo com callbacks amplamente documentados (`on_init`, `on_player_join`, etc.), estabelecendo a estrutura oficial para os alunos criarem regras de jogo.
-* [ ] **Refatorar Exemplo CLI:** Atualizar o exemplo de cliente headless em Rust para refletir as mudanças arquiteturais recentes.
+* [x] **MVP Arena 3v3 (Love2D):** Construído e validado em playtest o jogo 3v3 externo [Loci Arena (`loci-arena`)](https://github.com/Loci2D/loci-arena) usando o `sdk-love2d`.
+* [x] **Template Padrão de Jogo em Lua:** Criado o template modular em [`examples/lua-template/`](../examples/lua-template/README.md) (`main.lua` + `src/`) com os 14 callbacks oficiais documentados e testes automatizados de VFS/replay em [`tests/lua_template_test.rs`](../tests/lua_template_test.rs).
+* [x] **Refatorar Exemplo CLI:** Atualizado o cliente headless em Rust ([`src/bin/client.rs`](../src/bin/client.rs)) com `--server`, retomada por `session_token`, `ActionBroadcast`, `globals`, `properties`/`radius` de entidades, `StaticObstacleState` e testes unitários.
 
 ---
 
 ## 6.5.5: Documentação Acessível
 
-* [ ] **Tutorial de Início Rápido (Quickstart):**
-  - Criar um tutorial prático "Seu Primeiro Jogo Multiplayer em 15 Minutos" (ex: um jogo simples de Arena 2D ou Pega-Pega).
+* [x] **Tutorial de Início Rápido (Quickstart):**
+  - Criado o tutorial prático "Seu Primeiro Jogo Multiplayer em 15 Minutos" ([quickstart.pt-BR.md](guides/quickstart.pt-BR.md) · [quickstart.md](guides/quickstart.md)).
+* [x] **Container de Quickstart (Docker):**
+  - Adicionados [`Dockerfile`](../Dockerfile), [`.dockerignore`](../.dockerignore) e [`docker-compose.yml`](../docker-compose.yml) para teste de início rápido sem instalação prévia e verificação de replays.
 * [x] **Referência da API Lua:**
-  - Criar uma referência completa e didática da API de scripting em Lua com exemplos prontos para uso em todos os callbacks do motor ([lua-scripting-api.pt-BR.md](lua-scripting-api.pt-BR.md)).
+  - Criar uma referência completa e didática da API de scripting em Lua com exemplos prontos para uso em todos os callbacks do motor ([lua-scripting-api.pt-BR.md](guides/lua-scripting-api.pt-BR.md)).
 
 ---
 
 ## 6.5.6: Playtesting em LAN & Feedback Empírico
+> **Relatório de Validação:** [phase6.5-validation-report.pt-BR.md](phase6.5-validation-report.pt-BR.md) · **Rascunho da Próxima Fase:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md)
 
-* [ ] **Sessões Multi-Dispositivo:**
-  - Realizar sessões físicas de playtest em LAN com estudantes de ensino médio e graduação para identificar pontos de atrito de UX/DX e testar a ergonomia da API.
-* [ ] **Métricas de Estabilidade de Rede:**
-  - Medir a estabilidade dos ticks, resiliência a dessincronização e latência de pacotes sob condições reais de rede local.
+* [x] **Sessões Multi-Dispositivo:**
+  - Executado playtest físico estendido 3v3 em LAN com estudantes (`loci-arena`, Card `#115` do Trello) com resolução dos bugs de UX/DX/engine levantados. *(Exceção aceita: `.loci`/CSVs brutos não foram preservados na sessão e os alunos entraram em férias; coleta empírica em rede real transferida para o playtest WAN da Fase 7.)*
+* [x] **Métricas de Estabilidade de Rede (Loopback & Mitigação Automatizada):**
+  - Adicionado filtro monotônico compartilhado `last_movement_sequence_id` (`MoveIntent` + `MoveToPositionIntent`) e contadores `NetworkDiagnostics` (`src/world/session.rs`, `src/world/instance.rs`, `tests/move_sequence_ordering_test.rs`), validados `5.412 / 5.412` replays bit-exact no `loci2d v0.6.5-rev.8` na Rodada 2 do `loci-arena` (`0` divergências) e medida estabilidade UDP isolada a 30 Hz em loopback com 6 clientes (`450/450` ticks, `tick_dt p99 = 35,605 ms < 45 ms`, `174/174` movimentos atrasados descartados). Latência e dessincronização em LAN física seguem pendentes de medição empírica na Fase 7.
+
+> [!NOTE]
+> **Fase 6.5 encerrada com ressalvas documentadas — 2026-12-18:**
+>
+> Os objetivos centrais de estabilização da engine, ergonomia da API, determinismo e validação funcional foram atingidos.
+>
+> A validação quantitativa em rede física permaneceu parcialmente pendente pela ausência de telemetria durante o playtest presencial (além de o gate integrado da Rodada 2 no `loci-arena` permanecer em `GATE FAIL` por dois itens em repositórios irmãos). A equipe aceitou essa limitação com base nas evidências automatizadas e em loopback disponíveis e transferiu a coleta empírica para o playtest WAN da Fase 7.
+>
+> O encerramento da fase encerra a pausa da [ADR-0015](adr/pt/0015-estrutura-roadmap-dedicado-fase6.5-validacao-dx.md) e autoriza a retomada do desenvolvimento estrutural previsto para a `v0.7`. Veja [phase6.5-validation-report.pt-BR.md](phase6.5-validation-report.pt-BR.md).
 
 ---
 

@@ -88,27 +88,39 @@ This document details the sub-milestones for Phase 6.5 of the **loci2d** project
 
 ## 6.5.4: Reference Examples & Templates
 
-* [ ] **3v3 Arena MVP (Love2D):** Build a fully functional 3v3 Arena game using the Love2D SDK to validate the engine.
-* [ ] **Standard Lua Game Template:** Create a boilerplate `main.lua` file with heavily documented callbacks (`on_init`, `on_player_join`, etc.) establishing the official structure for students to build game rules.
-* [ ] **Refactor CLI Example:** Update the headless rust client example to reflect recent architectural changes.
+* [x] **3v3 Arena MVP (Love2D):** Built and playtested the external [Loci Arena (`loci-arena`)](https://github.com/Loci2D/loci-arena) 3v3 game using `sdk-love2d` to validate the engine.
+* [x] **Standard Lua Game Template:** Created the modular boilerplate in [`examples/lua-template/`](../examples/lua-template/README.md) (`main.lua` + `src/`) with all 14 engine callbacks documented and automated VFS/replay tests in [`tests/lua_template_test.rs`](../tests/lua_template_test.rs).
+* [x] **Refactor CLI Example:** Updated the headless Rust client ([`src/bin/client.rs`](../src/bin/client.rs)) with `--server`, session token resume, `ActionBroadcast`, `globals`, entity `properties`/`radius`, `StaticObstacleState`, and unit tests.
 
 ---
 
 ## 6.5.5: User-Friendly Documentation
 
-* [ ] **Quickstart Tutorial:**
-  - Author a "15-Minute First Multiplayer Game" tutorial (e.g., a simple 2D Arena or Tag game).
+* [x] **Quickstart Tutorial:**
+  - Authored the "Your First Multiplayer Game in 15 Minutes" tutorial ([quickstart.md](guides/quickstart.md) · [quickstart.pt-BR.md](guides/quickstart.pt-BR.md)).
+* [x] **Quickstart Container (Docker):**
+  - Added [`Dockerfile`](../Dockerfile), [`.dockerignore`](../.dockerignore), and [`docker-compose.yml`](../docker-compose.yml) for zero-install server + CLI client quickstart testing and replay verification.
 * [x] **Lua API Reference:**
-  - Create a comprehensive, copy-paste-ready Lua scripting API reference guide with clear use cases for every engine callback ([lua-scripting-api.md](lua-scripting-api.md)).
+  - Create a comprehensive, copy-paste-ready Lua scripting API reference guide with clear use cases for every engine callback ([lua-scripting-api.md](guides/lua-scripting-api.md)).
 
 ---
 
 ## 6.5.6: LAN Playtesting & Empirical Feedback
+> **Validation Report:** [phase6.5-validation-report.md](phase6.5-validation-report.md) · **Next Phase Draft:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md)
 
-* [ ] **Multi-Device Sessions:**
-  - Run physical LAN playtest sessions with high school and university students to identify UX/DX friction points and API ergonomics issues.
-* [ ] **Network Stability Metrics:**
-  - Measure tick stability, desync resilience, and packet latency under real local network conditions.
+* [x] **Multi-Device Sessions:**
+  - Ran an extended physical 3v3 LAN playtest with students (`loci-arena`, Trello `#115`) and resolved the surfaced UX/DX/engine bugs. *(Accepted exception: raw `.loci`/CSV telemetry was not preserved from that session and students are on vacation; live empirical capture is transferred to the Phase 7 WAN playtest.)*
+* [x] **Network Stability Metrics (Loopback & Automated Mitigation):**
+  - Added shared per-session `last_movement_sequence_id` filtering (`MoveIntent` + `MoveToPositionIntent`) and `NetworkDiagnostics` counters (`src/world/session.rs`, `src/world/instance.rs`, `tests/move_sequence_ordering_test.rs`), verified `5,412 / 5,412` bit-exact replays on `loci2d v0.6.5-rev.8` in `loci-arena` Round 2 (`0` divergences), and measured isolated 30 Hz 6-client loopback UDP stability (`450/450` ticks, `tick_dt p99 = 35.605 ms < 45 ms`, `174/174` stale moves dropped). Physical-LAN latency/desync telemetry remains pending and is deferred to Phase 7 WAN collection.
+
+> [!NOTE]
+> **Phase 6.5 closed with documented caveats — 2026-12-18:**
+>
+> Core engine stabilization, API ergonomics, determinism, and functional validation goals have been met.
+>
+> Quantitative validation on a physical network remained partially pending because telemetry and replay files were not preserved during the in-person LAN playtest (and the integrated `loci-arena` Round 2 gate remains `GATE FAIL` on two sibling-repo items). The team accepted this exception based on available automated and loopback evidence and transferred empirical network collection to the Phase 7 WAN playtest.
+>
+> Closing this phase lifts the [ADR-0015](adr/en/0015-dedicated-roadmap-structure-phase6.5-validation-dx.md) pause and authorizes structural development for `v0.7`. See [phase6.5-validation-report.md](phase6.5-validation-report.md).
 
 ---
 

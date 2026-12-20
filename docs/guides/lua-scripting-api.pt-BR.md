@@ -1,6 +1,8 @@
 # Referência da API de Scripting Lua do Servidor Loci2D
 
 > 🌐 *Read in [English](lua-scripting-api.md)*
+>
+> 🚀 *Primeira vez com Loci2D? Comece pelo [Tutorial de Início Rápido em 15 Minutos](quickstart.pt-BR.md).*
 
 As regras autoritativas de jogo no `loci2d` rodam dentro de uma **VM Lua 5.4 sandboxed e determinística** (`mlua`) embutida em cada `Instance`. Os scripts nunca alteram o estado Rust diretamente; em vez disso, leem snapshots canônicos via `Loci.*` e enfileiram mutações adiadas via `Loci.Commands.*`.
 
@@ -8,7 +10,7 @@ As regras autoritativas de jogo no `loci2d` rodam dentro de uma **VM Lua 5.4 san
 
 ## 1. Modelo de Execução, Sandbox e Determinismo
 
-- **Padrão CommandBuffer ([ADR-0014](adr/pt/0014-scripting-embutido-lua-e-command-buffer.md)):** Toda chamada `Loci.Commands.*` enfileira um comando no `CommandBuffer` do callback atual. Os comandos são aplicados sequencialmente em fronteiras determinísticas após o retorno do callback Lua.
+- **Padrão CommandBuffer ([ADR-0014](../adr/pt/0014-scripting-embutido-lua-e-command-buffer.md)):** Toda chamada `Loci.Commands.*` enfileira um comando no `CommandBuffer` do callback atual. Os comandos são aplicados sequencialmente em fronteiras determinísticas após o retorno do callback Lua.
 - **Bibliotecas Padrão Sandboxed:** Apenas `table`, `string` e `math` são carregadas. `io`, `os`, `package` (sistema de arquivos do host) e `debug` são excluídas.
 - **Iteração Determinística (`dpairs`):** A função global `pairs` é desabilitada (`nil`) pois a ordem de hash em Lua não é determinística. Use `dpairs(tbl)` para iterar chaves em ordem determinística ordenada (`ipairs` continua disponível para arrays 1-indexados).
 - **PRNG Determinístico:** `math.random([min, [max]])` é substituído por um PRNG LCG 64-bit determinístico inicializado por `--seed` (padrão `42`).
