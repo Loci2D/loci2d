@@ -33,6 +33,8 @@ fn print_help() {
     );
     println!("  --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)");
     println!("  --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)");
+    println!("  --access-token <CODE>        Require a room invite/access token on JoinIntent");
+    println!("  --generate-access-token      Generate and print a random room access token on startup");
     println!("  --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)");
     println!("  --verbose, -v                Shortcut for --log-level debug");
     println!("  --quiet, -q                  Shortcut for --log-level warn");
@@ -140,6 +142,8 @@ fn main() {
     let mut broadcast_addr: Option<String> = None;
     let mut custom_scripts_dir: Option<String> = None;
     let mut custom_script_path: Option<String> = None;
+    let mut access_token_opt: Option<String> = None;
+    let mut generate_access_token = false;
     let mut log_file_path: Option<String> = None;
 
     let mut i = 1;
@@ -206,6 +210,14 @@ fn main() {
             "--script-path" => {
                 custom_script_path = Some(next_arg(&args, i, "--script-path").to_string());
                 i += 2;
+            }
+            "--access-token" => {
+                access_token_opt = Some(next_arg(&args, i, "--access-token").to_string());
+                i += 2;
+            }
+            "--generate-access-token" => {
+                generate_access_token = true;
+                i += 1;
             }
             "--log-level" => {
                 let raw = next_arg(&args, i, "--log-level");
@@ -521,11 +533,26 @@ fn main() {
         "Server running; type 'stop' or 'quit' (or press Ctrl+C) to shut down cleanly"
     );
 
+    if generate_access_token && access_token_opt.is_none() {
+        access_token_opt = Some(Instance::generate_random_access_token());
+    }
+    if let Some(ref token) = access_token_opt {
+        log_info!(
+            "Auth",
+            "Room 1 protected by server-side access token: {}",
+            token
+        );
+    }
+
     let loop_socket = Arc::clone(&socket);
     let loop_payload = script_payload.clone();
+    let loop_access_token = access_token_opt.clone();
     let loop_thread = thread::spawn(move || {
         let mut instance = Instance::new(1, tick_rate, client_timeout_secs, seed);
         instance.set_grace_period_secs(grace_period_secs);
+        if let Some(token) = loop_access_token {
+            instance = instance.with_access_token(token);
+        }
         instance.logging_enabled = true;
         if !loop_payload.is_empty()
             && let Err(e) = instance.load_script(&loop_payload)

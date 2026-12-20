@@ -45,9 +45,11 @@ fn test_end_to_end_session_lifecycle() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Arthur".to_string(),
-            schema_version: 1, session_token: String::new() , client_capabilities: 0})),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -69,6 +71,8 @@ fn test_end_to_end_session_lifecycle() {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     buf.clear();
     move_packet.encode(&mut buf).unwrap();
@@ -87,6 +91,8 @@ fn test_end_to_end_session_lifecycle() {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     buf.clear();
     dc_packet.encode(&mut buf).unwrap();

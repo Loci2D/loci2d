@@ -1,10 +1,12 @@
 use crate::network::InboundClientPacket;
 use crate::network::packets::{
-    ServerPacket, encode_world_state_server_packet, server_packet,
+    MAX_UDP_DATAGRAM_BYTES, Pong, ServerPacket, encode_or_fragment_world_state_packets,
+    encode_world_state_server_packet, server_packet,
 };
 use crate::replay::{CsvTelemetryWriter, ReplayRecorder};
 use crate::world::instance::Instance;
 use prost::Message;
+use std::collections::BTreeMap;
 use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,15 +18,39 @@ use std::time::{Duration, Instant};
 fn send_obstacle_chunks(
     socket: &UdpSocket,
     tick_count: u64,
-    chunks: Vec<(std::net::SocketAddr, crate::network::packets::ObstacleSyncChunk)>,
+    room_id: u64,
+    chunks: Vec<(std::net::SocketAddr, u32, crate::network::packets::ObstacleSyncChunk)>,
     out_buf: &mut Vec<u8>,
 ) {
-    for (target_addr, chunk) in chunks {
+    for (target_addr, session_epoch, chunk) in chunks {
         out_buf.clear();
         let packet = ServerPacket {
             sequence_id: tick_count,
             ack_movement_sequence_id: 0,
+            room_id,
+            session_epoch,
             payload: Some(server_packet::Payload::ObstacleSync(chunk)),
+        };
+        if packet.encode(out_buf).is_ok() {
+            let _ = socket.send_to(out_buf, target_addr);
+        }
+    }
+}
+
+fn send_pongs(
+    socket: &UdpSocket,
+    room_id: u64,
+    pongs: Vec<(std::net::SocketAddr, u32, Pong)>,
+    out_buf: &mut Vec<u8>,
+) {
+    for (target_addr, session_epoch, pong) in pongs {
+        out_buf.clear();
+        let packet = ServerPacket {
+            sequence_id: pong.client_sequence_id,
+            ack_movement_sequence_id: 0,
+            room_id,
+            session_epoch,
+            payload: Some(server_packet::Payload::Pong(pong)),
         };
         if packet.encode(out_buf).is_ok() {
             let _ = socket.send_to(out_buf, target_addr);
@@ -115,11 +141,14 @@ impl GameLoop {
             accumulator = (accumulator + delta).min(max_accumulator);
 
             while accumulator >= tick_duration {
+                instance.set_active_tick(tick_count);
                 let mut tick_entries = Vec::new();
 
                 // 1. Drain the intent queue (non-blocking) for this fixed tick
                 while let Ok(pkt) = intent_rx.try_recv() {
-                    match instance.apply_intent_with_seq(pkt.addr, pkt.sequence_id, pkt.intent) {
+                    let pkt_addr = pkt.addr;
+                    let pkt_seq = pkt.sequence_id;
+                    match instance.apply_inbound_packet(pkt) {
                         crate::world::instance::ApplyIntentResult::Ok(Some(entry)) => {
                             if self.recorder.is_some() {
                                 tick_entries.push(entry);
@@ -135,21 +164,27 @@ impl GameLoop {
                             {
                                 tick_entries.push(entry);
                             }
+                            let (resp_room_id, resp_epoch) = instance
+                                .get_session(&pkt_addr)
+                                .map_or((0, 0), |s| (instance.id, s.session_epoch));
                             let response_packet = server_packet::Payload::Response(
                                 crate::network::packets::ServerResponse {
-                                    sequence_id: pkt.sequence_id,
+                                    sequence_id: pkt_seq,
                                     status: format!("rejected: {}", reason),
                                     session_token: String::new(),
-                                    room_id: 0,
+                                    room_id: resp_room_id,
+                                    session_epoch: resp_epoch,
                                 },
                             );
                             let packet = ServerPacket {
-                                sequence_id: pkt.sequence_id,
+                                sequence_id: pkt_seq,
                                 ack_movement_sequence_id: 0,
+                                room_id: resp_room_id,
+                                session_epoch: resp_epoch,
                                 payload: Some(response_packet),
                             };
                             let buf = packet.encode_to_vec();
-                            let _ = socket.send_to(&buf, pkt.addr);
+                            let _ = socket.send_to(&buf, pkt_addr);
                         }
                         crate::world::instance::ApplyIntentResult::FatalError(e) => {
                             crate::log_error!(
@@ -163,19 +198,32 @@ impl GameLoop {
                     }
                 }
 
-                for (target_addr, response) in instance.drain_pending_responses() {
+                for (target_addr, session_epoch, response) in instance.drain_pending_responses() {
                     let packet = ServerPacket {
                         sequence_id: response.sequence_id,
                         ack_movement_sequence_id: 0,
+                        room_id: instance.id,
+                        session_epoch,
                         payload: Some(server_packet::Payload::Response(response)),
                     };
                     let buf = packet.encode_to_vec();
                     let _ = socket.send_to(&buf, target_addr);
                 }
 
+                let pending_pongs = instance.drain_pending_pongs();
+                if !pending_pongs.is_empty() {
+                    send_pongs(&socket, instance.id, pending_pongs, &mut out_buf);
+                }
+
                 let pending_chunks = instance.drain_pending_obstacle_chunks();
                 if !pending_chunks.is_empty() {
-                    send_obstacle_chunks(&socket, tick_count, pending_chunks, &mut out_buf);
+                    send_obstacle_chunks(
+                        &socket,
+                        tick_count,
+                        instance.id,
+                        pending_chunks,
+                        &mut out_buf,
+                    );
                 }
 
                 if !self.running.load(Ordering::Relaxed) {
@@ -215,22 +263,25 @@ impl GameLoop {
                     );
                     self.running.store(false, Ordering::Relaxed);
                     // Attempt to broadcast disconnect
-                    out_buf.clear();
-                    let packet = ServerPacket {
-                        sequence_id: tick_count,
-                        ack_movement_sequence_id: 0,
-                        payload: Some(server_packet::Payload::Response(
-                            crate::network::packets::ServerResponse {
-                                sequence_id: tick_count,
-                                status: "Disconnect: Server Error".to_string(),
-                                session_token: String::new(),
-                                room_id: 0,
-                            },
-                        )),
-                    };
-                    if let Ok(()) = packet.encode(&mut out_buf) {
-                        for client_addr in instance.get_broadcast_addresses() {
-                            let _ = socket.send_to(&out_buf, client_addr);
+                    for target in instance.get_broadcast_targets() {
+                        out_buf.clear();
+                        let packet = ServerPacket {
+                            sequence_id: tick_count,
+                            ack_movement_sequence_id: 0,
+                            room_id: instance.id,
+                            session_epoch: target.session_epoch,
+                            payload: Some(server_packet::Payload::Response(
+                                crate::network::packets::ServerResponse {
+                                    sequence_id: tick_count,
+                                    status: "Disconnect: Server Error".to_string(),
+                                    session_token: String::new(),
+                                    room_id: instance.id,
+                                    session_epoch: target.session_epoch,
+                                },
+                            )),
+                        };
+                        if let Ok(()) = packet.encode(&mut out_buf) {
+                            let _ = socket.send_to(&out_buf, target.addr);
                         }
                     }
                     break;
@@ -267,43 +318,82 @@ impl GameLoop {
                 instance.queue_obstacle_sync_for_outdated_sessions();
                 let updated_chunks = instance.drain_pending_obstacle_chunks();
                 if !updated_chunks.is_empty() {
-                    send_obstacle_chunks(&socket, tick_count, updated_chunks, &mut out_buf);
+                    send_obstacle_chunks(
+                        &socket,
+                        tick_count,
+                        instance.id,
+                        updated_chunks,
+                        &mut out_buf,
+                    );
                 }
 
-                // 6. Encode WorldState once per variant and frame per-session ack_movement_sequence_id
+                // 6. Encode WorldState once per (include_obstacles, baseline_tick) variant and
+                // frame/fragment per session with room_id, session_epoch, and ack_movement_sequence_id
                 let targets = instance.get_broadcast_targets();
                 if targets.is_empty() {
                     instance.clear_tick_actions();
                 } else {
-                    let need_full = targets.iter().any(|t| !t.versioned_obstacles);
-                    let need_compact = targets.iter().any(|t| t.versioned_obstacles);
-                    let full_ws_bytes = if need_full {
-                        let ws = instance.create_snapshot(tick_count);
-                        Some(ws.encode_to_vec())
-                    } else {
-                        None
-                    };
-                    let compact_ws_bytes = if need_compact {
-                        let ws = instance.create_snapshot_without_obstacles(tick_count);
-                        Some(ws.encode_to_vec())
-                    } else {
-                        None
-                    };
+                    let mut encoded_variants: BTreeMap<(bool, u64), Vec<u8>> = BTreeMap::new();
+                    for target in &targets {
+                        let include_obstacles = !target.versioned_obstacles;
+                        let baseline = if target.delta_state
+                            && target.last_acked_snapshot_tick > 0
+                            && target.last_acked_snapshot_tick < tick_count
+                        {
+                            target.last_acked_snapshot_tick
+                        } else {
+                            0
+                        };
+                        encoded_variants
+                            .entry((include_obstacles, baseline))
+                            .or_insert_with(|| {
+                                let ws = instance.create_delta_snapshot(
+                                    tick_count,
+                                    baseline,
+                                    include_obstacles,
+                                );
+                                ws.encode_to_vec()
+                            });
+                    }
                     instance.clear_tick_actions();
 
                     for target in targets {
-                        let ws_bytes = if target.versioned_obstacles {
-                            compact_ws_bytes.as_deref().expect("compact snapshot encoded")
+                        let include_obstacles = !target.versioned_obstacles;
+                        let baseline = if target.delta_state
+                            && target.last_acked_snapshot_tick > 0
+                            && target.last_acked_snapshot_tick < tick_count
+                        {
+                            target.last_acked_snapshot_tick
                         } else {
-                            full_ws_bytes.as_deref().expect("full snapshot encoded")
+                            0
                         };
-                        encode_world_state_server_packet(
-                            tick_count,
-                            ws_bytes,
-                            target.ack_movement_sequence_id,
-                            &mut out_buf,
-                        );
-                        let _ = socket.send_to(&out_buf, target.addr);
+                        let ws_bytes = encoded_variants
+                            .get(&(include_obstacles, baseline))
+                            .expect("snapshot variant encoded");
+
+                        if target.delta_state {
+                            let datagrams = encode_or_fragment_world_state_packets(
+                                tick_count,
+                                ws_bytes,
+                                target.ack_movement_sequence_id,
+                                instance.id,
+                                target.session_epoch,
+                                MAX_UDP_DATAGRAM_BYTES,
+                            );
+                            for d in datagrams {
+                                let _ = socket.send_to(&d, target.addr);
+                            }
+                        } else {
+                            encode_world_state_server_packet(
+                                tick_count,
+                                ws_bytes,
+                                target.ack_movement_sequence_id,
+                                instance.id,
+                                target.session_epoch,
+                                &mut out_buf,
+                            );
+                            let _ = socket.send_to(&out_buf, target.addr);
+                        }
                     }
                 }
 

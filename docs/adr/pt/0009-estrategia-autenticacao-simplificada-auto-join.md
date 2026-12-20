@@ -109,3 +109,14 @@ A Fase 5 introduzirá autenticação e segurança completas:
 - **Sem trilha de auditoria**: Sem logging de qual usuário humano está por trás de qual conexão
 - **Assunção de modelo de confiança**: Requer ambiente de rede confiável (localhost/LAN privado)
 - **Bloqueador de produção**: Deve ser substituído antes de qualquer deploy público
+
+---
+
+## Emenda (2026-12-20): Playtests Efêmeros Controlados pela Internet (Fase 7)
+
+Para viabilizar a coleta empírica de telemetria WAN e replays `.loci` durante a Fase 7 (`v0.7`, ver [phase7-multi-room-and-wan-spec.md](../../roadmap-specs/phase7-multi-room-and-wan-spec.md) e [ADR-0022](0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md)) sem antecipar toda a infraestrutura de contas da Fase 8, esta ADR recebe uma emenda restrita exclusivamente a **playtests efêmeros por convite**, sob os seguintes controles obrigatórios:
+
+1. **Criação de Salas Apenas no Servidor:** As salas são alocadas exclusivamente pelo operador via CLI/configuração do servidor (ex.: `--access-token <CÓDIGO>` ou `--generate-access-token`); clientes não criam salas pela rede.
+2. **Código de Acesso Aleatório por Sala (`JoinIntent.access_token = 5`):** Quando configurado em uma `Instance`, o `JoinIntent` é validado em tempo constante **antes** de alocar qualquer entidade ou sessão (apenas retomadas válidas via `session_token` ativo/em grace period dispensam o código). Em modo localhost/LAN (sem token configurado), o auto-join existente permanece inalterado.
+3. **Limites Operacionais e de Borda (Fase 7 Passo 2):** Hosts acessíveis por IP público durante o playtest (VPS temporária ou máquina auto-hospedada com port-forwarding) devem aplicar limites rígidos de salas concorrentes e jogadores por sala, rate-limiting UDP por IP e dados estritamente efêmeros/não sensíveis, operando apenas na janela do playtest.
+4. **Bloqueador de Produção da Fase 8 Preservado:** Deploy público aberto em produção (contas persistentes, OAuth/JWT, criptografia DTLS/camada de aplicação e proteção anti-tamper) continua estritamente bloqueado até a **Fase 8**.

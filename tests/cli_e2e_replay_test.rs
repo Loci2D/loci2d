@@ -255,9 +255,12 @@ fn join_client(sock: &UdpSocket, server_addr: SocketAddr, name: &str) {
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     let payload = join_pkt.encode_to_vec();
 
@@ -313,6 +316,8 @@ fn run_two_client_session(server_addr: SocketAddr) {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_alice
         .send_to(&move_alice.encode_to_vec(), server_addr)
@@ -330,6 +335,8 @@ fn run_two_client_session(server_addr: SocketAddr) {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_bob
         .send_to(&move_bob.encode_to_vec(), server_addr)
@@ -348,6 +355,8 @@ fn run_two_client_session(server_addr: SocketAddr) {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_alice
         .send_to(&action_alice.encode_to_vec(), server_addr)
@@ -364,6 +373,8 @@ fn run_two_client_session(server_addr: SocketAddr) {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_bob
         .send_to(&dc_bob.encode_to_vec(), server_addr)

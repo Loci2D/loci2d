@@ -29,6 +29,7 @@ fn join_pkt(name: &str, token: &str) -> ClientIntent {
             schema_version: SCHEMA_VERSION,
             session_token: token.to_string(),
                 client_capabilities: 0,
+                access_token: String::new(),
         })),
     }
 }
@@ -728,6 +729,8 @@ fn test_udp_live_reordered_move_does_not_overwrite_stop() {
             timestamp: seq,
             intent: Some(intent),
             room_id: 0,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
         };
         client_sock
             .send_to(&pkt.encode_to_vec(), server_addr)
@@ -927,6 +930,8 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
             timestamp: 0,
             intent: Some(join_pkt(&format!("Player_{}", i + 1), "")),
             room_id: 0,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
         };
         sock.send_to(&pkt.encode_to_vec(), server_addr).unwrap();
 
@@ -1038,6 +1043,8 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                     timestamp: step,
                     intent: Some(move_pkt(dx, dy)),
                     room_id: 0,
+                    session_epoch: 0,
+                    ack_snapshot_tick: 0,
                 };
                 sock.send_to(&move_packet.encode_to_vec(), server_addr)
                     .unwrap();
@@ -1050,6 +1057,8 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                         timestamp: step,
                         intent: Some(move_pkt(-dx, -dy)),
                         room_id: 0,
+                        session_epoch: 0,
+                        ack_snapshot_tick: 0,
                     };
                     sock.send_to(&stale_packet.encode_to_vec(), server_addr)
                         .unwrap();
@@ -1064,6 +1073,8 @@ fn measure_30hz_6p_udp_tick_stability_and_replay() {
                         timestamp: step,
                         intent: Some(action_pkt(1, dx, dy)),
                         room_id: 0,
+                        session_epoch: 0,
+                        ack_snapshot_tick: 0,
                     };
                     sock.send_to(&action_packet.encode_to_vec(), server_addr)
                         .unwrap();

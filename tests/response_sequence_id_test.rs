@@ -93,9 +93,12 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_alice
         .send_to(&join_alice.encode_to_vec(), server_addr)
@@ -121,6 +124,8 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_alice
         .send_to(&move_pkt.encode_to_vec(), server_addr)
@@ -144,6 +149,8 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_alice
         .send_to(&nav_pkt.encode_to_vec(), server_addr)
@@ -165,6 +172,8 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_alice
         .send_to(&action_pkt.encode_to_vec(), server_addr)
@@ -186,9 +195,12 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_banned
         .send_to(&join_banned.encode_to_vec(), server_addr)
@@ -210,9 +222,12 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 schema_version: 999,
                 session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_old
         .send_to(&join_old.encode_to_vec(), server_addr)
@@ -234,9 +249,12 @@ fn test_udp_server_response_preserves_intent_sequence_id() {
                 schema_version: SCHEMA_VERSION,
                 session_token: alice_token,
                 client_capabilities: 0,
+                access_token: String::new(),
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock_resume
         .send_to(&resume_pkt.encode_to_vec(), server_addr)

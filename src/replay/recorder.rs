@@ -164,7 +164,7 @@ mod tests {
         let join_intent = ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Alice".to_string(),
-            schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
+            schema_version: 1, session_token: String::new(), client_capabilities: 0, access_token: String::new() })),
         };
         recorder.record_tick(
             1,

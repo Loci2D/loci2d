@@ -189,6 +189,7 @@ fn verify_doc_speed_boost(doc_rel_path: &str) {
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
             }),
         )
         .unwrap();
@@ -549,6 +550,7 @@ fn verify_doc_speed_boost(doc_rel_path: &str) {
                 schema_version: SCHEMA_VERSION,
                 session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
             }),
         )
         .unwrap();

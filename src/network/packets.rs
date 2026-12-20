@@ -8,23 +8,44 @@ include!(concat!(env!("OUT_DIR"), "/loci2d.rs"));
 /// compact `WorldState` snapshots without repeated `StaticObstacleState` entries (ADR-0022).
 pub const CAP_VERSIONED_OBSTACLES: u32 = 1 << 0;
 
-/// Safe Internet UDP datagram budget for `ObstacleSyncChunk` envelopes (ADR-0022).
-pub const MAX_OBSTACLE_SYNC_DATAGRAM_BYTES: usize = 1200;
+/// Capability bit on `JoinIntent.client_capabilities` opting the session into
+/// delta `WorldState` properties/globals and bounded `WorldStateFragment` delivery (ADR-0022).
+pub const CAP_DELTA_STATE: u32 = 1 << 1;
 
-/// Conservative upper bound covering `ServerPacket` outer fields (tag + `sequence_id` +
-/// `obstacle_sync` tag/len) and `ObstacleSyncChunk` scalar fields (`obstacles_version`,
-/// `chunk_index`, `chunk_count`).
-const OBSTACLE_CHUNK_FIXED_OVERHEAD: usize = 40;
+/// Safe Internet UDP datagram budget for `ObstacleSyncChunk` and `WorldStateFragment` envelopes (ADR-0022).
+pub const MAX_UDP_DATAGRAM_BYTES: usize = 1200;
 
-/// Frames pre-encoded `WorldState` bytes inside a `ServerPacket` envelope with a
-/// session-specific `ack_movement_sequence_id`, avoiding per-client `WorldState` re-encoding.
+/// Alias for `MAX_UDP_DATAGRAM_BYTES` used by obstacle chunking helpers.
+pub const MAX_OBSTACLE_SYNC_DATAGRAM_BYTES: usize = MAX_UDP_DATAGRAM_BYTES;
+
+/// Maximum number of `WorldStateFragment` packets allowed per tick to bound client reassembly memory.
+pub const MAX_WORLD_STATE_FRAGMENTS: u32 = 64;
+
+/// Conservative upper bound covering worst-case `ServerPacket` outer fields (tags 1, 5, 8, 9)
+/// and `ObstacleSyncChunk` scalar fields (`obstacles_version`, `chunk_index`, `chunk_count`).
+const OBSTACLE_CHUNK_FIXED_OVERHEAD: usize = 56;
+
+/// Conservative upper bound covering worst-case `ServerPacket` outer fields (tags 1, 4, 6, 8, 9)
+/// and `WorldStateFragment` scalar/bytes overhead (`tick`, `fragment_index`, `fragment_count`, `payload` tag/len).
+const WORLD_STATE_FRAGMENT_FIXED_OVERHEAD: usize = 72;
+
+/// Maximum encoded wire bytes (including field 4 tag + length prefix) allowed for a single
+/// `StaticObstacleState` entry inside `ObstacleSyncChunk` (ADR-0022 R7).
+pub const MAX_SINGLE_OBSTACLE_ENCODED_BYTES: usize =
+    MAX_OBSTACLE_SYNC_DATAGRAM_BYTES - OBSTACLE_CHUNK_FIXED_OVERHEAD;
+
+/// Frames pre-encoded `WorldState` bytes inside a `ServerPacket` envelope with
+/// session-specific `ack_movement_sequence_id`, `room_id`, and `session_epoch`,
+/// avoiding per-client `WorldState` re-encoding.
 pub fn encode_world_state_server_packet(
     sequence_id: u64,
     world_state_bytes: &[u8],
     ack_movement_sequence_id: u64,
+    room_id: u64,
+    session_epoch: u32,
     out_buf: &mut Vec<u8>,
 ) {
-    use prost::encoding::{WireType, encode_key, encode_varint, uint64};
+    use prost::encoding::{WireType, encode_key, encode_varint, uint32, uint64};
 
     out_buf.clear();
     if sequence_id != 0 {
@@ -36,26 +57,115 @@ pub fn encode_world_state_server_packet(
     if ack_movement_sequence_id != 0 {
         uint64::encode(4, &ack_movement_sequence_id, out_buf);
     }
+    if room_id != 0 {
+        uint64::encode(8, &room_id, out_buf);
+    }
+    if session_epoch != 0 {
+        uint32::encode(9, &session_epoch, out_buf);
+    }
+}
+
+/// Encodes pre-serialized `WorldState` bytes into a single `ServerPacket` if it fits within
+/// `max_datagram_bytes`, or splits them into bounded `WorldStateFragment` datagrams for atomic
+/// reassembly on the client (ADR-0022 R1).
+pub fn encode_or_fragment_world_state_packets(
+    tick: u64,
+    world_state_bytes: &[u8],
+    ack_movement_sequence_id: u64,
+    room_id: u64,
+    session_epoch: u32,
+    max_datagram_bytes: usize,
+) -> Vec<Vec<u8>> {
+    use prost::Message;
+
+    let mut single = Vec::with_capacity(world_state_bytes.len() + 32);
+    encode_world_state_server_packet(
+        tick,
+        world_state_bytes,
+        ack_movement_sequence_id,
+        room_id,
+        session_epoch,
+        &mut single,
+    );
+    if single.len() <= max_datagram_bytes {
+        return vec![single];
+    }
+
+    let max_chunk_bytes = max_datagram_bytes
+        .saturating_sub(WORLD_STATE_FRAGMENT_FIXED_OVERHEAD)
+        .max(1);
+    let slices: Vec<&[u8]> = if world_state_bytes.is_empty() {
+        vec![&[]]
+    } else {
+        world_state_bytes.chunks(max_chunk_bytes).collect()
+    };
+    let fragment_count = slices.len() as u32;
+
+    slices
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slice)| {
+            let pkt = ServerPacket {
+                sequence_id: tick,
+                ack_movement_sequence_id,
+                room_id,
+                session_epoch,
+                payload: Some(server_packet::Payload::WorldStateFragment(
+                    WorldStateFragment {
+                        tick,
+                        fragment_index: idx as u32,
+                        fragment_count,
+                        payload: slice.to_vec(),
+                    },
+                )),
+            };
+            pkt.encode_to_vec()
+        })
+        .collect()
+}
+
+/// Returns the encoded wire size (including field 4 tag + length prefix) of a `StaticObstacleState`
+/// entry inside an `ObstacleSyncChunk`.
+pub fn encoded_obstacle_entry_len(obs: &StaticObstacleState) -> usize {
+    prost::encoding::message::encoded_len(4, obs)
+}
+
+/// Validates that an individual `StaticObstacleState` fits within the UDP chunk payload budget
+/// (`max_datagram_bytes - OBSTACLE_CHUNK_FIXED_OVERHEAD`), preventing silent truncation or MTU
+/// overflow (ADR-0022 R7).
+pub fn validate_single_obstacle_budget(
+    obs: &StaticObstacleState,
+    max_datagram_bytes: usize,
+) -> Result<usize, String> {
+    let entry_len = encoded_obstacle_entry_len(obs);
+    let max_payload = max_datagram_bytes.saturating_sub(OBSTACLE_CHUNK_FIXED_OVERHEAD);
+    if entry_len > max_payload {
+        return Err(format!(
+            "Static obstacle {} ('{}') encoded size {} bytes exceeds single-datagram payload budget {} bytes (max datagram {} bytes)",
+            obs.id, obs.blueprint, entry_len, max_payload, max_datagram_bytes
+        ));
+    }
+    Ok(entry_len)
 }
 
 /// Greedily partitions `obstacles` into deterministic `ObstacleSyncChunk` packets whose
-/// encoded `ServerPacket` envelopes stay within `max_datagram_bytes` (with a solo-item
-/// fallback if a single obstacle itself exceeds the budget).
+/// encoded `ServerPacket` envelopes stay within `max_datagram_bytes`.
 ///
-/// An empty `obstacles` slice produces a single explicit clear chunk
-/// (`chunk_index = 0`, `chunk_count = 1`, `obstacles = []`).
+/// Rejects any individual obstacle that exceeds `max_datagram_bytes - OBSTACLE_CHUNK_FIXED_OVERHEAD`
+/// instead of emitting an oversized datagram. An empty `obstacles` slice produces a single
+/// explicit clear chunk (`chunk_index = 0`, `chunk_count = 1`, `obstacles = []`).
 pub fn chunk_static_obstacles(
     obstacles_version: u32,
     obstacles: Vec<StaticObstacleState>,
     max_datagram_bytes: usize,
-) -> Vec<ObstacleSyncChunk> {
+) -> Result<Vec<ObstacleSyncChunk>, String> {
     if obstacles.is_empty() {
-        return vec![ObstacleSyncChunk {
+        return Ok(vec![ObstacleSyncChunk {
             obstacles_version,
             chunk_index: 0,
             chunk_count: 1,
             obstacles: Vec::new(),
-        }];
+        }]);
     }
 
     let max_payload = max_datagram_bytes.saturating_sub(OBSTACLE_CHUNK_FIXED_OVERHEAD);
@@ -64,7 +174,7 @@ pub fn chunk_static_obstacles(
     let mut current_bytes: usize = 0;
 
     for obs in obstacles {
-        let item_len = prost::encoding::message::encoded_len(4, &obs);
+        let item_len = validate_single_obstacle_budget(&obs, max_datagram_bytes)?;
         if !current.is_empty() && current_bytes + item_len > max_payload {
             groups.push(current);
             current = Vec::new();
@@ -78,7 +188,7 @@ pub fn chunk_static_obstacles(
     }
 
     let chunk_count = groups.len() as u32;
-    groups
+    Ok(groups
         .into_iter()
         .enumerate()
         .map(|(idx, obstacles)| ObstacleSyncChunk {
@@ -87,7 +197,24 @@ pub fn chunk_static_obstacles(
             chunk_count,
             obstacles,
         })
-        .collect()
+        .collect())
+}
+
+/// Compares two non-zero `obstacles_version` values with wrap-around support (`u32::MAX -> 1`).
+/// `0` is treated as "unversioned / initial".
+pub fn is_u32_version_newer(candidate: u32, current: u32) -> bool {
+    if candidate == 0 || candidate == current {
+        return false;
+    }
+    if current == 0 {
+        return true;
+    }
+    // Map 1..=u32::MAX onto 0..=(u32::MAX - 1) modular ring of size M = 2^32 - 1.
+    const RING_SIZE: u64 = u32::MAX as u64;
+    let a = (candidate - 1) as u64;
+    let b = (current - 1) as u64;
+    let diff = (a + RING_SIZE - b) % RING_SIZE;
+    diff > 0 && diff < (RING_SIZE / 2)
 }
 
 #[cfg(test)]
@@ -109,6 +236,8 @@ mod tests {
                 })),
             }),
             room_id: 0,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
         };
 
         let mut buf = Vec::new();
@@ -141,10 +270,13 @@ mod tests {
                     player_name: "Alice".to_string(),
                     schema_version: 1,
                     session_token: "tok_abc123".to_string(),
-                    client_capabilities: CAP_VERSIONED_OBSTACLES,
+                    client_capabilities: CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE,
+                    access_token: "room_secret".to_string(),
                 })),
             }),
             room_id: 7,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
         };
         let mut buf = Vec::new();
         join_packet.encode(&mut buf).unwrap();
@@ -156,7 +288,8 @@ mod tests {
             }) => {
                 assert_eq!(j.player_name, "Alice");
                 assert_eq!(j.session_token, "tok_abc123");
-                assert_eq!(j.client_capabilities, CAP_VERSIONED_OBSTACLES);
+                assert_eq!(j.client_capabilities, CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE);
+                assert_eq!(j.access_token, "room_secret");
             }
             _ => panic!("Expected Join intent"),
         }
@@ -168,17 +301,23 @@ mod tests {
                 status: "joined".to_string(),
                 session_token: "tok_abc123".to_string(),
                 room_id: 7,
+                session_epoch: 3,
             })),
             ack_movement_sequence_id: 0,
+            room_id: 7,
+            session_epoch: 3,
         };
         let mut resp_buf = Vec::new();
         resp_pkt.encode(&mut resp_buf).unwrap();
         let decoded_resp = ServerPacket::decode(&resp_buf[..]).unwrap();
+        assert_eq!(decoded_resp.room_id, 7);
+        assert_eq!(decoded_resp.session_epoch, 3);
         match decoded_resp.payload {
             Some(server_packet::Payload::Response(r)) => {
                 assert_eq!(r.status, "joined");
                 assert_eq!(r.session_token, "tok_abc123");
                 assert_eq!(r.room_id, 7);
+                assert_eq!(r.session_epoch, 3);
             }
             _ => panic!("Expected ServerResponse payload"),
         }
@@ -193,6 +332,8 @@ mod tests {
                 })),
             }),
             room_id: 0,
+            session_epoch: 3,
+            ack_snapshot_tick: 10,
         };
         let mut dc_buf = Vec::new();
         dc_packet.encode(&mut dc_buf).unwrap();
@@ -212,6 +353,8 @@ mod tests {
         let server_packet = ServerPacket {
             sequence_id: 100,
             ack_movement_sequence_id: 17,
+            room_id: 1,
+            session_epoch: 1,
             payload: Some(server_packet::Payload::WorldState(WorldState {
                 tick: 100,
                 timestamp: 1723140000000,
@@ -259,6 +402,8 @@ mod tests {
                 match_state: MatchLifecycleState::MatchRunning as i32,
                 match_winner: String::new(),
                 obstacles_version: 3,
+                is_delta: false,
+                baseline_tick: 0,
                 obstacles: vec![StaticObstacleState {
                     id: 10,
                     blueprint: "wall".to_string(),
@@ -351,6 +496,8 @@ mod tests {
                 radius_bits: 98304,
             }],
             obstacles_version: 5,
+            is_delta: true,
+            baseline_tick: 40,
             ..Default::default()
         };
 
@@ -360,19 +507,32 @@ mod tests {
             let ws_bytes = ws.encode_to_vec();
             for seq in [0u64, 42u64] {
                 for ack in [0u64, 99u64] {
-                    encode_world_state_server_packet(seq, &ws_bytes, ack, &mut fast_buf);
-                    let expected = ServerPacket {
-                        sequence_id: seq,
-                        ack_movement_sequence_id: ack,
-                        payload: Some(server_packet::Payload::WorldState(ws.clone())),
-                    };
-                    expected_buf.clear();
-                    expected.encode(&mut expected_buf).unwrap();
-                    assert_eq!(
-                        fast_buf, expected_buf,
-                        "mismatch for seq={}, ack={}, ws_len={}",
-                        seq, ack, ws_bytes.len()
-                    );
+                    for room_id in [0u64, 7u64, u64::MAX] {
+                        for epoch in [0u32, 5u32, u32::MAX] {
+                            encode_world_state_server_packet(
+                                seq,
+                                &ws_bytes,
+                                ack,
+                                room_id,
+                                epoch,
+                                &mut fast_buf,
+                            );
+                            let expected = ServerPacket {
+                                sequence_id: seq,
+                                ack_movement_sequence_id: ack,
+                                room_id,
+                                session_epoch: epoch,
+                                payload: Some(server_packet::Payload::WorldState(ws.clone())),
+                            };
+                            expected_buf.clear();
+                            expected.encode(&mut expected_buf).unwrap();
+                            assert_eq!(
+                                fast_buf, expected_buf,
+                                "mismatch for seq={}, ack={}, room_id={}, epoch={}, ws_len={}",
+                                seq, ack, room_id, epoch, ws_bytes.len()
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -382,7 +542,7 @@ mod tests {
     fn test_chunk_static_obstacles_empty_single_and_multi_chunk_budget() {
         // 1. Empty list emits single explicit clear chunk
         let empty_chunks =
-            chunk_static_obstacles(4, Vec::new(), MAX_OBSTACLE_SYNC_DATAGRAM_BYTES);
+            chunk_static_obstacles(4, Vec::new(), MAX_OBSTACLE_SYNC_DATAGRAM_BYTES).unwrap();
         assert_eq!(empty_chunks.len(), 1);
         assert_eq!(empty_chunks[0].obstacles_version, 4);
         assert_eq!(empty_chunks[0].chunk_index, 0);
@@ -415,13 +575,14 @@ mod tests {
             ],
         };
         let single_chunks =
-            chunk_static_obstacles(1, vec![sample(1)], MAX_OBSTACLE_SYNC_DATAGRAM_BYTES);
+            chunk_static_obstacles(1, vec![sample(1)], MAX_OBSTACLE_SYNC_DATAGRAM_BYTES).unwrap();
         assert_eq!(single_chunks.len(), 1);
         assert_eq!(single_chunks[0].obstacles.len(), 1);
 
         // 3. 40 obstacles split deterministically and stay <= MAX_OBSTACLE_SYNC_DATAGRAM_BYTES
+        // even with worst-case u64::MAX / u32::MAX envelope fields.
         let many: Vec<_> = (1..=40).map(sample).collect();
-        let chunks = chunk_static_obstacles(9, many, MAX_OBSTACLE_SYNC_DATAGRAM_BYTES);
+        let chunks = chunk_static_obstacles(9, many, MAX_OBSTACLE_SYNC_DATAGRAM_BYTES).unwrap();
         assert!(chunks.len() > 1);
         let mut total = 0usize;
         for (i, chunk) in chunks.iter().enumerate() {
@@ -433,6 +594,8 @@ mod tests {
             let pkt = ServerPacket {
                 sequence_id: u64::MAX,
                 ack_movement_sequence_id: 0,
+                room_id: u64::MAX,
+                session_epoch: u32::MAX,
                 payload: Some(server_packet::Payload::ObstacleSync(chunk.clone())),
             };
             assert!(
@@ -444,5 +607,94 @@ mod tests {
             );
         }
         assert_eq!(total, 40);
+
+        // 4. Oversized individual obstacle (e.g. 1,300-byte property) is explicitly rejected (R7)
+        let mut oversized = sample(99);
+        oversized.properties.push(Property {
+            key: "description".to_string(),
+            value: "x".repeat(1300),
+        });
+        assert!(validate_single_obstacle_budget(&oversized, MAX_OBSTACLE_SYNC_DATAGRAM_BYTES).is_err());
+        assert!(chunk_static_obstacles(10, vec![oversized], MAX_OBSTACLE_SYNC_DATAGRAM_BYTES).is_err());
+    }
+
+    #[test]
+    fn test_world_state_fragment_budget_and_reassembly() {
+        let mut ws = WorldState {
+            tick: 777,
+            timestamp: 25_000,
+            obstacles_version: 2,
+            ..Default::default()
+        };
+        for id in 1..=6 {
+            ws.entities.push(EntityState {
+                id,
+                name: format!("Player_{}", id),
+                position: Some(Vector2 {
+                    x_bits: (id as i32) * 65536,
+                    y_bits: -(id as i32) * 65536,
+                }),
+                velocity: Some(Vector2 { x_bits: 0, y_bits: 0 }),
+                entity_type: EntityType::Player as i32,
+                properties: (0..44)
+                    .map(|p| Property {
+                        key: format!("prop_{:02}", p),
+                        value: format!("value_{}_{}", id, p),
+                    })
+                    .collect(),
+                radius_bits: 131072,
+            });
+        }
+        let ws_bytes = ws.encode_to_vec();
+        assert!(ws_bytes.len() > MAX_UDP_DATAGRAM_BYTES);
+
+        let datagrams = encode_or_fragment_world_state_packets(
+            ws.tick,
+            &ws_bytes,
+            u64::MAX,
+            u64::MAX,
+            u32::MAX,
+            MAX_UDP_DATAGRAM_BYTES,
+        );
+        assert!(datagrams.len() > 1);
+        let mut reassembled = Vec::new();
+        for (idx, d) in datagrams.iter().enumerate() {
+            assert!(
+                d.len() <= MAX_UDP_DATAGRAM_BYTES,
+                "fragment {} size {} exceeds {}",
+                idx,
+                d.len(),
+                MAX_UDP_DATAGRAM_BYTES
+            );
+            let pkt = ServerPacket::decode(&d[..]).unwrap();
+            assert_eq!(pkt.room_id, u64::MAX);
+            assert_eq!(pkt.session_epoch, u32::MAX);
+            assert_eq!(pkt.ack_movement_sequence_id, u64::MAX);
+            match pkt.payload {
+                Some(server_packet::Payload::WorldStateFragment(frag)) => {
+                    assert_eq!(frag.tick, ws.tick);
+                    assert_eq!(frag.fragment_index, idx as u32);
+                    assert_eq!(frag.fragment_count, datagrams.len() as u32);
+                    reassembled.extend_from_slice(&frag.payload);
+                }
+                other => panic!("expected WorldStateFragment, got {:?}", other),
+            }
+        }
+        assert_eq!(reassembled, ws_bytes);
+        let decoded = WorldState::decode(&reassembled[..]).unwrap();
+        assert_eq!(decoded.entities.len(), 6);
+        assert_eq!(decoded.entities[0].properties.len(), 44);
+    }
+
+    #[test]
+    fn test_u32_version_wraparound_comparison() {
+        assert!(is_u32_version_newer(1, 0));
+        assert!(!is_u32_version_newer(0, 1));
+        assert!(is_u32_version_newer(5, 4));
+        assert!(!is_u32_version_newer(3, 4));
+        assert!(!is_u32_version_newer(4, 4));
+        assert!(is_u32_version_newer(1, u32::MAX));
+        assert!(is_u32_version_newer(2, u32::MAX));
+        assert!(!is_u32_version_newer(u32::MAX, 1));
     }
 }

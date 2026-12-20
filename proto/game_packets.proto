@@ -13,7 +13,8 @@ message JoinIntent {
   string player_name = 1;
   uint32 schema_version = 2;
   string session_token = 3;
-  uint32 client_capabilities = 4; // Bitmask (bit 0: CAP_VERSIONED_OBSTACLES)
+  uint32 client_capabilities = 4; // Bitmask (bit 0: CAP_VERSIONED_OBSTACLES, bit 1: CAP_DELTA_STATE)
+  string access_token = 5; // Phase 7 (ADR-0009/0022): Optional per-room invite code for controlled playtests
 }
 
 message DisconnectIntent {
@@ -61,6 +62,8 @@ message GamePacket {
   uint64 timestamp = 2;
   ClientIntent intent = 3;
   uint64 room_id = 4; // Phase 7 (ADR-0022): 0 = default/lobby room
+  uint32 session_epoch = 5; // Phase 7 (ADR-0022): Confirmed connection epoch (0 = pre-join / legacy)
+  uint64 ack_snapshot_tick = 6; // Phase 7 (ADR-0022): Highest applied snapshot tick (0 = request keyframe)
 }
 
 // ==========================================
@@ -123,7 +126,7 @@ message StaticObstacleState {
   repeated Property properties = 10;
 }
 
-// Full Authoritative World Snapshot
+// Full or Delta Authoritative World Snapshot
 message WorldState {
   uint64 tick = 1;
   uint64 timestamp = 2;
@@ -134,6 +137,8 @@ message WorldState {
   string match_winner = 7;
   repeated StaticObstacleState obstacles = 8;
   uint32 obstacles_version = 9; // Phase 7 (ADR-0022): current static geometry version
+  bool is_delta = 10; // Phase 7 (ADR-0022): false = full keyframe, true = delta properties/globals
+  uint64 baseline_tick = 11; // Phase 7 (ADR-0022): delta baseline tick when is_delta = true
 }
 
 // Phase 7 (ADR-0022): Bounded UDP chunk carrying static obstacles
@@ -144,12 +149,28 @@ message ObstacleSyncChunk {
   repeated StaticObstacleState obstacles = 4;
 }
 
+// Phase 7 (ADR-0022): Bounded UDP fragment of a serialized WorldState for atomic reassembly
+message WorldStateFragment {
+  uint64 tick = 1;
+  uint32 fragment_index = 2;
+  uint32 fragment_count = 3;
+  bytes payload = 4;
+}
+
+// Phase 7 (ADR-0022): Explicit RTT correlation response for PingIntent
+message Pong {
+  uint64 client_sequence_id = 1;
+  uint64 client_timestamp = 2;
+  uint64 server_tick = 3;
+}
+
 // Direct Acknowledgment / Server Response
 message ServerResponse {
   uint64 sequence_id = 1;
   string status = 2;
   string session_token = 3;
   uint64 room_id = 4; // Phase 7 (ADR-0022): resolved room/instance ID on join/resume
+  uint32 session_epoch = 5; // Phase 7 (ADR-0022): assigned connection epoch on join/resume
 }
 
 // Top-level Outbound Server Packet Envelope
@@ -159,7 +180,11 @@ message ServerPacket {
     WorldState world_state = 2;
     ServerResponse response = 3;
     ObstacleSyncChunk obstacle_sync = 5;
+    WorldStateFragment world_state_fragment = 6;
+    Pong pong = 7;
   }
   uint64 ack_movement_sequence_id = 4; // Phase 7 (ADR-0022): movement-specific ACK on WorldState
+  uint64 room_id = 8; // Phase 7 (ADR-0022): originating room/instance ID
+  uint32 session_epoch = 9; // Phase 7 (ADR-0022): target connection epoch
 }
 

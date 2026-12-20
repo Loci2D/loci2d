@@ -5,12 +5,16 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 /// Inbound client intent paired with its originating UDP `GamePacket.sequence_id`,
-/// `room_id`, and sender address for authoritative routing and response correlation (Issue #15, ADR-0022).
+/// `timestamp`, `room_id`, `session_epoch`, `ack_snapshot_tick`, and sender address for
+/// authoritative routing, epoch isolation, and response correlation (Issue #15, ADR-0022).
 #[derive(Debug, Clone)]
 pub struct InboundClientPacket {
     pub addr: SocketAddr,
     pub sequence_id: u64,
+    pub timestamp: u64,
     pub room_id: u64,
+    pub session_epoch: u32,
+    pub ack_snapshot_tick: u64,
     pub intent: ClientIntent,
 }
 
@@ -30,7 +34,10 @@ pub fn run_server(socket: Arc<UdpSocket>, intent_tx: mpsc::Sender<InboundClientP
                             let _ = intent_tx.send(InboundClientPacket {
                                 addr: src_addr,
                                 sequence_id: packet.sequence_id,
+                                timestamp: packet.timestamp,
                                 room_id: packet.room_id,
+                                session_epoch: packet.session_epoch,
+                                ack_snapshot_tick: packet.ack_snapshot_tick,
                                 intent,
                             });
                         }

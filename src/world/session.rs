@@ -35,6 +35,10 @@ pub struct ClientSession {
     /// Last `Instance::obstacles_version` pushed to this session when
     /// `CAP_VERSIONED_OBSTACLES` is enabled.
     pub last_pushed_obstacles_version: u32,
+    /// Non-zero connection epoch assigned to this active socket binding (ADR-0022 R2).
+    pub session_epoch: u32,
+    /// Highest snapshot tick acknowledged by this session in the current `session_epoch` (ADR-0022 R1).
+    pub last_acked_snapshot_tick: u64,
 }
 
 impl ClientSession {
@@ -44,6 +48,7 @@ impl ClientSession {
         entity_id: u64,
         player_name: String,
         session_token: String,
+        session_epoch: u32,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -58,11 +63,17 @@ impl ClientSession {
             last_movement_sequence_id: None,
             client_capabilities: 0,
             last_pushed_obstacles_version: 0,
+            session_epoch,
+            last_acked_snapshot_tick: 0,
         }
     }
 
     pub fn supports_versioned_obstacles(&self) -> bool {
         (self.client_capabilities & crate::network::CAP_VERSIONED_OBSTACLES) != 0
+    }
+
+    pub fn supports_delta_state(&self) -> bool {
+        (self.client_capabilities & crate::network::CAP_DELTA_STATE) != 0
     }
 
     /// Update the heartbeat timestamp when any valid packet is received.

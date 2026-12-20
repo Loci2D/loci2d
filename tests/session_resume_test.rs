@@ -111,9 +111,12 @@ fn test_session_resume_across_new_udp_socket_and_grace_period() {
                 schema_version: 1,
                 session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock1
         .send_to(&join_pkt.encode_to_vec(), server_addr)
@@ -135,6 +138,8 @@ fn test_session_resume_across_new_udp_socket_and_grace_period() {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock1
         .send_to(&action_pkt.encode_to_vec(), server_addr)
@@ -152,6 +157,8 @@ fn test_session_resume_across_new_udp_socket_and_grace_period() {
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock1
         .send_to(&move_pkt.encode_to_vec(), server_addr)
@@ -173,9 +180,12 @@ fn test_session_resume_across_new_udp_socket_and_grace_period() {
                 schema_version: 1,
                 session_token: token.clone(),
                 client_capabilities: 0,
+                access_token: String::new(),
             })),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     sock2
         .send_to(&resume_pkt.encode_to_vec(), server_addr)
@@ -320,6 +330,7 @@ fn test_explicit_disconnect_invalidates_session_token() {
             schema_version: 1,
             session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
         })),
     };
     instance.apply_intent(addr1, join_pkt);

@@ -60,6 +60,7 @@ fn test_1000_tick_multi_player_replay_determinism() {
                         schema_version: 1,
                         session_token: String::new(),
                         client_capabilities: 0,
+                        access_token: String::new(),
                     })),
                 }),
             });
@@ -170,7 +171,7 @@ fn test_rejoin_entity_state_preservation_determinism() {
             intent: Some(ClientIntent {
                 intent: Some(client_intent::Intent::Join(JoinIntent {
                     player_name: "Alice".to_string(),
-                schema_version: 1, session_token: String::new() , client_capabilities: 0})),
+                schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             }),
         }],
     );
@@ -208,7 +209,7 @@ fn test_rejoin_entity_state_preservation_determinism() {
             intent: Some(ClientIntent {
                 intent: Some(client_intent::Intent::Join(JoinIntent {
                     player_name: "Alice_Updated".to_string(),
-                schema_version: 1, session_token: String::new() , client_capabilities: 0})),
+                schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             }),
         }],
     );
@@ -274,9 +275,11 @@ fn test_inactivity_timeout_disconnect_synchronization() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "TimeoutPlayer".to_string(),
-            schema_version: 1, session_token: String::new() , client_capabilities: 0})),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
         room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -311,7 +314,7 @@ fn test_desync_diagnostic_report_on_tampered_frame() {
             intent: Some(ClientIntent {
                 intent: Some(client_intent::Intent::Join(JoinIntent {
                     player_name: "Alice".to_string(),
-                schema_version: 1, session_token: String::new() , client_capabilities: 0})),
+                schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             }),
         }],
     );
@@ -393,7 +396,7 @@ fn test_click_to_move_replay_determinism() {
             intent: Some(ClientIntent {
                 intent: Some(client_intent::Intent::Join(JoinIntent {
                     player_name: name,
-                schema_version: 1, session_token: String::new() , client_capabilities: 0})),
+                schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             }),
         });
     }
@@ -539,7 +542,7 @@ fn test_static_obstacles_and_crates_replay_determinism() {
                 intent: Some(client_intent::Intent::Join(JoinIntent {
                     player_name: "Hero".to_string(),
                     schema_version: 1, session_token: String::new(), client_capabilities: 0
-                })),
+                , access_token: String::new()})),
             };
             if let loci2d::world::instance::ApplyIntentResult::Ok(Some(entry)) =
                 author_instance.apply_intent(addr, join)
@@ -666,6 +669,7 @@ fn test_projectiles_ccd_and_ricochet_replay_determinism() {
                     schema_version: 1,
                     session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
                 })),
             };
             if let loci2d::world::instance::ApplyIntentResult::Ok(Some(entry)) =
@@ -789,6 +793,7 @@ fn test_runtime_collider_radius_replay_determinism() {
                     schema_version: 1,
                     session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
                 })),
             };
             if let loci2d::world::instance::ApplyIntentResult::Ok(Some(entry)) =
@@ -966,6 +971,8 @@ fn test_rejected_lua_intents_preserve_replay_determinism() {
                 intent: Some(intent),
             }),
             room_id: 0,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
         };
         let mut buf = Vec::new();
         pkt.encode(&mut buf).unwrap();
@@ -980,6 +987,7 @@ fn test_rejected_lua_intents_preserve_replay_determinism() {
             schema_version: 1,
             session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
         }),
     );
     thread::sleep(Duration::from_millis(50));
@@ -1087,6 +1095,7 @@ fn test_same_tick_intents_and_timeout_merge_determinism() {
                     schema_version: 1,
                     session_token: String::new(),
                 client_capabilities: 0,
+                access_token: String::new(),
                 })),
             }),
         }],

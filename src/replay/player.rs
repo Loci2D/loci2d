@@ -432,6 +432,8 @@ impl ReplayPlayer {
                 let packet = ServerPacket {
                     sequence_id: tick_count,
                     ack_movement_sequence_id: 0,
+                    room_id: 0,
+                    session_epoch: 0,
                     payload: Some(server_packet::Payload::WorldState(world_state)),
                 };
 
@@ -455,6 +457,8 @@ impl ReplayPlayer {
         let terminal_packet = ServerPacket {
             sequence_id: tick_count,
             ack_movement_sequence_id: 0,
+            room_id: 0,
+            session_epoch: 0,
             payload: Some(server_packet::Payload::WorldState(terminal_state)),
         };
         out_buf.clear();
@@ -519,7 +523,7 @@ mod tests {
                 intent: Some(ClientIntent {
                     intent: Some(client_intent::Intent::Join(JoinIntent {
                         player_name: "Alice".to_string(),
-                    schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
+                    schema_version: 1, session_token: String::new(), client_capabilities: 0, access_token: String::new() })),
                 }),
             }],
         );
@@ -571,7 +575,7 @@ mod tests {
                 intent: Some(ClientIntent {
                     intent: Some(client_intent::Intent::Join(JoinIntent {
                         player_name: "Bob".to_string(),
-                    schema_version: 1, session_token: String::new(), client_capabilities: 0 })),
+                    schema_version: 1, session_token: String::new(), client_capabilities: 0, access_token: String::new() })),
                 }),
             }],
         );
