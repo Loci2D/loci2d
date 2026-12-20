@@ -32,7 +32,7 @@ Frozen and formalized in **[ADR-0022](../adr/en/0022-v07-unified-protocol-multi-
 - `JoinIntent.access_token = 5` (`string`): optional per-room invite code for controlled Internet playtests ([ADR-0009 2026-12-20 Amendment](../adr/en/0009-simplified-authentication-and-auto-join-strategy.md)), validated in constant time before allocating any entity or session.
 
 ### 2.2 Shared-Port Room Demultiplexing, Session Epoch Isolation & Credential Hygiene
-- `GamePacket`: `room_id = 4` (`0` = default/lobby alias), `session_epoch = 5` (`0` pre-join/legacy), `ack_snapshot_tick = 6` (`0` requests full keyframe), `request_keyframe = 7` (`true` resets `last_acked_snapshot_tick = 0` and advances `keyframe_floor_tick` so delayed pre-reset ACKs cannot re-establish stale delta baselines).
+- `GamePacket`: `room_id = 4` (`0` = default/lobby alias), `session_epoch = 5` (`0` pre-join/legacy), `ack_snapshot_tick = 6` (highest applied snapshot tick in the current `session_epoch`; `0` indicates no valid confirmation and alone preserves an already-established server baseline — while the server baseline is `0`, it emits full keyframes), `request_keyframe = 7` (`true` explicitly resets an established baseline to `0` and advances `keyframe_floor_tick` so delayed pre-reset ACKs cannot re-establish stale delta baselines).
 - `ServerResponse`: `room_id = 4`, `session_epoch = 5` echoed on `"joined"` and `"resumed"` responses.
 - `ServerPacket`: `room_id = 8`, `session_epoch = 9` on every outbound envelope (`WorldState`, `WorldStateFragment`, `ServerResponse`, `ObstacleSyncChunk`, `Pong`).
 - **Isolation & Hygiene Rules:**

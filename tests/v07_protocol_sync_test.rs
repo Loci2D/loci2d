@@ -1338,6 +1338,19 @@ fn test_p13_explicit_request_keyframe_resets_baseline_and_ignores_delayed_acks()
         instance.tick(t).unwrap();
     }
 
+    // Movement intent sets ack_movement_sequence_id = 10; subsequent PingIntent ACKs must preserve it
+    instance.apply_inbound_packet(InboundClientPacket {
+        addr,
+        sequence_id: 10,
+        timestamp: 0,
+        room_id: 1,
+        session_epoch: epoch,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
+        received_at: Instant::now(),
+        intent: move_intent(1.0, 0.0),
+    });
+
     // ACK 4 fixes baseline at 4
     instance.apply_inbound_packet(InboundClientPacket {
         addr,
@@ -1353,6 +1366,31 @@ fn test_p13_explicit_request_keyframe_resets_baseline_and_ignores_delayed_acks()
     assert_eq!(
         instance.get_session(&addr).unwrap().last_acked_snapshot_tick,
         4
+    );
+    assert_eq!(
+        instance.get_session(&addr).unwrap().last_movement_sequence_id,
+        Some(10)
+    );
+
+    // ACK 0 WITHOUT request_keyframe=true MUST preserve established baseline 4 and movement ACK 10
+    instance.apply_inbound_packet(InboundClientPacket {
+        addr,
+        sequence_id: 20,
+        timestamp: 0,
+        room_id: 1,
+        session_epoch: epoch,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
+        received_at: Instant::now(),
+        intent: ping_intent(),
+    });
+    assert_eq!(
+        instance.get_session(&addr).unwrap().last_acked_snapshot_tick,
+        4
+    );
+    assert_eq!(
+        instance.get_session(&addr).unwrap().last_movement_sequence_id,
+        Some(10)
     );
 
     // Explicit request_keyframe=true resets baseline to 0 and sets keyframe_floor_tick = 7
@@ -1370,6 +1408,10 @@ fn test_p13_explicit_request_keyframe_resets_baseline_and_ignores_delayed_acks()
     assert_eq!(
         instance.get_session(&addr).unwrap().last_acked_snapshot_tick,
         0
+    );
+    assert_eq!(
+        instance.get_session(&addr).unwrap().last_movement_sequence_id,
+        Some(10)
     );
 
     // Delayed pre-reset ACK 4 MUST NOT restore baseline 4

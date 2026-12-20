@@ -1,10 +1,10 @@
 use chrono::Local;
 use loci2d::network::{
     ActionIntent, CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES, ClientIntent, DisconnectIntent,
-    EntityState, EntityType, GamePacket, JoinIntent, MAX_WORLD_STATE_FRAGMENTS,
-    MatchLifecycleState, MoveIntent, MoveToPositionIntent, ObstacleShape, ObstacleSyncChunk,
-    ObstacleSyncRequest, PingIntent, Pong, Property, ServerPacket, ServerResponse,
-    StaticObstacleState, Vector2, WorldState, WorldStateFragment, client_intent,
+    EntityState, EntityType, GamePacket, JoinIntent, MAX_LOGICAL_WORLD_STATE_BYTES,
+    MAX_WORLD_STATE_FRAGMENTS, MatchLifecycleState, MoveIntent, MoveToPositionIntent, ObstacleShape,
+    ObstacleSyncChunk, ObstacleSyncRequest, PingIntent, Pong, Property, ServerPacket,
+    ServerResponse, StaticObstacleState, Vector2, WorldState, WorldStateFragment, client_intent,
     is_u32_version_newer, server_packet,
 };
 use loci2d::world::instance::SCHEMA_VERSION;
@@ -21,9 +21,19 @@ use std::time::{Duration, Instant};
 const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:8080";
 const RECV_BUFFER_SIZE: usize = 65535;
 const KEEPALIVE_INTERVAL_MS: u64 = 2000;
+const WAN_DELTA_KEEPALIVE_INTERVAL_MS: u64 = 150;
+const HEARTBEAT_POLL_INTERVAL_MS: u64 = 20;
 const STREAM_THROTTLE_MS: u64 = 1000;
 const OBSTACLE_SYNC_RETRY_MS: u64 = 250;
 const FIXED_POINT_SCALE: f32 = 65536.0;
+
+fn keepalive_interval_for_mode(delta_enabled: bool, is_spectator: bool) -> Duration {
+    if delta_enabled && !is_spectator {
+        Duration::from_millis(WAN_DELTA_KEEPALIVE_INTERVAL_MS)
+    } else {
+        Duration::from_millis(KEEPALIVE_INTERVAL_MS)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClientCliOptions {
@@ -152,6 +162,7 @@ fn parse_join_command(cmd: &str) -> Result<(String, String), String> {
 #[derive(Debug, Default, Clone, PartialEq)]
 struct PendingWsFragments {
     fragment_count: u32,
+    total_bytes: usize,
     fragments: BTreeMap<u32, Vec<u8>>,
 }
 
@@ -410,6 +421,7 @@ impl SessionState {
         if frag.fragment_count == 0
             || frag.fragment_count > MAX_WORLD_STATE_FRAGMENTS
             || frag.fragment_index >= frag.fragment_count
+            || frag.payload.len() > MAX_LOGICAL_WORLD_STATE_BYTES
         {
             return None;
         }
@@ -420,23 +432,48 @@ impl SessionState {
             return None;
         }
 
+        let mut overflowed = false;
         let complete_bytes = {
             let entry = self.pending_ws_fragments.entry(frag.tick).or_default();
             if entry.fragment_count != frag.fragment_count {
                 entry.fragment_count = frag.fragment_count;
+                entry.total_bytes = 0;
                 entry.fragments.clear();
             }
-            entry.fragments.insert(frag.fragment_index, frag.payload.clone());
-            if entry.fragments.len() == frag.fragment_count as usize {
-                let mut combined = Vec::new();
-                for idx in 0..frag.fragment_count {
-                    combined.extend_from_slice(entry.fragments.get(&idx)?);
+            let prev_len = entry.fragments.get(&frag.fragment_index).map_or(0, Vec::len);
+            let new_total = entry
+                .total_bytes
+                .checked_sub(prev_len)
+                .and_then(|b| b.checked_add(frag.payload.len()));
+            match new_total {
+                Some(total) if total <= MAX_LOGICAL_WORLD_STATE_BYTES => {
+                    entry.total_bytes = total;
+                    entry.fragments.insert(frag.fragment_index, frag.payload.clone());
+                    if entry.fragments.len() == frag.fragment_count as usize {
+                        let mut combined = Vec::with_capacity(entry.total_bytes);
+                        for idx in 0..frag.fragment_count {
+                            combined.extend_from_slice(entry.fragments.get(&idx)?);
+                        }
+                        if combined.len() <= MAX_LOGICAL_WORLD_STATE_BYTES {
+                            Some(combined)
+                        } else {
+                            overflowed = true;
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
-                Some(combined)
-            } else {
-                None
+                _ => {
+                    overflowed = true;
+                    None
+                }
             }
         };
+        if overflowed {
+            self.pending_ws_fragments.remove(&frag.tick);
+            return None;
+        }
 
         while self.pending_ws_fragments.len() > 2 {
             if let Some(&oldest) = self.pending_ws_fragments.keys().next() {
@@ -692,7 +729,7 @@ fn print_cli_help() {
     println!("  --delta-state, --wan     Opt into v0.7 delta WorldState & fragmented WAN sync (implies --versioned-obstacles)");
     println!("  --access-token <CODE>    Room access/invite token sent on JoinIntent");
     println!("  --spectate, -s           Start in spectator/replay viewer mode");
-    println!("  --no-keepalive           Disable automatic background heartbeat pings");
+    println!("  --no-keepalive           Disable automatic background heartbeat pings (150ms --wan, 2s legacy)");
     println!("  --help, -h               Show this help message");
 }
 
@@ -705,12 +742,142 @@ fn print_interactive_commands() {
     println!("  action <id> [dx dy]         Cast ability with optional aim direction");
     println!("  status                      Inspect latest WorldState (alias: state, entities)");
     println!("  stream <on|off>             Toggle 1s snapshot streaming");
-    println!("  keepalive <on|off>          Toggle automatic 2s heartbeat pings");
+    println!("  keepalive <on|off>          Toggle automatic heartbeat pings (150ms --wan/--delta-state, 2s legacy)");
     println!("  spectate                    Switch to spectator mode (streaming + heartbeat)");
     println!("  ping                        Send a single PingIntent");
     println!("  leave [reason]              Disconnect explicitly and clear resumable token");
     println!("  help                        Show this command list");
     println!("  quit                        Disconnect cleanly and exit (alias: exit)");
+}
+
+#[derive(Debug, Default)]
+struct HeartbeatScheduler {
+    last_sent_at: Option<Instant>,
+    confirmed_since: Option<Instant>,
+    last_epoch: Option<u32>,
+}
+
+impl HeartbeatScheduler {
+    fn reset(&mut self) {
+        self.last_sent_at = None;
+        self.confirmed_since = None;
+        self.last_epoch = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_packet(
+        &mut self,
+        now: Instant,
+        keepalive_enabled: bool,
+        is_spectator: bool,
+        is_connected: bool,
+        delta_enabled: bool,
+        default_room_id: u64,
+        seq: &mut u64,
+        session: &Mutex<SessionState>,
+    ) -> Option<GamePacket> {
+        if !keepalive_enabled || (!is_spectator && !is_connected) {
+            self.reset();
+            return None;
+        }
+
+        let interval = keepalive_interval_for_mode(delta_enabled, is_spectator);
+        let mut sess = session.lock().unwrap();
+
+        if delta_enabled && !is_spectator {
+            if sess.active_session_epoch.is_none() && !sess.legacy_server {
+                self.reset();
+                return None;
+            }
+            if self.last_epoch != sess.active_session_epoch {
+                self.last_epoch = sess.active_session_epoch;
+                self.last_sent_at = None;
+                self.confirmed_since = Some(now);
+            }
+            let due = match self.last_sent_at {
+                None => {
+                    sess.last_applied_snapshot_tick.is_some()
+                        || sess.needs_keyframe
+                        || self
+                            .confirmed_since
+                            .is_some_and(|c| now.saturating_duration_since(c) >= interval)
+                }
+                Some(last) => now.saturating_duration_since(last) >= interval,
+            };
+            if !due {
+                return None;
+            }
+        } else {
+            let due = self
+                .last_sent_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= interval);
+            if !due {
+                return None;
+            }
+        }
+
+        let current_seq = *seq;
+        *seq += 1;
+        let client_rtt_us = sess.current_client_rtt_us();
+        sess.record_ping_sent(current_seq, now);
+        let (ack_tick, req_kf) = if sess.needs_keyframe {
+            (0, true)
+        } else {
+            (sess.last_applied_snapshot_tick.unwrap_or(0), false)
+        };
+        let active_room = sess.active_room_id.unwrap_or(default_room_id);
+        let epoch = sess.active_session_epoch.unwrap_or(0);
+        drop(sess);
+
+        self.last_sent_at = Some(now);
+        Some(GamePacket {
+            sequence_id: current_seq,
+            timestamp: 0,
+            intent: Some(ClientIntent {
+                intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us })),
+            }),
+            room_id: active_room,
+            session_epoch: epoch,
+            ack_snapshot_tick: ack_tick,
+            request_keyframe: req_kf,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_heartbeat_thread(
+    socket: UdpSocket,
+    server_addr: SocketAddr,
+    room_id: u64,
+    delta_enabled: bool,
+    is_spectator: Arc<AtomicBool>,
+    is_connected: Arc<AtomicBool>,
+    keepalive_enabled: Arc<AtomicBool>,
+    session: Arc<Mutex<SessionState>>,
+    stop_flag: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut seq: u64 = 50000;
+        let mut scheduler = HeartbeatScheduler::default();
+        while !stop_flag.load(Ordering::Relaxed) {
+            if let Some(packet) = scheduler.poll_packet(
+                Instant::now(),
+                keepalive_enabled.load(Ordering::Relaxed),
+                is_spectator.load(Ordering::Relaxed),
+                is_connected.load(Ordering::Relaxed),
+                delta_enabled,
+                room_id,
+                &mut seq,
+                &session,
+            ) {
+                let mut buf = Vec::new();
+                if packet.encode(&mut buf).is_ok() {
+                    let _ = socket.send_to(&buf, server_addr);
+                }
+            }
+            thread::sleep(Duration::from_millis(HEARTBEAT_POLL_INTERVAL_MS));
+        }
+    })
 }
 
 fn prompt_line() {
@@ -1163,55 +1330,18 @@ fn main() {
     let heartbeat_socket = socket
         .try_clone()
         .expect("Failed to clone socket for heartbeat");
-    let is_spec_hb = Arc::clone(&is_spectator);
-    let is_conn_hb = Arc::clone(&is_connected);
-    let keepalive_hb = Arc::clone(&keepalive_enabled);
-    let session_hb = Arc::clone(&session_state);
-
-    thread::spawn(move || {
-        let mut seq: u64 = 50000;
-        loop {
-            let should_ping = keepalive_hb.load(Ordering::Relaxed)
-                && (is_spec_hb.load(Ordering::Relaxed) || is_conn_hb.load(Ordering::Relaxed));
-
-            if should_ping {
-                let (active_room, epoch, ack_tick, req_kf, client_rtt_us) = {
-                    let mut sess = session_hb.lock().unwrap();
-                    let rtt_us = sess.current_client_rtt_us();
-                    sess.record_ping_sent(seq, Instant::now());
-                    let (ack_tick, req_kf) = if sess.needs_keyframe {
-                        (0, true)
-                    } else {
-                        (sess.last_applied_snapshot_tick.unwrap_or(0), false)
-                    };
-                    (
-                        sess.active_room_id.unwrap_or(room_id),
-                        sess.active_session_epoch.unwrap_or(0),
-                        ack_tick,
-                        req_kf,
-                        rtt_us,
-                    )
-                };
-                let packet = GamePacket {
-                    sequence_id: seq,
-                    timestamp: 0,
-                    intent: Some(ClientIntent {
-                        intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us })),
-                    }),
-                    room_id: active_room,
-                    session_epoch: epoch,
-                    ack_snapshot_tick: ack_tick,
-                    request_keyframe: req_kf,
-                };
-                seq += 1;
-                let mut buf = Vec::new();
-                if packet.encode(&mut buf).is_ok() {
-                    let _ = heartbeat_socket.send_to(&buf, server_addr);
-                }
-            }
-            thread::sleep(Duration::from_millis(KEEPALIVE_INTERVAL_MS));
-        }
-    });
+    let heartbeat_stop = Arc::new(AtomicBool::new(false));
+    let _heartbeat_handle = spawn_heartbeat_thread(
+        heartbeat_socket,
+        server_addr,
+        room_id,
+        delta_enabled,
+        Arc::clone(&is_spectator),
+        Arc::clone(&is_connected),
+        Arc::clone(&keepalive_enabled),
+        Arc::clone(&session_state),
+        Arc::clone(&heartbeat_stop),
+    );
 
     let mut sequence_id: u64 = 0;
 
@@ -2689,5 +2819,382 @@ mod tests {
         assert!((sess.last_app_rtt_ms.unwrap() - 25.0).abs() < 0.01);
         assert!((transport_ms - 10.0).abs() < 0.01);
         assert_eq!(sess.current_client_rtt_us(), 10_000);
+    }
+
+    #[test]
+    fn test_p21_heartbeat_scheduler_wan_legacy_spectator_and_disabled() {
+        assert_eq!(
+            keepalive_interval_for_mode(true, false),
+            Duration::from_millis(WAN_DELTA_KEEPALIVE_INTERVAL_MS)
+        );
+        assert_eq!(
+            keepalive_interval_for_mode(false, false),
+            Duration::from_millis(KEEPALIVE_INTERVAL_MS)
+        );
+        assert_eq!(
+            keepalive_interval_for_mode(true, true),
+            Duration::from_millis(KEEPALIVE_INTERVAL_MS)
+        );
+
+        let sess = Mutex::new(SessionState::default());
+        let mut sched = HeartbeatScheduler::default();
+        let mut seq = 50000;
+        let t0 = Instant::now();
+
+        // Pre-confirmation WAN delta session must NOT send bogus epoch=0 pings
+        assert!(
+            sched
+                .poll_packet(t0, true, false, true, true, 1, &mut seq, &sess)
+                .is_none()
+        );
+
+        // Once confirmed + first snapshot applied, first WAN ACK fires promptly
+        {
+            let mut s = sess.lock().unwrap();
+            s.active_room_id = Some(1);
+            s.active_session_epoch = Some(7);
+            s.last_applied_snapshot_tick = Some(10);
+        }
+        let first = sched
+            .poll_packet(
+                t0 + Duration::from_millis(20),
+                true,
+                false,
+                true,
+                true,
+                1,
+                &mut seq,
+                &sess,
+            )
+            .expect("first confirmed WAN ACK must fire promptly");
+        assert_eq!(first.room_id, 1);
+        assert_eq!(first.session_epoch, 7);
+        assert_eq!(first.ack_snapshot_tick, 10);
+
+        // Too soon (< 150ms) -> suppressed
+        assert!(
+            sched
+                .poll_packet(
+                    t0 + Duration::from_millis(120),
+                    true,
+                    false,
+                    true,
+                    true,
+                    1,
+                    &mut seq,
+                    &sess
+                )
+                .is_none()
+        );
+
+        // At +150ms -> fires with updated snapshot tick
+        sess.lock().unwrap().last_applied_snapshot_tick = Some(15);
+        let second = sched
+            .poll_packet(
+                t0 + Duration::from_millis(170),
+                true,
+                false,
+                true,
+                true,
+                1,
+                &mut seq,
+                &sess,
+            )
+            .expect("second WAN ACK must fire at 150ms");
+        assert_eq!(second.ack_snapshot_tick, 15);
+
+        // Disabled keepalive -> None
+        assert!(
+            sched
+                .poll_packet(
+                    t0 + Duration::from_millis(500),
+                    false,
+                    false,
+                    true,
+                    true,
+                    1,
+                    &mut seq,
+                    &sess
+                )
+                .is_none()
+        );
+
+        // Legacy mode uses 2000ms cadence
+        let mut legacy_sched = HeartbeatScheduler::default();
+        assert!(
+            legacy_sched
+                .poll_packet(t0, true, false, true, false, 0, &mut seq, &sess)
+                .is_some()
+        );
+        assert!(
+            legacy_sched
+                .poll_packet(
+                    t0 + Duration::from_millis(500),
+                    true,
+                    false,
+                    true,
+                    false,
+                    0,
+                    &mut seq,
+                    &sess
+                )
+                .is_none()
+        );
+        assert!(
+            legacy_sched
+                .poll_packet(
+                    t0 + Duration::from_millis(2000),
+                    true,
+                    false,
+                    true,
+                    false,
+                    0,
+                    &mut seq,
+                    &sess
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_p21_idle_wan_session_sends_increasing_acks_within_200ms_cadence() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        server_sock
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .unwrap();
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        {
+            let mut s = session.lock().unwrap();
+            s.active_room_id = Some(1);
+            s.active_session_epoch = Some(3);
+            s.last_applied_snapshot_tick = Some(1);
+        }
+        let is_spectator = Arc::new(AtomicBool::new(false));
+        let is_connected = Arc::new(AtomicBool::new(true));
+        let keepalive_enabled = Arc::new(AtomicBool::new(true));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let handle = spawn_heartbeat_thread(
+            client_sock.try_clone().unwrap(),
+            server_addr,
+            1,
+            true,
+            Arc::clone(&is_spectator),
+            Arc::clone(&is_connected),
+            Arc::clone(&keepalive_enabled),
+            Arc::clone(&session),
+            Arc::clone(&stop_flag),
+        );
+
+        let start = Instant::now();
+        let mut received: Vec<(Instant, GamePacket)> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut next_tick = 2u64;
+        while received.len() < 4 && start.elapsed() < Duration::from_secs(2) {
+            // Advance applied snapshot tick as an idle WAN client receives snapshots
+            {
+                let mut s = session.lock().unwrap();
+                s.last_applied_snapshot_tick = Some(next_tick);
+            }
+            next_tick += 1;
+            if let Ok((n, _)) = server_sock.recv_from(&mut buf)
+                && let Ok(pkt) = GamePacket::decode(&buf[..n])
+            {
+                received.push((Instant::now(), pkt));
+            }
+        }
+
+        // Disable keepalive and verify no further pings arrive
+        keepalive_enabled.store(false, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(220));
+        while let Ok((n, _)) = server_sock.recv_from(&mut buf) {
+            if let Ok(pkt) = GamePacket::decode(&buf[..n]) {
+                received.push((Instant::now(), pkt));
+            }
+        }
+
+        stop_flag.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert!(
+            received.len() >= 4,
+            "expected >= 4 idle WAN ACKs within 2s, got {}",
+            received.len()
+        );
+        // First confirmed ACK + consecutive spacing <= 250ms (150ms nominal + OS scheduling tolerance)
+        assert!(
+            received[0].0.duration_since(start) <= Duration::from_millis(250),
+            "first WAN ACK took {:?} (> 250ms)",
+            received[0].0.duration_since(start)
+        );
+        for w in received[..4].windows(2) {
+            let gap = w[1].0.duration_since(w[0].0);
+            assert!(
+                gap <= Duration::from_millis(250),
+                "idle WAN ACK gap {:?} exceeded 250ms tolerance",
+                gap
+            );
+            assert_eq!(w[0].1.room_id, 1);
+            assert_eq!(w[0].1.session_epoch, 3);
+            assert!(
+                w[1].1.ack_snapshot_tick > w[0].1.ack_snapshot_tick,
+                "expected strictly increasing ack_snapshot_tick: {} -> {}",
+                w[0].1.ack_snapshot_tick,
+                w[1].1.ack_snapshot_tick
+            );
+        }
+    }
+
+    #[test]
+    fn test_p23_fragment_receiver_enforces_72192_byte_cap_with_reverse_and_duplicates() {
+        let mut sess = SessionState {
+            active_room_id: Some(1),
+            active_session_epoch: Some(1),
+            ..Default::default()
+        };
+        let baseline_ws = WorldState {
+            tick: 10,
+            globals: vec![Property {
+                key: "g".to_string(),
+                value: "ok".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert!(sess.apply_world_state(&baseline_ws, 7).is_some());
+        assert_eq!(sess.last_applied_snapshot_tick, Some(10));
+        assert_eq!(sess.last_ack_movement_seq, 7);
+
+        let split_64 = |raw: &[u8]| -> Vec<(u32, Vec<u8>)> {
+            let chunk = raw.len().div_ceil(64);
+            let parts: Vec<(u32, Vec<u8>)> = raw
+                .chunks(chunk)
+                .enumerate()
+                .map(|(i, b)| (i as u32, b.to_vec()))
+                .collect();
+            assert_eq!(parts.len(), 64);
+            parts
+        };
+
+        // 1) Exact 72,192 B in 64 parts, reverse order + duplicate -> accepted
+        let exact_ws = WorldState {
+            tick: 11,
+            globals: vec![Property {
+                key: "text".to_string(),
+                value: "x".repeat(MAX_LOGICAL_WORLD_STATE_BYTES - 16),
+            }],
+            ..Default::default()
+        };
+        let exact_raw = exact_ws.encode_to_vec();
+        assert_eq!(exact_raw.len(), MAX_LOGICAL_WORLD_STATE_BYTES);
+        let mut exact_parts = split_64(&exact_raw);
+        exact_parts.reverse();
+        exact_parts.insert(10, exact_parts[5].clone()); // duplicate fragment
+        let mut out_11 = None;
+        for (idx, payload) in exact_parts {
+            if let Some(ws) = sess.apply_world_state_fragment(
+                &WorldStateFragment {
+                    tick: 11,
+                    fragment_index: idx,
+                    fragment_count: 64,
+                    payload,
+                },
+                8,
+            ) {
+                out_11 = Some(ws);
+            }
+        }
+        let decoded_11 = out_11.expect("exact 72,192 B must reassemble");
+        assert_eq!(decoded_11.tick, 11);
+        assert_eq!(sess.last_applied_snapshot_tick, Some(11));
+        assert_eq!(sess.last_ack_movement_seq, 8);
+        sess.latest_state = Some(decoded_11);
+
+        // 2) Exact 72,193 B in 64 parts, reverse order + duplicate -> rejected without advancing state/ACKs
+        let over_ws = WorldState {
+            tick: 12,
+            globals: vec![Property {
+                key: "text".to_string(),
+                value: "x".repeat(MAX_LOGICAL_WORLD_STATE_BYTES + 1 - 16),
+            }],
+            ..Default::default()
+        };
+        let over_raw = over_ws.encode_to_vec();
+        assert_eq!(over_raw.len(), MAX_LOGICAL_WORLD_STATE_BYTES + 1);
+        let mut over_parts = split_64(&over_raw);
+        over_parts.reverse();
+        over_parts.insert(3, over_parts[1].clone());
+        let mut out_12 = None;
+        for (idx, payload) in over_parts {
+            if let Some(ws) = sess.apply_world_state_fragment(
+                &WorldStateFragment {
+                    tick: 12,
+                    fragment_index: idx,
+                    fragment_count: 64,
+                    payload,
+                },
+                99,
+            ) {
+                out_12 = Some(ws);
+            }
+        }
+        assert!(out_12.is_none(), "72,193 B must be rejected by receiver");
+        assert!(!sess.pending_ws_fragments.contains_key(&12));
+        assert_eq!(sess.last_applied_snapshot_tick, Some(11));
+        assert_eq!(sess.last_ack_movement_seq, 8);
+        assert_eq!(sess.latest_state.as_ref().map(|s| s.tick), Some(11));
+
+        // 3) Duplicate replacement pushing accumulated total from <=72,192 B to 72,193 B -> rejected
+        let mut dup_overflow_parts = split_64(&exact_raw);
+        let last_part_len = dup_overflow_parts[63].1.len();
+        let mut bigger_part0 = dup_overflow_parts[0].1.clone();
+        bigger_part0.extend(std::iter::repeat_n(b'y', last_part_len + 1));
+        for (idx, payload) in dup_overflow_parts.drain(..63) {
+            assert!(
+                sess.apply_world_state_fragment(
+                    &WorldStateFragment {
+                        tick: 12,
+                        fragment_index: idx,
+                        fragment_count: 64,
+                        payload,
+                    },
+                    99,
+                )
+                .is_none()
+            );
+        }
+        assert!(
+            sess.apply_world_state_fragment(
+                &WorldStateFragment {
+                    tick: 12,
+                    fragment_index: 0,
+                    fragment_count: 64,
+                    payload: bigger_part0,
+                },
+                99,
+            )
+            .is_none()
+        );
+        assert!(!sess.pending_ws_fragments.contains_key(&12));
+        assert_eq!(sess.last_applied_snapshot_tick, Some(11));
+        assert_eq!(sess.last_ack_movement_seq, 8);
+
+        // 4) Subsequent valid state at tick 13 still applies cleanly
+        let next_ws = WorldState {
+            tick: 13,
+            globals: vec![Property {
+                key: "g".to_string(),
+                value: "recovered".to_string(),
+            }],
+            ..Default::default()
+        };
+        let decoded_13 = sess
+            .apply_world_state(&next_ws, 9)
+            .expect("receiver must recover after oversized rejection");
+        assert_eq!(decoded_13.tick, 13);
+        assert_eq!(sess.last_applied_snapshot_tick, Some(13));
+        assert_eq!(sess.last_ack_movement_seq, 9);
     }
 }
