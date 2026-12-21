@@ -275,46 +275,32 @@ fn static_v1_control_and_v2_fixtures_load_and_verify() {
 }
 
 #[test]
-fn v1_writer_validates_entries_before_opening_destination() {
+fn v2_writer_validates_entries_before_opening_destination() {
     let dir = tempfile::tempdir().unwrap();
     let existing = dir.path().join("existing.loci");
     let sentinel = b"DO_NOT_OVERWRITE_SENTINEL";
     std::fs::write(&existing, sentinel).unwrap();
 
-    // 1. EngineEvent rejected in v1 writer
+    // 1. Valid v2 StopMovement serializes cleanly
     let mut rec = ReplayRecorder::new(
         1,
         30,
         42,
-        "v1_reject".to_string(),
+        "v2_valid".to_string(),
         60,
         String::new(),
         String::new(),
     );
-    assert_eq!(rec.header().version, 1);
+    assert_eq!(rec.header().version, 2);
     rec.record_tick(5, vec![join_entry(1, "Alice"), move_entry(1, 1.0, 0.0)]);
     rec.record_tick(6, vec![join_entry(2, "Bob")]);
     rec.record_tick(5, vec![stop_movement_entry(1)]);
+    assert!(rec.to_bytes().is_ok());
 
-    let err = rec.to_bytes().unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            ReplayRecordError::InvalidEntry {
-                tick: 5,
-                entry_index: 2,
-                entity_id: 1,
-                ..
-            }
-        ),
-        "unexpected error: {err:?}"
-    );
-    let err = rec.save_to_file(&existing).unwrap_err();
-    assert!(matches!(err, ReplayRecordError::InvalidEntry { .. }));
-    assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
-
-    // 2. Dual payload (intent + engine_event)
+    // 2. Dual payload (intent + engine_event) rejected with logical tick entry_index
     let mut dual = ReplayRecorder::new(1, 30, 42, "dual".into(), 60, String::new(), String::new());
+    dual.record_tick(1, vec![join_entry(1, "Alice")]);
+    dual.record_tick(2, vec![join_entry(2, "Bob")]);
     dual.record_tick(
         1,
         vec![ReplayIntentEntry {
@@ -328,7 +314,7 @@ fn v1_writer_validates_entries_before_opening_destination() {
         dual.save_to_file(&existing),
         Err(ReplayRecordError::InvalidEntry {
             tick: 1,
-            entry_index: 0,
+            entry_index: 1,
             entity_id: 7,
             ..
         })
@@ -377,7 +363,28 @@ fn v1_writer_validates_entries_before_opening_destination() {
         })
     ));
 
-    // 5. I/O error on unwritable destination (existing directory)
+    // 5. Empty EngineEvent { event: None }
+    let mut empty_ee = ReplayRecorder::new(1, 30, 42, "empty_ee".into(), 60, String::new(), String::new());
+    empty_ee.record_tick(
+        4,
+        vec![ReplayIntentEntry {
+            entity_id: 5,
+            player_name: String::new(),
+            intent: None,
+            engine_event: Some(EngineEvent { event: None }),
+        }],
+    );
+    assert!(matches!(
+        empty_ee.to_bytes(),
+        Err(ReplayRecordError::InvalidEntry {
+            tick: 4,
+            entry_index: 0,
+            entity_id: 5,
+            ..
+        })
+    ));
+
+    // 6. I/O error on unwritable destination (existing directory)
     let ok_rec = ReplayRecorder::new(1, 30, 42, "io".into(), 60, String::new(), String::new());
     let err = ok_rec.save_to_file(dir.path()).unwrap_err();
     assert!(matches!(err, ReplayRecordError::Io(_)));

@@ -210,6 +210,20 @@ pub struct Instance {
     next_session_id: u64,
 }
 
+/// Outcome of a single live timeout sweep, pairing ordered replay entries with whether
+/// any grace-period transition actually mutated entity velocity or navigation (ADR-0024, P1.2).
+#[derive(Debug, Clone, Default)]
+pub struct TimeoutSweepOutcome {
+    pub entries: Vec<ReplayIntentEntry>,
+    pub grace_state_changed: bool,
+}
+
+struct CheckTimeoutsDetail {
+    stopped_entity_ids: Vec<u64>,
+    expired_entities: Vec<(u64, String)>,
+    grace_state_changed: bool,
+}
+
 impl Instance {
     /// Allocates and returns a unique deterministic entity ID.
     pub fn allocate_entity_id(&self) -> u64 {
@@ -1092,13 +1106,33 @@ impl Instance {
         crate::world::simulation::tick_without_timeouts(self, tick_count)
     }
 
-    /// Sweeps timed-out / expired grace-period sessions before the tick simulation step,
-    /// invoking `on_player_leave` + `DestroyEntity` and returning synthetic `Disconnect`
-    /// replay entries so live execution and `.loci` playback stay identical.
-    pub fn sweep_timeouts_for_loop(&mut self) -> Result<Vec<ReplayIntentEntry>, String> {
-        let timed_out = self.check_timeouts();
-        let mut entries = Vec::with_capacity(timed_out.len());
-        for (entity_id, player_name) in timed_out {
+    /// Sweeps timed-out / expired grace-period sessions before the tick simulation step
+    /// using a single monotonic instant `now` (ADR-0024, F-03), emitting `StopMovement`
+    /// entries for grace transitions that mutated movement state followed by synthetic
+    /// `Disconnect` entries for expired sessions.
+    pub fn sweep_timeouts_for_loop_outcome_at(
+        &mut self,
+        now: Instant,
+    ) -> Result<TimeoutSweepOutcome, String> {
+        let detail = self.check_timeouts_detailed_at(now);
+        let mut entries =
+            Vec::with_capacity(detail.stopped_entity_ids.len() + detail.expired_entities.len());
+
+        for entity_id in detail.stopped_entity_ids {
+            entries.push(ReplayIntentEntry {
+                entity_id,
+                // ADR-0024 (F-07): omit player_name on StopMovement so Proto3 uses 0 bytes.
+                player_name: String::new(),
+                intent: None,
+                engine_event: Some(crate::network::packets::EngineEvent {
+                    event: Some(crate::network::packets::engine_event::Event::StopMovement(
+                        crate::network::packets::StopMovementEvent {},
+                    )),
+                }),
+            });
+        }
+
+        for (entity_id, player_name) in detail.expired_entities {
             let disconnect_intent = Intent::Disconnect(crate::network::packets::DisconnectIntent {
                 reason: "Inactivity timeout".to_string(),
             });
@@ -1124,22 +1158,60 @@ impl Instance {
                 engine_event: None,
             });
         }
-        Ok(entries)
+
+        Ok(TimeoutSweepOutcome {
+            entries,
+            grace_state_changed: detail.grace_state_changed,
+        })
+    }
+
+    /// Samples the monotonic clock once and sweeps timeouts for the authoritative game loop.
+    pub fn sweep_timeouts_for_loop_outcome(&mut self) -> Result<TimeoutSweepOutcome, String> {
+        self.sweep_timeouts_for_loop_outcome_at(Instant::now())
+    }
+
+    /// Sweeps timeouts at an explicit monotonic instant `now`, returning only ordered replay entries.
+    pub fn sweep_timeouts_for_loop_at(
+        &mut self,
+        now: Instant,
+    ) -> Result<Vec<ReplayIntentEntry>, String> {
+        self.sweep_timeouts_for_loop_outcome_at(now)
+            .map(|outcome| outcome.entries)
+    }
+
+    /// Sweeps timed-out / expired grace-period sessions before the tick simulation step,
+    /// emitting `StopMovement` and synthetic `Disconnect` replay entries so live execution
+    /// and `.loci` playback stay identical.
+    pub fn sweep_timeouts_for_loop(&mut self) -> Result<Vec<ReplayIntentEntry>, String> {
+        self.sweep_timeouts_for_loop_outcome()
+            .map(|outcome| outcome.entries)
+    }
+
+    /// Sweeps inactive sessions into `GracePeriod` (or expires immediately when `grace_period_secs == 0`)
+    /// using the single monotonic instant `now` (ADR-0024, F-03).
+    pub fn check_timeouts_at(&mut self, now: Instant) -> Vec<(u64, String)> {
+        self.check_timeouts_detailed_at(now).expired_entities
     }
 
     /// Sweeps inactive sessions into `GracePeriod` (or expires immediately when `grace_period_secs == 0`)
     /// and returns `(entity_id, player_name)` pairs for entities ready to be cleaned up.
     pub fn check_timeouts(&mut self) -> Vec<(u64, String)> {
+        self.check_timeouts_at(Instant::now())
+    }
+
+    fn check_timeouts_detailed_at(&mut self, now: Instant) -> CheckTimeoutsDetail {
         let timeout_secs = self.client_timeout_secs;
         let grace_secs = self.grace_period_secs;
         let mut timed_out_addrs = Vec::new();
 
         for (addr, session) in &self.sessions {
-            if session.is_timed_out(timeout_secs) {
+            if session.is_timed_out_at(now, timeout_secs) {
                 timed_out_addrs.push((*addr, session.entity_id, session.player_name.clone()));
             }
         }
 
+        let mut stopped_entity_ids = Vec::new();
+        let mut grace_state_changed = false;
         let mut expired_entities = Vec::new();
         for (addr, entity_id, player_name) in timed_out_addrs {
             if let Some(mut session) = self.sessions.remove(&addr) {
@@ -1156,14 +1228,10 @@ impl Instance {
                         timeout_secs
                     );
                 } else {
-                    session.state = SessionState::GracePeriod {
-                        entered_at: Instant::now(),
-                    };
-                    if let Some(entity) = self.entities.get_mut(&entity_id) {
-                        entity.velocity = DeterministicVector2::ZERO;
-                        if let Some(ref mut nav) = entity.navigation {
-                            nav.clear();
-                        }
+                    session.state = SessionState::GracePeriod { entered_at: now };
+                    if self.apply_stop_movement(entity_id).unwrap_or(false) {
+                        grace_state_changed = true;
+                        stopped_entity_ids.push(entity_id);
                     }
                     self.disconnected_sessions.insert(entity_id, session);
                     crate::log_info!(
@@ -1181,7 +1249,9 @@ impl Instance {
 
         let mut expired_grace_ids = Vec::new();
         for (&entity_id, session) in &self.disconnected_sessions {
-            if session.is_grace_expired(grace_secs) || !self.entities.contains_key(&entity_id) {
+            if session.is_grace_expired_at(now, grace_secs)
+                || !self.entities.contains_key(&entity_id)
+            {
                 expired_grace_ids.push(entity_id);
             }
         }
@@ -1202,7 +1272,11 @@ impl Instance {
             }
         }
 
-        expired_entities
+        CheckTimeoutsDetail {
+            stopped_entity_ids,
+            expired_entities,
+            grace_state_changed,
+        }
     }
 
     // [2026-08-08] Allowed dead_code: entity/session lifecycle helper methods for upcoming phases.

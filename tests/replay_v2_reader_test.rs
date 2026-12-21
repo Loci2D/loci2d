@@ -146,9 +146,9 @@ fn reader_accepts_v1_and_v2_fixtures_in_verify_csv_broadcast_and_cli() {
         );
     }
 
-    // Confirm writer is still on version 1 in Commit 3
-    let rec = ReplayRecorder::new(1, 30, 42, "still_v1".into(), 60, String::new(), String::new());
-    assert_eq!(rec.header().version, 1);
+    // Confirm writer is now on version 2 (Commit 4)
+    let rec = ReplayRecorder::new(1, 30, 42, "now_v2".into(), 60, String::new(), String::new());
+    assert_eq!(rec.header().version, 2);
 }
 
 #[test]

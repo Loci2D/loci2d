@@ -251,12 +251,13 @@ impl GameLoop {
                 }
 
                 // 1.5. Sweep timeouts before simulation & recording so live and replay
-                // execute timeout disconnects and tick_running in identical order.
-                match instance.sweep_timeouts_for_loop() {
-                    Ok(timeout_entries) => {
+                // execute grace StopMovement, timeout disconnects, and tick_running in identical order.
+                let grace_state_changed = match instance.sweep_timeouts_for_loop_outcome() {
+                    Ok(outcome) => {
                         if self.recorder.is_some() {
-                            tick_entries.extend(timeout_entries);
+                            tick_entries.extend(outcome.entries);
                         }
+                        outcome.grace_state_changed
                     }
                     Err(e) => {
                         crate::log_error!(
@@ -265,9 +266,9 @@ impl GameLoop {
                             e
                         );
                         self.running.store(false, Ordering::Relaxed);
-                        break;
+                        break 'game;
                     }
-                }
+                };
 
                 // 2. Advance deterministic simulation physics
                 if let Err(e) = instance.tick_without_timeouts(tick_count) {
@@ -299,14 +300,21 @@ impl GameLoop {
                             let _ = socket.send_to(&out_buf, target.addr);
                         }
                     }
-                    break;
+                    break 'game;
                 }
 
-                // 3. Only commit inputs for successfully simulated ticks.
+                // 3. Only commit inputs and grace-entry checkpoint requests for successfully simulated ticks.
                 completed_tick = Some(tick_count);
-                if let Some(ref mut recorder) = self.recorder {
-                    recorder.record_tick(tick_count, tick_entries);
-                }
+                let autosave_due = if let Some(ref mut recorder) = self.recorder {
+                    recorder.commit_completed_tick(
+                        tick_count,
+                        tick_entries,
+                        grace_state_changed,
+                        &instance,
+                    )
+                } else {
+                    false
+                };
 
                 if let Some(ref mut csv) = self.csv_writer
                     && let Err(e) = csv.write_instance_tick(tick_count, &instance)
@@ -327,9 +335,9 @@ impl GameLoop {
                     self.running.store(false, Ordering::Relaxed);
                 }
 
-                // 4. Record state checkpoint if on checkpoint interval and auto-save incrementally
-                if let Some(ref mut recorder) = self.recorder
-                    && recorder.maybe_record_checkpoint(tick_count, &instance)
+                // 4. Auto-save incrementally only on the periodic schedule (independent of grace checkpoints)
+                if autosave_due
+                    && let Some(ref recorder) = self.recorder
                     && let Some(ref path) = self.record_path
                     && let Err(e) = recorder.save_to_file(path)
                 {

@@ -44,7 +44,7 @@ impl ReplayRecorder {
         Self {
             header: ReplayHeader {
                 magic: "LOCI_REPLAY".to_string(),
-                version: 1,
+                version: 2,
                 tick_rate,
                 start_timestamp: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -78,19 +78,44 @@ impl ReplayRecorder {
         }
     }
 
+    /// Returns true if `tick` lies on the periodic checkpoint / autosave schedule.
+    #[allow(clippy::manual_is_multiple_of)]
+    pub fn is_periodic_checkpoint_tick(&self, tick: u64) -> bool {
+        tick > 0 && tick % self.checkpoint_interval_ticks == 0
+    }
+
     /// Records a canonical state hash checkpoint if the current tick is on the checkpoint interval.
     /// Returns true if a checkpoint was recorded.
-    #[allow(clippy::manual_is_multiple_of)]
     pub fn maybe_record_checkpoint(&mut self, tick: u64, instance: &Instance) -> bool {
-        if tick > 0 && tick % self.checkpoint_interval_ticks == 0 {
+        if self.is_periodic_checkpoint_tick(tick) {
             self.record_state_checkpoint(tick, instance)
         } else {
             false
         }
     }
 
-    /// Cover the last completed tick, including tick zero, without duplicating a periodic save.
-    pub(crate) fn record_state_checkpoint(&mut self, tick: u64, instance: &Instance) -> bool {
+    /// Commits a successfully simulated tick's entries and records at most one checkpoint when
+    /// either a grace-entry mutation occurred or the periodic schedule is due (ADR-0024, P1.2).
+    ///
+    /// Returns `true` strictly when the periodic disk autosave schedule is due — grace-only
+    /// checkpoints stay in memory until the next periodic save or final flush.
+    pub fn commit_completed_tick(
+        &mut self,
+        tick: u64,
+        entries: Vec<ReplayIntentEntry>,
+        grace_state_changed: bool,
+        instance: &Instance,
+    ) -> bool {
+        self.record_tick(tick, entries);
+        let periodic_due = self.is_periodic_checkpoint_tick(tick);
+        if grace_state_changed || periodic_due {
+            self.record_state_checkpoint(tick, instance);
+        }
+        periodic_due
+    }
+
+    /// Cover a completed tick, including tick zero, without duplicating an existing save.
+    pub fn record_state_checkpoint(&mut self, tick: u64, instance: &Instance) -> bool {
         if self.checkpoints.last().is_some_and(|cp| cp.tick == tick) {
             return false;
         }
