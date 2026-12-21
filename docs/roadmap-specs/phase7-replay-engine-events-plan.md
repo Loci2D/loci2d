@@ -35,6 +35,7 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 | **Public Re-exports** | `src/network/packets.rs`, `src/network/mod.rs` | Automatically re-exports generated `EngineEvent` and `StopMovementEvent` via `pub use packets::*;`. |
 | **Instance & Timeouts** | `src/world/instance.rs`, `src/world/physics/navigation.rs` | Add shared `apply_stop_movement(&mut self, entity_id: u64)` helper (`velocity = ZERO` + `nav.clear()`). Update `check_timeouts()` / `sweep_timeouts_for_loop()` to emit `StopMovement` entries when grace entry mutates active velocity/navigation. Update `apply_replay_entry()` to dispatch `engine_event` cleanly and validate exclusive `intent` vs `engine_event` (`3` existing `ReplayIntentEntry` literals in `instance.rs`). |
 | **Game Loop & Recorder** | `src/game_loop/tick.rs`, `src/replay/recorder.rs` | Bump `ReplayHeader.version` to `2` in `ReplayRecorder::new`. Preserve PR #75 commit-after-tick and terminal checkpoint semantics. Add one checkpoint per tick with a grace-entry mutation, independent of autosave (§3). |
+| **Public Rust errors (F-02)** | `src/replay/mod.rs`, `src/replay/player.rs`, `src/replay/recorder.rs`, `src/main.rs`, `src/game_loop/tick.rs` | Re-export separate playback and recording errors. Migrate callers in the same commit as each signature change. Preserve the CLI diagnostics consumed by PR #75 and the Arena runners. |
 | **Script preparation (F-01)** | `src/main.rs`, `src/replay/player.rs`, `src/world/instance.rs` | Share script selection and validation across the CLI and Rust APIs. Reuse the recorder's script preparation and hashing rules. Preserve the bytes and hashes of existing recordings. |
 | **Replay Player (Unified Path)** | `src/replay/player.rs` | Validate `version` (`1` or `2`), reject invalid/unknown/empty/dual entries with `(tick, entry_index, entity_id)` context, unify `verify_determinism_with_instance`, `export_csv_with_instance`, and `broadcast_live` around a shared frame-application helper that preserves legacy repeated frames per tick and calls `instance.tick_without_timeouts(tick)`. |
 | **CLI Error Classification** | `src/main.rs` | Distinguish format/version errors, execution/script errors, and state-desync / 0-checkpoint unverifiable errors cleanly on `--replay --verify` / `--export-csv` / `--broadcast`. |
@@ -43,14 +44,32 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 
 ---
 
+### Public error contract (F-02, option C)
+
+Accept the pre-1.0 Rust API change. Re-export both enums and the existing `DesyncReport` from `loci2d::replay`. Implement `Display`, `std::error::Error` and appropriate `From` conversions with the standard library. Preserve underlying errors through `source()` where available.
+
+| Public API | Result contract |
+|---|---|
+| `ReplayPlayer::from_bytes`, `load_from_file` | `Result<Self, ReplayError>` |
+| `verify_determinism`, `verify_determinism_with_instance` | `Result<VerificationReport, ReplayError>` |
+| `export_csv`, `export_csv_with_instance` | `Result<CsvExportReport, ReplayError>` |
+| `broadcast_live` | `Result<(), ReplayError>` |
+| `ReplayRecorder::to_bytes` | `Result<Vec<u8>, ReplayRecordError>` |
+| `ReplayRecorder::save_to_file` | `Result<(), ReplayRecordError>` |
+
+- `ReplayError` covers `Io`, `Decode`, `Format`, `Unverifiable`, `ScriptMismatch`, `ScriptInitialization`, `Execution` and `Desync(DesyncReport)`. Preserve the script source, expected and actual hashes for mismatches, including a missing source. Classify Lua load and `on_init` failures as initialization errors without inventing a tick. Include the tick for simulation errors and `(tick, entry_index, entity_id)` for errors attributable to an entry.
+- `ReplayRecordError` covers `Io(std::io::Error)`, `Encode(prost::EncodeError)` and `InvalidEntry` with tick, entry index, entity ID and reason. Use `Encode` only for errors returned by Prost. Its private constructor cannot represent a replay contract violation.
+- Successful playback commands exit 0 and failures exit 1. Only `Desync` delegates to the existing `DesyncReport` display with `Desync Tick:`. Use `Unverifiable` with `no checkpoints` for PR #75's verification failure. Remove placeholder reports with empty hashes and keep the Arena runner's diagnostic parsing intact.
+
 ## 3. Ordered Implementation Sequence
 
 Use five independently buildable commits (P2.1). Include the tests for each change in its own commit. Run `cargo check --locked --all-targets` and `cargo test --locked` at each step. Keep the writer on v1 through commit 3.
 
 ### Commit 1 — Validate scripts and propagate fatal playback errors (F-01, P1.1)
 
-Keep the v1 schema and writer unchanged. Include the F-01 and P1.1 regressions from §6A. Keep these checks when adding v2 reading in commit 3.
+Keep the v1 schema and writer unchanged. Include the F-01, F-02 playback and P1.1 regressions from §6A. Keep these checks when adding v2 reading in commit 3.
 
+- Introduce `ReplayError` per §2. Migrate the CLI, benchmark, spectator callers and tests. In `src/replay/player.rs` and `tests/replay_determinism_test.rs`, match `ReplayError::Desync(report)` before asserting report fields. Check broadcast failure before printing completion.
 - **Validate the recording first.** For every nonempty embedded payload, compare SHA-256 over `header.script_payload.as_bytes()` with `header.script_hash` before loading Lua, including when a local override or a prepared instance is supplied. Do not parse and reserialize the embedded VFS for this check.
 - **Resolve and validate the execution source.** Preserve the CLI's explicit script override and local map lookup, then use the embedded payload when no local source was selected. Apply the same policy to broadcast. Never fall back after a selected source fails to load or match. For local scripts, prepare the same normalized bytes or deterministic VFS bundle as `Instance::load_script_from_file`. Check those bytes before execution and load that same buffer exactly once.
 - **Cover every API.** Standalone `verify_determinism()`, `export_csv()` and `broadcast_live()` must use the embedded payload when no caller supplies a source. A nonempty hash requires a matching script. Allow a script-free match only when the header hash, embedded payload and actual script are all absent. For `*_with_instance`, validate the embedded copy and compare the prepared instance's hash unconditionally. Never reload its script or repeat `on_init`.
@@ -64,17 +83,19 @@ Keep the v1 schema and writer unchanged. Include the F-01 and P1.1 regressions f
 
 - Add `StopMovementEvent`, `EngineEvent` and `ReplayIntentEntry.engine_event = 4` to `proto/replay.proto`. Let the existing build regenerate Prost types. Preserve the field numbers, magic and network schema.
 - In the same commit, update all `ReplayIntentEntry` literals with `engine_event: None` or a shared constructor. At `d07279e` there are 25 across `src/world/instance.rs`, `src/replay/{player,recorder}.rs`, `tests/replay_determinism_test.rs` and `tests/spectator_integration_test.rs`. Recheck after integrating #75.
+- Introduce `ReplayRecordError` per §2 and update recording callers. Validate entries against the writer version before encoding in `to_bytes`. Return `InvalidEntry` for an engine event in v1 or an invalid payload combination. Preserve the error through `save_to_file` before opening the destination. Handle autosave and final flush errors explicitly without dropping entries or reporting a failed write as successful.
 - Add a static synthetic v1 fixture from the old writer plus independently encoded v2 fixtures with and without an event. Test wire decoding now. Keep the player restricted to v1 and ensure the v1 writer cannot serialize an engine event. Preserve the `version == 1` recording assertion.
 
 ### Commit 3 — Read v1 and v2 before changing the writer
 
-- Validate header versions and entry structure per §4. Require exactly one payload, reject empty variants and forbid engine events in v1. Check the target of `StopMovement` at application time, after earlier entries have run. Include `(tick, entry_index, entity_id)` in entry diagnostics.
+- Map malformed input to `ReplayError::Format` and preserve the F-02 diagnostics. Validate header versions and entry structure per §4. Require exactly one payload, reject empty variants and forbid engine events in v1. Check the target of `StopMovement` at application time, after earlier entries have run. Include `(tick, entry_index, entity_id)` in entry diagnostics.
 - Implement the shared Rust `apply_stop_movement` helper and dispatch it during replay. Unify verification, CSV export and broadcast around ordered entry processing and `tick_without_timeouts`. Preserve repeated frames at the same tick, Lua rejection semantics and independent spectator timeouts.
 - Exercise both fixture versions and invalid inputs through the readers. Confirm new recordings still use v1. Deploy reader support before enabling v2 output wherever readers and writers are upgraded separately.
 
 ### Commit 4 — Record v2 events and grace-entry checkpoints
 
 - In the same commit, switch `ReplayRecorder::new` and the assertion in `tests/recording_integration_test.rs` to version 2. Route the live timeout sweep through the shared helper and emit `StopMovement` in application order. Include the controlled P1.2 regressions from §6A.
+- Carry `ReplayRecordError` through the live capture path for v2. Keep the original failure available to the loop for reporting and future RoomManager integration. Never classify capture failures as playback desyncs.
 - **P1.2 production policy (option B).** Have the live stop helper report whether it changed velocity or navigation. Accumulate that fact across the room for this tick, separately from the ordered entries. A missing or filtered entry must not suppress the checkpoint request. Continue applying every transition in order, even after the first change.
 - After a successful tick, commit its entries and use PR #75's `record_state_checkpoint` for a grace-entry change or a periodic deadline. Deduplicate by tick, including tick zero and shutdown. Drop the tick-local request on any fatal error. Recording stays optional.
 - Calculate whether periodic autosave is due independently of checkpoint insertion. A grace-only checkpoint stays in memory until the next scheduled save or final flush. A coincident periodic deadline must still save exactly once on schedule. Keep the final flush even when the terminal checkpoint already exists.
@@ -121,6 +142,10 @@ Keep the v1 schema and writer unchanged. Include the F-01 and P1.1 regressions f
 ## 6. Future Acceptance Test Matrix
 
 ### A. Clean-Clone Reproducible CI Suite (Unit + Integration, Deterministic)
+
+**F-02 error contract (option C).** Test Rust variants as well as CLI behavior. In commit 1, verify that a mismatched checkpoint alone prints `Desync Tick:` with the correct tick. Cover decoding, format, script, execution, I/O and zero-checkpoint failures separately. Assert exit 1, no success and no desync marker in those cases. Preserve PR #75's `no checkpoints` assertion and verify that valid playback and CSV still work without checkpoints.
+
+In commit 2, reject a v1 engine event and a dual payload through both recording methods. Check the entry context and verify that a pre-existing destination stays unchanged. Exercise an I/O failure separately. In commits 3–5, retain negative cases with independent fixtures, confirm that valid v2 events serialize, and check that the CLI and the four cross-architecture runs retain the expected success and failure behavior.
 
 **F-01 script checks (option C).** Start in commit 1 with synthetic v1 fixtures and repeat for v2 in commit 3. Exercise the Rust APIs and all three CLI modes. Keep a matching checkpoint even when omitting Lua would leave canonical state unchanged.
 

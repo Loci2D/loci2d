@@ -69,6 +69,14 @@ All three consumers must stop at the first fatal error while applying an entry o
 
 A gameplay rejection (`Rejected`) remains part of the recorded execution. Run its callback once, preserve the resulting VM effects and continue. Keep execution failures distinct from invalid files, missing checkpoints and canonical hash mismatches (`DesyncReport`).
 
+#### Separate recording and playback errors (F-02, option C)
+
+Expose two public error types through `loci2d::replay`. `ReplayRecordError` distinguishes invalid entries, encoding failures and capture I/O errors so the authoritative loop can report a failed recording. `ReplayError` distinguishes input and output failures, decoding and format errors, unavailable verification, script failures, simulation failures and canonical state divergence. Preserve the underlying cause and relevant tick and entry context.
+
+Reserve `DesyncReport` and the CLI marker `Desync Tick:` exclusively for a mismatch between a recorded checkpoint and the computed canonical state. A replay without checkpoints remains playable and exportable if otherwise valid. Verification must fail with `no checkpoints`. Each failed playback command exits with code 1.
+
+This decision changes the pre-1.0 Rust API. It requires no new dependencies or changes to the wire protocol or replay format.
+
 ### 3. Discarded Alternatives
 
 | Alternative | Why Rejected |

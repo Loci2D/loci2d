@@ -69,6 +69,14 @@ Os três consumidores devem interromper a reprodução na primeira falha fatal a
 
 Uma rejeição pelas regras do jogo (`Rejected`) faz parte da execução gravada. Executar o callback uma vez, preservar os efeitos na VM e continuar. Distinguir falhas de execução de arquivos inválidos, ausência de checkpoints e divergências de hash canônico (`DesyncReport`).
 
+#### Separação dos erros de gravação e reprodução (F-02, opção C)
+
+Expor dois tipos públicos de erro em `loci2d::replay`. `ReplayRecordError` distingue entradas inválidas, falhas de codificação e erros de E/S da captura para que o loop autoritativo possa informar a falha da gravação. `ReplayError` distingue falhas de entrada e saída, erros de decodificação e formato, verificação indisponível, falhas de script e de simulação e divergência de estado canônico. Preservar a causa original e, quando aplicável, o contexto do tick e da entrada.
+
+Reservar `DesyncReport` e o marcador `Desync Tick:` da CLI exclusivamente para uma divergência entre um checkpoint gravado e o estado canônico calculado. Um replay válido sem checkpoints continua disponível para reprodução e exportação. A verificação deve falhar com a mensagem `no checkpoints`. Cada comando de reprodução que falhar encerra com código 1.
+
+Essa decisão altera a API Rust anterior à versão 1.0. Não exige novas dependências nem mudanças no protocolo de rede ou no formato do replay.
+
 ### 3. Alternativas Descartadas
 
 | Alternativa | Motivo da Rejeição |
