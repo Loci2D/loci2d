@@ -1,6 +1,6 @@
 # Phase 7 — Deterministic Engine Events in Replays (`ReplayHeader.version = 2`) Implementation Plan
 
-> **Status:** Draft for review (documentation-only round; no code, schema, test, or CI changes yet)
+> **Status:** Draft awaiting human approval. Architectural review complete. This round changes documentation only.
 >
 > **Architecture:** [ADR-0024](../adr/en/0024-deterministic-engine-events-in-replays.md) ([PT-BR](../adr/pt/0024-eventos-deterministicos-do-engine-em-replays.md)) · **Extends:** [ADR-0010](../adr/en/0010-event-sourced-replay-format.md) · **Phase Spec:** [phase7-multi-room-and-wan-spec.md](phase7-multi-room-and-wan-spec.md)
 >
@@ -103,6 +103,7 @@ Keep the v1 schema and writer unchanged. Include the F-01, F-02 playback and P1.
 - **F-03 (option B).** After input processing, `sweep_timeouts_for_loop()` samples `Instant::now()` once per room and delegates to `sweep_timeouts_for_loop_at(now)`. Pass that instant through `check_timeouts_at(now)` to `is_timed_out_at(now, timeout_secs)` and `is_grace_expired_at(now, grace_period_secs)`. Set every new `entered_at = now`. Never resample via `elapsed()` or a clock-reading wrapper inside the sweep.
 - Compare `now.saturating_duration_since(last_seen)` and `now.saturating_duration_since(entered_at)` against the respective `Duration::from_secs(...)` using `>=`. Keep the existing public methods as wrappers for direct callers, including the separate `Instance::tick` path. Use the narrowest visibility needed for the new helpers and tests. Keep replay on `tick_without_timeouts` and leave spectator timing independent.
 - In the same commit, switch `ReplayRecorder::new` and the assertion in `tests/recording_integration_test.rs` to version 2. Route the live timeout sweep through the shared helper and emit `StopMovement` in application order. Include the controlled P1.2 regressions from §6A.
+- **F-07 (ADR-0024 §5).** Set `player_name: String::new()` on every `StopMovement` entry. Keep the synthetic `Disconnect` name unchanged. Include the round-trip test in §6A.
 - Carry `ReplayRecordError` through the live capture path for v2. Keep the original failure available to the loop for reporting and future RoomManager integration. Never classify capture failures as playback desyncs.
 - **P1.2 production policy (option B).** Have the live stop helper report whether it changed velocity or navigation. Accumulate that fact across the room for this tick, separately from the ordered entries. A missing or filtered entry must not suppress the checkpoint request. Continue applying every transition in order, even after the first change.
 - After a successful tick, commit its entries and use PR #75's `record_state_checkpoint` for a grace-entry change or a periodic deadline. Deduplicate by tick, including tick zero and shutdown. Drop the tick-local request on any fatal error. Recording stays optional.
@@ -110,6 +111,7 @@ Keep the v1 schema and writer unchanged. Include the F-01, F-02 playback and P1.
 
 ### Commit 5 — Validate integration and cross-architecture playback
 
+- **F-07 (CI).** In `.github/workflows/ci.yml`, run `cargo build --locked --verbose` and `cargo test --locked --verbose` in both `test_x86_64` and `test_arm64`. The cross-verification jobs continue to run the downloaded native binaries without rebuilding.
 - Complete §6A, including the separate live UDP scenario and all four cross-architecture checks from P2.3. Keep the #75 shutdown E2E and the #63 regressions.
 - Retain an original v1 binary for historical audits before rolling out the v2 binary to `loci-arena`. Run the external checks in §6B separately from clean-clone CI.
 - After human approval, add the dated cross-reference to ADR-0010 in English and Portuguese.
@@ -184,6 +186,8 @@ Assert CLI exit 1 on failures, no success or `Desync Tick:` message and no CSV o
 - Give multiple sessions identical last activity. Assert that they enter grace together at `t1`, share `entered_at == t1` and survive another sweep at `t1` without duplicate events. Allow an older session to expire in the first sweep. At `t2`, require one disconnect and one leave callback per expiring entity.
 - Confirm zero grace still disconnects immediately without a stop. Clean up a missing entity independently of the grace deadline without a duplicate leave callback.
 
+**F-07 player name (commit 4).** Use a named player in the controlled grace scenario. Serialize and reopen the v2 recording. Assert that `StopMovement` retains the target ID and has an empty `player_name`, while the subsequent timeout `Disconnect` retains the player's name. In a separate copy, set a different nonempty name on the stop and confirm that playback still targets the recorded ID and verifies the same checkpoints.
+
 **P1.2 controlled tests (option A).** Compare canonical hashes in memory after every successful live and replay tick, including ticks without inputs. Exercise directional movement, navigation, resume and expiration. Assert the actual transition and event order independently of hash equality. Keep the production checkpoint schedule enabled in the recording under test.
 
 - With a periodic interval of 60, trigger two qualifying stops at tick 70 without client inputs. Expect two ordered entries, a single checkpoint at 70 and periodic checkpoints at 60 and 120. Assert autosaves at 60 and 120 only before shutdown. Repeat with a transition on a periodic deadline and normal shutdown on that same tick. Expect a single checkpoint, the scheduled save and the final flush.
@@ -223,7 +227,11 @@ Keep PR #75's shutdown E2E scenario and `LOCI_E2E_ARTIFACT_OUT` intact. Each arc
 
 ---
 
-## 7. Open Items Awaiting Review
+## 7. Review Outcome and Pending Decisions
+
+The architectural review is complete. F-01 through F-04, F-06 and F-07 are covered by the five planned commits above. The join ID collision (F-05, [issue #77](https://github.com/Loci2D/loci2d/issues/77)) and the benchmark fixes ([issue #78](https://github.com/Loci2D/loci2d/issues/78)) remain separate work.
+
+### Pending decisions
 
 1. Approve ADR-0024 (`ReplayHeader.version = 2`, `EngineEvent`, `StopMovement`) and this implementation plan.
 2. Confirm PR #75 integration ordering (wait for PR #75 merge into `develop` vs carry its diff directly when starting implementation).

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposta (Fase 7 — Pendente de Revisão Humana e Arquitetural)
+Proposta (Fase 7 — Revisão arquitetural concluída, aguardando aprovação humana)
 
 Estende a [ADR-0010](0010-formato-replay-event-sourcing.md) (que permanece Aceita e íntegra). Apoiada nas ADRs [0005](0005-serializacao-binaria-multilinguagem.md), [0007](0007-simulacao-deterministica-e-ponto-fixo.md), [0008](0008-ciclo-de-vida-sessao-e-identidade-cliente.md), [0011](0011-transmissao-espectador-replay-autoritativo.md), [0013](0013-navegacao-e-movimentacao-por-destino-autoritativa.md), [0014](0014-scripting-embutido-lua-e-command-buffer.md), [0017](0017-maquina-de-estados-do-ciclo-de-vida-e-timers-deterministicos.md) e [0022](0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md). Funciona em sala única e pode ser integrada antes do `RoomManager` (contexto da ADR-0023).
 
@@ -121,6 +121,8 @@ message ReplayIntentEntry {
   EngineEvent engine_event = 4; // Adicionado em ReplayHeader.version = 2
 }
 ```
+
+**Nome do jogador em `StopMovement` (F-07).** O gravador define `player_name` como `String::new()` para que o Proto3 omita o campo. O leitor identifica o alvo apenas por `entity_id` e ignora qualquer nome informado nesse evento. O comportamento de `Disconnect` permanece inalterado.
 
 **Impacto na API do Prost:** Adicionar `engine_event = 4` gera `pub engine_event: Option<EngineEvent>` em `ReplayIntentEntry`. Testes e helpers em Rust que constroem `ReplayIntentEntry` diretamente apenas adicionam `engine_event: None`.
 

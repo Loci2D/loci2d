@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (Phase 7 — Pending Human & Architectural Review)
+Proposed (Phase 7 — Architectural review complete, pending human approval)
 
 Extends [ADR-0010](0010-event-sourced-replay-format.md) (which remains Accepted and intact). Grounded in [ADR-0005](0005-cross-language-binary-serialization.md), [ADR-0007](0007-deterministic-simulation-and-fixed-point.md), [ADR-0008](0008-session-lifecycle-and-client-identity.md), [ADR-0011](0011-authoritative-spectator-replay-broadcasting.md), [ADR-0013](0013-server-authoritative-destination-steering-and-navigation.md), [ADR-0014](0014-embedded-lua-scripting-and-command-buffer.md), [ADR-0017](0017-match-lifecycle-and-deterministic-timers.md), and [ADR-0022](0022-v07-unified-protocol-multi-room-and-wan-sync.md). Works in single-room mode and is designed to integrate cleanly before `RoomManager` (ADR-0023 context).
 
@@ -121,6 +121,8 @@ message ReplayIntentEntry {
   EngineEvent engine_event = 4; // Added in ReplayHeader.version = 2
 }
 ```
+
+**Player name on `StopMovement` (F-07).** The writer sets `player_name` to `String::new()` so Proto3 omits the field. The reader identifies the target by `entity_id` alone and ignores any supplied name on this event. Existing `Disconnect` behavior stays unchanged.
 
 **Prost API Impact:** Adding `engine_event = 4` generates `pub engine_event: Option<EngineEvent>` on `ReplayIntentEntry`. Existing Rust tests and helpers constructing `ReplayIntentEntry` literals simply add `engine_event: None` (or use a shared constructor helper).
 
