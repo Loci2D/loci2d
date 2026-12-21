@@ -34,7 +34,7 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 | **Protobuf & Build** | `proto/replay.proto`, `build.rs` | Add `StopMovementEvent`, `EngineEvent`, and `ReplayIntentEntry.engine_event = 4`. `build.rs` already compiles `proto/replay.proto` via vendored `protoc`. Zero edits to `proto/game_packets.proto`. |
 | **Public Re-exports** | `src/network/packets.rs`, `src/network/mod.rs` | Automatically re-exports generated `EngineEvent` and `StopMovementEvent` via `pub use packets::*;`. |
 | **Instance & Timeouts** | `src/world/instance.rs`, `src/world/physics/navigation.rs` | Add shared `apply_stop_movement(&mut self, entity_id: u64)` helper (`velocity = ZERO` + `nav.clear()`). Update `check_timeouts()` / `sweep_timeouts_for_loop()` to emit `StopMovement` entries when grace entry mutates active velocity/navigation. Update `apply_replay_entry()` to dispatch `engine_event` cleanly and validate exclusive `intent` vs `engine_event` (`3` existing `ReplayIntentEntry` literals in `instance.rs`). |
-| **Game Loop & Recorder** | `src/game_loop/tick.rs`, `src/replay/recorder.rs` | Bump `ReplayHeader.version` to `2` in `ReplayRecorder::new`. Preserve PR #75 commit-after-tick and terminal checkpoint semantics. |
+| **Game Loop & Recorder** | `src/game_loop/tick.rs`, `src/replay/recorder.rs` | Bump `ReplayHeader.version` to `2` in `ReplayRecorder::new`. Preserve PR #75 commit-after-tick and terminal checkpoint semantics. Add one checkpoint per tick with a grace-entry mutation, independent of autosave (§3). |
 | **Replay Player (Unified Path)** | `src/replay/player.rs` | Validate `version` (`1` or `2`), reject invalid/unknown/empty/dual entries with `(tick, entry_index, entity_id)` context, unify `verify_determinism_with_instance`, `export_csv_with_instance`, and `broadcast_live` around a shared frame-application helper that preserves legacy repeated frames per tick and calls `instance.tick_without_timeouts(tick)`. |
 | **CLI Error Classification** | `src/main.rs` | Distinguish format/version errors, execution/script errors, and state-desync / 0-checkpoint unverifiable errors cleanly on `--replay --verify` / `--export-csv` / `--broadcast`. |
 | **Benchmark & Existing Tests** | `src/bin/benchmark.rs`, `tests/recording_integration_test.rs` (`L129` expects `version == 1`), `tests/replay_determinism_test.rs`, `tests/spectator_integration_test.rs`, `tests/lua_template_test.rs`, `tests/logging_and_csv_test.rs`, `tests/v07_protocol_sync_test.rs` | Update `ReplayIntentEntry` literals (`engine_event: None` or helper), update `recording_integration_test.rs` assertion to `version == 2`, and preserve PR #63 (`rejected intents` + timeout ordering) regressions. |
@@ -57,6 +57,9 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 2. **Phase B — Schema, `StopMovement` Helper, and Recorder (`v2`):**
    - Extend `proto/replay.proto` (`StopMovementEvent`, `EngineEvent`, `ReplayIntentEntry.engine_event = 4`).
    - Implement `Instance::apply_stop_movement` and wire both `check_timeouts` / `sweep_timeouts_for_loop` (live) and `apply_replay_entry` (replay) through it.
+   - **P1.2 production policy (option B).** Have the live stop helper report whether it changed velocity or navigation. Accumulate that fact across the room for this tick, separately from the ordered entries. A missing or filtered entry must not suppress the checkpoint request. Continue applying every transition in order, even after the first change.
+   - After a successful tick, commit its entries and use PR #75's `record_state_checkpoint` for a grace-entry change or a periodic deadline. Deduplicate by tick, including tick zero and shutdown. Drop the tick-local request on any fatal error. Recording stays optional.
+   - Calculate whether periodic autosave is due independently of checkpoint insertion. A grace-only checkpoint stays in memory until the next scheduled save or final flush. A coincident periodic deadline must still save exactly once on schedule. Keep the final flush even when the terminal checkpoint already exists.
    - Switch `ReplayRecorder::new` to `version = 2` (reconciled with PR #75).
 3. **Phase C — Tests, Rollout, and ADR-0010 Cross-Reference:**
    - Update `tests/recording_integration_test.rs` (`version == 2`) and `ReplayIntentEntry` literals across tests.
@@ -99,6 +102,12 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 
 **P1.1 regression tests (v1, first commit).** Use a synthetic replay with a valid checkpoint and a movement callback that raises a Lua error without changing canonical state. Confirm that verification, CSV export and broadcast each exit with code 1 and identify the failing entry even when the expected hash matches. Repeat with a fatal simulation error and assert the failing tick. Check that no failed tick is emitted and no success is reported. As a control, a callback that returns `false` and updates a Lua counter must run exactly once and allow subsequent ticks to verify (PR #63).
 
+**P1.2 controlled tests (option A).** Compare canonical hashes in memory after every successful live and replay tick, including ticks without inputs. Exercise directional movement, navigation, resume and expiration. Assert the actual transition and event order independently of hash equality. Keep the production checkpoint schedule enabled in the recording under test.
+
+- With a periodic interval of 60, trigger two qualifying stops at tick 70 without client inputs. Expect two ordered entries, a single checkpoint at 70 and periodic checkpoints at 60 and 120. Assert autosaves at 60 and 120 only before shutdown. Repeat with a transition on a periodic deadline and normal shutdown on that same tick. Expect a single checkpoint, the scheduled save and the final flush.
+- Cover tick zero, stationary entities with clear navigation, active rebind, zero grace and failure after a stop but before tick completion. Check that only successful mutations request extra coverage. Simulate loss of the entry before the recorder sees it and confirm that the live checkpoint survives.
+- For the negative fixture, move at tick 0, enter grace at tick 1 and expire at tick 2, with no intervening gameplay effects. Verify the original. In a copy, remove only `StopMovement` and keep the original hashes. Require `--verify` to exit 1 with a desync at tick 1. In a separate control, keep only the terminal checkpoint on the altered copy. Show that tick 1 differs in memory while tick 2 matches after removal of the entity and terminal-only verification passes.
+
 1. **Controlled `StopMovement` Semantics (Directional & Navigation):** Moving (`MoveIntent`) and navigating (`MoveToPositionIntent`) entities entering `GracePeriod` emit `StopMovement`, zero velocity, clear navigation (`nav.clear()`), preserve position/properties/timers/globals, and verify bit-exact against live canonical hashes.
 2. **Non-Emission Guards:** Stationary entities, active socket rebind, same-address rejoin without epoch change, and `grace_period_secs == 0` timeouts do **not** emit `StopMovement`.
 3. **Lifecycle & Order Combinations:**
@@ -108,12 +117,11 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
    - Multiple entities entering grace and others expiring on the **same tick**, including ticks with **zero client inputs**.
    - Mid-tick Lua `FatalError` aborts without committing partial frame or terminal checkpoint (PR #75).
 4. **Lua Isolation & Callback Guards:** Script that rejects `MoveIntent` (`on_move_intent` returns `false`) + counters in `on_move_intent`, `on_nav_intent`, `on_player_leave`: prove `StopMovement` still stops movement and triggers **zero** extra Lua callbacks.
-5. **Checkpoints, CSV, Spectator & UDP:** Periodic + terminal checkpoints verified; `export_csv` parity; `broadcast_live` spectator stream; separate live UDP grace-entry + resume test without fragile exact-sleep assumptions.
+5. **Checkpoints, CSV, Spectator & UDP:** Periodic, grace-entry and terminal checkpoints verified; `export_csv` parity; `broadcast_live` spectator stream; separate live UDP grace-entry + resume test without fragile exact-sleep assumptions.
 6. **Format & Validation Fixtures:**
    - Independent static `v1` fixture (bytes not produced by `v2` recorder) passes `--verify` cleanly.
    - `v2` fixtures with and without `StopMovement`.
    - Reject `version = 0`, `version = 3`, `v1` with `engine_event`, dual `intent + engine_event`, empty entry, empty `oneof`, missing `entity_id`, and `0`-checkpoint `--verify`.
-   - **Negative Proof Test:** Strip `StopMovement` from a recorded moving grace-period match and assert `--verify` detects a canonical state desync (`exit 1`).
    - Legacy reader test: assert `v1`-only reader rejects `v2` payloads cleanly.
    - Update `tests/recording_integration_test.rs` to assert `header.version == 2`.
    - CI `x86_64` ↔ `ARM64` cross-architecture `.loci` verification passes.

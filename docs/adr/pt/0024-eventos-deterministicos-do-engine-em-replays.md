@@ -13,7 +13,7 @@ Pela [ADR-0010](0010-formato-replay-event-sourcing.md), arquivos `.loci` registr
 1. `entity.velocity` é zerada (`DeterministicVector2::ZERO`).
 2. `entity.navigation` (quando `Some`) é limpa via `nav.clear()` (`src/world/physics/navigation.rs`).
 
-Tanto `entity.velocity` quanto `entity.navigation` entram diretamente em `compute_canonical_state_hash` (`src/replay/hash.rs`). Ao vivo, uma entidade em movimento ou navegação que entra em carência para imediatamente naquele tick; durante a reprodução de `.loci`, o `ReplayPlayer` (`src/replay/player.rs`) não reavalia relógio real nem timeouts de sessão, fazendo a entidade continuar se movendo ou navegando até retomar ou expirar, o que gera divergência de hash (`DesyncReport`) no checkpoint seguinte.
+O hash canônico inclui a velocidade e a navegação (`src/replay/hash.rs`). Se a reprodução omitir a parada, a entidade pode continuar se movendo enquanto sua contraparte ao vivo já parou. Uma desconexão posterior pode remover a entidade das duas simulações antes do próximo checkpoint periódico. Nesse caso, os hashes podem voltar a coincidir apesar da divergência anterior.
 
 ### Relação com a ADR-0010
 
@@ -113,7 +113,17 @@ message ReplayIntentEntry {
 Alinhado ao PR #75 (`fix/replay-checkpoints-v07-determinism`):
 - O encerramento normal (`stop` / `SIGINT` / `MatchState::Ended`) grava um checkpoint terminal no último tick concluído (`completed_tick`), sem duplicar checkpoint periódico e sem certificar estado parcialmente mutado após erro fatal Lua.
 - **Leitura vs. Verificação:** `ReplayPlayer::from_bytes` / `load_from_file` pode abrir arquivo sem checkpoints para playback ou CSV, mas `--verify` (`verify_determinism_with_instance`) **deve falhar explicitamente** (código `1`) quando `checkpoints.is_empty()`.
-- **Escopo de Auditoria:** Um `v1` com checkpoints comprova o estado apenas nos pontos gravados; o hash final calculado pela CLI sozinho não demonstra que havia checkpoint terminal.
+- **Alcance da verificação.** Tanto em v1 quanto em v2, a verificação compara o estado canônico apenas nos checkpoints gravados. O hash final exibido pela CLI, por si só, não comprova a existência de um checkpoint terminal.
+
+#### Checkpoints na entrada em carência (P1.2)
+
+**Produção (opção B).** Ao gravar em v2, solicitar um checkpoint sempre que a entrada em carência alterar de fato a velocidade ou a navegação conforme a seção 1. A solicitação deve partir da mutação ao vivo, independentemente de o gravador receber a entrada `StopMovement`. Uma entidade parada com navegação limpa, um rebind ativo ou um timeout com carência zero não geram checkpoint adicional.
+
+Após o sucesso da simulação, registrar uma única vez o estado canônico da sala ao final do tick, mesmo com várias transições ou sem entradas de clientes. Um checkpoint periódico ou terminal no mesmo tick também atende à solicitação. Descartar solicitações pendentes em caso de falha. Manter o calendário periódico e a frequência de salvamento automático em disco. Reutilizar o `ReplayCheckpoint` e o algoritmo de hash existentes.
+
+Essa política detecta a omissão da parada se os estados canônicos diferirem ao final do tick da transição. Diferenças que desapareçam dentro do próprio tick ou entre checkpoints posteriores podem passar despercebidas.
+
+**Testes controlados (opção A).** Comparar em memória os hashes ao vivo e da reprodução após cada tick concluído, independentemente do calendário de gravação. Remover apenas a parada de um replay de teste, preservar o checkpoint da transição e exigir uma divergência naquele tick. Incluir um controle em que a expiração faça os hashes terminais voltarem a coincidir.
 
 ## Consequências
 

@@ -13,7 +13,7 @@ Under [ADR-0010](0010-event-sourced-replay-format.md), `.loci` replays record di
 1. `entity.velocity` is set to `DeterministicVector2::ZERO`.
 2. `entity.navigation` (if `Some`) is cleared via `nav.clear()` (`src/world/physics/navigation.rs`).
 
-Both `entity.velocity` and `entity.navigation` are included directly in `compute_canonical_state_hash` (`src/replay/hash.rs`). During live play, a moving or navigating entity that enters grace period stops immediately on that tick; during `.loci` playback, `ReplayPlayer` (`src/replay/player.rs`) does not re-evaluate wall-clock session timeouts, so the entity keeps moving or navigating until it either resumes or expires, causing canonical state hash divergence (`DesyncReport`) at the very next checkpoint.
+The canonical hash includes both velocity and navigation (`src/replay/hash.rs`). If playback omits the stop, the entity can keep moving while its live counterpart has stopped. A later disconnect can remove the entity from both simulations before the next periodic checkpoint. In that case the hashes can agree again despite the earlier divergence.
 
 ### Relation to ADR-0010
 
@@ -113,7 +113,17 @@ message ReplayIntentEntry {
 Consistent with PR #75 (`fix/replay-checkpoints-v07-determinism`):
 - Normal shutdown (`stop` / `SIGINT` / `MatchState::Ended`) records a terminal checkpoint on the last completed tick (`completed_tick`) without duplicating an existing periodic checkpoint and without certifying partially mutated state after a fatal Lua error.
 - **Reading vs. Verification:** `ReplayPlayer::from_bytes` / `load_from_file` may load a 0-checkpoint `.loci` file for playback or CSV export, whereas `--verify` (`verify_determinism_with_instance`) **must fail explicitly** (exit code `1`) when `checkpoints.is_empty()`.
-- **Audit Scope Note:** A `v1` replay with checkpoints only proves determinism at its recorded checkpoints; computing a final CLI hash alone without a recorded terminal checkpoint does not prove terminal-tick parity.
+- **Audit scope.** For both v1 and v2, verification compares canonical state only at recorded checkpoints. The final hash printed by the CLI alone does not establish terminal coverage.
+
+#### Grace-entry checkpoints (P1.2)
+
+**Production (option B).** When recording v2, request a checkpoint whenever entering grace actually changes velocity or navigation under §1. Derive the request from the live mutation independently of whether the recorder receives a `StopMovement` entry. A stationary entity with clear navigation, an active rebind or a zero-grace timeout adds no checkpoint.
+
+After simulation succeeds, record the canonical end-of-tick state once for the entire room, even with multiple transitions or no client inputs. A periodic or terminal checkpoint on that tick also satisfies the request. Discard pending requests on failure. Keep the periodic schedule and disk autosave cadence unchanged. Use the existing `ReplayCheckpoint` and hash algorithm.
+
+This detects a missing stop if the canonical states differ at the end of the transition tick. Changes that cancel out within that tick or between later checkpoints can escape detection.
+
+**Controlled tests (option A).** Compare live and replay hashes after every completed tick in memory, independently of the recording schedule. Remove only the stop from a test replay, retain its transition checkpoint and require a desync at that tick. Include a control where expiration makes the terminal hashes agree again.
 
 ## Consequences
 
