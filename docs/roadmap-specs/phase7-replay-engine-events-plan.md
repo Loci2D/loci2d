@@ -40,7 +40,8 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 | **Script preparation (F-01)** | `src/main.rs`, `src/replay/player.rs`, `src/world/instance.rs` | Share script selection and validation across the CLI and Rust APIs. Reuse the recorder's script preparation and hashing rules. Preserve the bytes and hashes of existing recordings. |
 | **Replay Player (Unified Path)** | `src/replay/player.rs` | Validate `version` (`1` or `2`), reject invalid/unknown/empty/dual entries with `(tick, entry_index, entity_id)` context, unify `verify_determinism_with_instance`, `export_csv_with_instance`, and `broadcast_live` around a shared frame-application helper that preserves legacy repeated frames per tick and calls `instance.tick_without_timeouts(tick)`. |
 | **CLI Error Classification** | `src/main.rs` | Distinguish format/version errors, execution/script errors, and state-desync / 0-checkpoint unverifiable errors cleanly on `--replay --verify` / `--export-csv` / `--broadcast`. |
-| **Benchmark & Existing Tests** | `src/bin/benchmark.rs`, `tests/recording_integration_test.rs` (`L129` expects `version == 1`), `tests/replay_determinism_test.rs`, `tests/spectator_integration_test.rs`, `tests/lua_template_test.rs`, `tests/logging_and_csv_test.rs`, `tests/v07_protocol_sync_test.rs` | Update `ReplayIntentEntry` literals (`engine_event: None` or helper), update `recording_integration_test.rs` assertion to `version == 2`, and preserve PR #63 (`rejected intents` + timeout ordering) regressions. |
+| **Benchmark (F-06)** | `src/bin/benchmark.rs` | Limit changes to adapting the playback and recording error handling in commits 1 and 2. Track output isolation and the tick 60 divergence separately in [issue #78](https://github.com/Loci2D/loci2d/issues/78). |
+| **Existing Tests** | `tests/recording_integration_test.rs` (`L129` expects `version == 1`), `tests/replay_determinism_test.rs`, `tests/spectator_integration_test.rs`, `tests/lua_template_test.rs`, `tests/logging_and_csv_test.rs`, `tests/v07_protocol_sync_test.rs` | Update `ReplayIntentEntry` literals (`engine_event: None` or helper), update `recording_integration_test.rs` assertion to `version == 2`, and preserve PR #63 (`rejected intents` + timeout ordering) regressions. |
 | **CI & External Consumers** | `.github/workflows/ci.yml`, `loci-arena` (`chaos_3v3.py`, `sdk_headless_torture.py`, `soak_runner.py`) | Preserve the existing cross-architecture E2E replay and add a separate grace-entry replay per architecture (§6A, P2.3). `loci-arena` runners use a single `loci2d` binary for both `--record` and `--verify` (all set `CLIENT_TIMEOUT_SECS=100`). |
 
 ---
@@ -65,6 +66,8 @@ Accept the pre-1.0 Rust API change. Re-export both enums and the existing `Desyn
 ## 3. Ordered Implementation Sequence
 
 Use five independently buildable commits (P2.1). Include the tests for each change in its own commit. Run `cargo check --locked --all-targets` and `cargo test --locked` at each step. Keep the writer on v1 through commit 3.
+
+**Preserve the tracked v1 benchmark (F-06, all five commits).** Check the binary with `cargo check --locked --bin benchmark`. Running it writes `benchmark.loci` in the current directory, using v2 from commit 4 onward. If execution is necessary, build first and run the binary by absolute path from an empty temporary directory. Never regenerate or commit changes to the repository’s `benchmark.loci`. Before each commit, confirm `git diff --exit-code HEAD -- benchmark.loci` is clean.
 
 ### Commit 1 — Validate scripts and propagate fatal playback errors (F-01, P1.1)
 
@@ -198,7 +201,7 @@ Assert CLI exit 1 on failures, no success or `Desync Tick:` message and no CSV o
 4. **Lua Isolation & Callback Guards:** Script that rejects `MoveIntent` (`on_move_intent` returns `false`) + counters in `on_move_intent`, `on_nav_intent`, `on_player_leave`: prove `StopMovement` still stops movement and triggers **zero** extra Lua callbacks.
 5. **Checkpoints, CSV, Spectator & UDP:** Periodic, grace-entry and terminal checkpoints verified; `export_csv` parity; `broadcast_live` spectator stream; separate live UDP grace-entry + resume test without fragile exact-sleep assumptions.
 6. **Format & Validation Fixtures:**
-   - Independent static `v1` fixture (bytes not produced by `v2` recorder) passes `--verify` cleanly.
+   - Use the independent synthetic v1 fixture from commit 2 for a passing `--verify` test. The historical `benchmark.loci` already diverges at tick 60 on PR #75 and cannot serve as the positive control (F-06).
    - `v2` fixtures with and without `StopMovement`.
    - Reject `version = 0`, `version = 3`, `v1` with `engine_event`, dual `intent + engine_event`, empty entry, empty `oneof`, a missing `StopMovement` target at application time, and `0`-checkpoint `--verify`.
    - Update `tests/recording_integration_test.rs` to assert `header.version == 2`.
