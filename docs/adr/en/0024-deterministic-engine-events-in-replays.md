@@ -53,6 +53,14 @@ During replay playback (`ReplayPlayer` for `--verify`, `--export-csv`, and `--br
 - Advance world state via `instance.tick_without_timeouts(tick)`, **never** re-evaluating wall clock, `ClientSession` inactivity, or match timeouts.
 - Live spectator inactivity sweeps in `ReplayPlayer::broadcast_live` remain completely independent of simulation playback.
 
+#### One monotonic instant per live timeout sweep (F-03, option B)
+
+After processing the tick's inputs, each room samples the monotonic clock once at the start of its timeout sweep. Use that same instant for all inactivity checks, for every new `entered_at` and for all grace expiration checks. A deadline is reached when elapsed time equals or exceeds its configured duration.
+
+A session entering positive grace cannot expire **by elapsed time** in the same sweep. Other sessions may expire during that sweep. Preserve immediate disconnect for zero grace and independent cleanup when the entity no longer exists.
+
+Session deadlines still use elapsed time. Only the resulting operations and their application order enter the replay. The sampled instant stays outside the file and the canonical hash.
+
 #### Script validation before playback (F-01, option C)
 
 Apply the script version rule in ADR-0010 §2 to verification, CSV export and spectator broadcast, including their Rust APIs, for v1 and v2. Before tick 0, check both the recording and the execution source.

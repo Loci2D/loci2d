@@ -53,6 +53,14 @@ Na reprodução (`ReplayPlayer` em `--verify`, `--export-csv` e `--broadcast`):
 - Avançar o mundo via `instance.tick_without_timeouts(tick)`, **sem** reavaliar relógio real, sessões ou timeout da partida.
 - A limpeza de inatividade de espectadores em `ReplayPlayer::broadcast_live` permanece independente da simulação reproduzida.
 
+#### Um instante monotônico por varredura de timeouts ao vivo (F-03, opção B)
+
+Após processar as entradas do tick, cada sala consulta o relógio monotônico uma única vez no início da varredura de timeouts. Usar o mesmo instante para avaliar a inatividade de todas as sessões, definir cada novo `entered_at` e verificar todas as expirações de carência. O prazo é atingido quando o tempo decorrido é igual ou superior à duração configurada.
+
+Uma sessão que entra em carência positiva não pode expirar **por tempo decorrido** na mesma varredura. Outras sessões podem expirar nessa varredura. Preservar a desconexão imediata com carência zero e a limpeza independente quando a entidade já não existe.
+
+Os prazos de sessão continuam baseados em tempo decorrido. O replay registra apenas as operações resultantes e sua ordem de aplicação. O instante consultado fica fora do arquivo e do hash canônico.
+
 #### Validação dos scripts antes da reprodução (F-01, opção C)
 
 Aplicar a regra de versionamento de scripts da ADR-0010 §2 à verificação, à exportação CSV e à transmissão para espectadores, inclusive nas APIs Rust, em v1 e v2. Antes do tick 0, conferir tanto a gravação quanto a origem do script usado na execução.
