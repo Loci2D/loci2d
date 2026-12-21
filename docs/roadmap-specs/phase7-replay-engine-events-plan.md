@@ -1,0 +1,124 @@
+# Phase 7 — Deterministic Engine Events in Replays (`ReplayHeader.version = 2`) Implementation Plan
+
+> **Status:** Draft for review (documentation-only round; no code, schema, test, or CI changes yet)
+>
+> **Architecture:** [ADR-0024](../adr/en/0024-deterministic-engine-events-in-replays.md) ([PT-BR](../adr/pt/0024-eventos-deterministicos-do-engine-em-replays.md)) · **Extends:** [ADR-0010](../adr/en/0010-event-sourced-replay-format.md) · **Phase Spec:** [phase7-multi-room-and-wan-spec.md](phase7-multi-room-and-wan-spec.md)
+>
+> **Branch / Worktree:** `codex/adr0024-replay-engine-events` in separate worktree (`../loci2d-adr0024`) from `origin/develop` (`d07279e`, PR #74 merged). Original `feat/phase7-room-manager-and-ops` checkout (`a70bc0d` + uncommitted Rev. 3 docs) untouched.
+>
+> **PR #75 Status:** [`fix/replay-checkpoints-v07-determinism` (PR #75)](https://github.com/Loci2D/loci2d/pull/75) is **`OPEN`** at head `2018988` (`201898838b39aa4c085620fe2ee25b02f490ef46`) against `develop` (`d07279e`). Not merged/incorporated in this round; treated as an integration dependency below.
+>
+> **Non-Goals:** Zero changes to `proto/game_packets.proto`, `v0.7` wire `SCHEMA_VERSION = 1`, `sdk-love2d`, physics (`src/world/physics/collision.rs`), or `RoomManager` (ADR-0023 context — integrates independently in single-room mode first).
+
+---
+
+## 1. PR #75 Overlap & Integration Dependency
+
+Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
+- `src/game_loop/tick.rs` — commits `tick_entries` and updates `completed_tick` **only after** `instance.tick_without_timeouts(tick_count)` succeeds (`break 'game` on intent fatal error), then records a terminal checkpoint at `completed_tick` on shutdown.
+- `src/replay/recorder.rs` — adds `record_state_checkpoint(tick, &instance)` deduplicating against the periodic interval.
+- `src/replay/player.rs` — rejects `checkpoints.is_empty()` in `verify_determinism_with_instance` while still allowing playback/CSV export.
+- `tests/cli_e2e_replay_test.rs`, `tests/v07_protocol_sync_test.rs`, `README.md`, `README.pt-BR.md`.
+
+**Integration Plan:**
+- ADR-0024 implementation touches the exact same `GameLoop::start`, `ReplayRecorder`, and `ReplayPlayer` paths.
+- Before or at the start of ADR-0024 implementation, rebase onto `develop` once PR #75 merges (or explicitly carry its terminal-checkpoint + commit-after-tick semantics).
+- In `GameLoop::start`, `sweep_timeouts_for_loop()` already runs right before `tick_without_timeouts(tick_count)` and pushes entries into `tick_entries`, which PR #75 commits only after simulation succeeds. ADR-0024 appends `StopMovement` entries into that same `tick_entries` vector in application order.
+
+---
+
+## 2. Affected Surface Map
+
+| Area | Files | Impact |
+|---|---|---|
+| **Protobuf & Build** | `proto/replay.proto`, `build.rs` | Add `StopMovementEvent`, `EngineEvent`, and `ReplayIntentEntry.engine_event = 4`. `build.rs` already compiles `proto/replay.proto` via vendored `protoc`. Zero edits to `proto/game_packets.proto`. |
+| **Public Re-exports** | `src/network/packets.rs`, `src/network/mod.rs` | Automatically re-exports generated `EngineEvent` and `StopMovementEvent` via `pub use packets::*;`. |
+| **Instance & Timeouts** | `src/world/instance.rs`, `src/world/physics/navigation.rs` | Add shared `apply_stop_movement(&mut self, entity_id: u64)` helper (`velocity = ZERO` + `nav.clear()`). Update `check_timeouts()` / `sweep_timeouts_for_loop()` to emit `StopMovement` entries when grace entry mutates active velocity/navigation. Update `apply_replay_entry()` to dispatch `engine_event` cleanly and validate exclusive `intent` vs `engine_event` (`3` existing `ReplayIntentEntry` literals in `instance.rs`). |
+| **Game Loop & Recorder** | `src/game_loop/tick.rs`, `src/replay/recorder.rs` | Bump `ReplayHeader.version` to `2` in `ReplayRecorder::new`. Preserve PR #75 commit-after-tick and terminal checkpoint semantics. |
+| **Replay Player (Unified Path)** | `src/replay/player.rs` | Validate `version` (`1` or `2`), reject invalid/unknown/empty/dual entries with `(tick, entry_index, entity_id)` context, unify `verify_determinism_with_instance`, `export_csv_with_instance`, and `broadcast_live` around a shared frame-application helper that preserves legacy repeated frames per tick and calls `instance.tick_without_timeouts(tick)`. |
+| **CLI Error Classification** | `src/main.rs` | Distinguish format/version errors, execution/script errors, and state-desync / 0-checkpoint unverifiable errors cleanly on `--replay --verify` / `--export-csv` / `--broadcast`. |
+| **Benchmark & Existing Tests** | `src/bin/benchmark.rs`, `tests/recording_integration_test.rs` (`L129` expects `version == 1`), `tests/replay_determinism_test.rs`, `tests/spectator_integration_test.rs`, `tests/lua_template_test.rs`, `tests/logging_and_csv_test.rs`, `tests/v07_protocol_sync_test.rs` | Update `ReplayIntentEntry` literals (`engine_event: None` or helper), update `recording_integration_test.rs` assertion to `version == 2`, and preserve PR #63 (`rejected intents` + timeout ordering) regressions. |
+| **CI & External Consumers** | `.github/workflows/ci.yml`, `loci-arena` (`chaos_3v3.py`, `sdk_headless_torture.py`, `soak_runner.py`) | CI already cross-verifies `x86_64` ↔ `ARM64` `.loci` artifacts. `loci-arena` runners use a single `loci2d` binary for both `--record` and `--verify` (all set `CLIENT_TIMEOUT_SECS=100`). |
+
+---
+
+## 3. Ordered Implementation Sequence
+
+1. **Phase A — Readers & Playback Unification (`v1` + `v2`):**
+   - Add strict `ReplayHeader.version` (`1 | 2`) and `ReplayIntentEntry` validation (`v1` forbids `engine_event`; `v1/v2` require exclusive `intent` XOR `engine_event`; reject empty `oneof`s and missing target entities with `(tick, entry_index, entity_id)` diagnostics).
+   - Unify `ReplayPlayer` (`verify`, `export_csv`, `broadcast_live`) on a shared deterministic tick-application helper preserving repeated legacy frames per tick and calling `instance.tick_without_timeouts(tick)` (keeping spectator timeout cleanup independent in `broadcast_live`).
+   - Add static `v1` fixture tests before changing the recorder.
+2. **Phase B — Schema, `StopMovement` Helper, and Recorder (`v2`):**
+   - Extend `proto/replay.proto` (`StopMovementEvent`, `EngineEvent`, `ReplayIntentEntry.engine_event = 4`).
+   - Implement `Instance::apply_stop_movement` and wire both `check_timeouts` / `sweep_timeouts_for_loop` (live) and `apply_replay_entry` (replay) through it.
+   - Switch `ReplayRecorder::new` to `version = 2` (reconciled with PR #75).
+3. **Phase C — Tests, Rollout, and ADR-0010 Cross-Reference:**
+   - Update `tests/recording_integration_test.rs` (`version == 2`) and `ReplayIntentEntry` literals across tests.
+   - Implement the full Section 6 test matrix; verify CI `x86_64` ↔ `ARM64` parity.
+   - Archive an original `v1` binary (`v0.6.5-rev.8` / `d07279e`) for historical `v1`-only audits before rolling the `v2` binary into `loci-arena`.
+   - After human approval, add the single dated cross-reference note to ADR-0010 (EN and PT).
+
+---
+
+## 4. Compatibility Matrix
+
+| Reader | Input File | Expected Behavior |
+|---|---|---|
+| **Old (`v1`, `d07279e`)** | `v1` `.loci` | Reads and verifies normally (within `v1` limitations). |
+| **Old (`v1`, `d07279e`)** | `v2` `.loci` | Fails explicitly (`unsupported replay version` if version check added, or ignores unknown tag if unpatched — hence **must upgrade readers before deploying `v2` writers**). |
+| **New (`v2`)** | `v1` `.loci` (valid, `>= 1` checkpoint) | Reads and verifies up to its recorded checkpoints (no speculative `StopMovement` injection). |
+| **New (`v2`)** | `v1` `.loci` containing `engine_event` | **Rejected** explicitly with `(tick, entry_index, entity_id)` format error. |
+| **New (`v2`)** | `v2` `.loci` (valid, `>= 1` checkpoint) | Reads, dispatches `intent` / `engine_event` in order, and verifies deterministically. |
+| **New (`v2`)** | `0` or `>= 3` `.loci` | **Rejected** explicitly as unsupported format version. |
+| **New (`v2`)** | Empty/dual `ReplayIntentEntry`, empty `oneof`, missing entity | **Rejected** explicitly with `(tick, entry_index, entity_id)` diagnostic. |
+| **New (`v2`)** | `0`-checkpoint `.loci` | Loadable for `--replay` playback / `--export-csv`; **rejected (exit `1`)** by `--verify`. |
+
+---
+
+## 5. Evidence & Context (Separating Prior Review vs. Direct Checks)
+
+- **Prior Review Grace-Period Repro (Reported):** In `v0.7` loopback with `examples/lua-template/main.lua`, `seed = 42`, `30 Hz`, `checkpoint_interval = 5`, constant X movement (`0.125`), `grace_period_secs = 30`, and resume on another socket at `~1.25 s`: `10 s` timeout control passed `9/9`, whereas `1 s` timeout first diverged at checkpoint `35` (both resumed `epoch 1 -> 2`). Because `35` depends on wall-clock timing rather than being a fixed constant, the test suite must pair deterministic controlled-transition tests with a separate UDP test that does not rely on exact sleep timing.
+- **Historical Regressions (Directly Checked):** PR #63 and Trello `#153` addressed Lua-rejected intents and timeout ordering (`tests/replay_determinism_test.rs`). Do not conflate those prior fixes with grace-period `StopMovement`; preserve all existing regressions.
+- **Historical Round 2 Sample & Independent Physics Overflow:**
+  - The full Round 2 report recorded `5,412` verified runs; locally, `32` `.loci` files remain under `../loci-arena/replays/round2_heavy` (not versioned, private sample). Prior review reported `32/32` passing (`389` checkpoints, matching final hashes) on release `v0.6.5-rev.8` and `d07279e`.
+  - **Directly verified in code:** `src/world/physics/collision.rs:292` and `316` perform fixed-point division `(aabb.min.x - origin.x) / dir.x` and `(aabb.min.y - origin.y) / dir.y`, explaining why `11/32` files hit debug-mode arithmetic overflow. Tracked as a **separate** physics issue; physics is untouched in ADR-0024.
+  - **Historical Audit Command:** Force embedded script payload (`SCRIPT_PATH='' LOCI_LOG=info "$binario" --replay "$arquivo" --scripts-dir /nonexistent --verify`), confirm embedded script source in logs, and record build profile, git revision, map, file SHA-256, checkpoint count, and final hash (without publishing player PII).
+- **Arena Runner Timeout Configuration (Directly Checked):** `chaos_3v3.py`, `sdk_headless_torture.py`, and `soak_runner.py` in `../loci-arena` all set `CLIENT_TIMEOUT_SECS=100`, so short reconnects there only exercise active socket rebind. Round 3 must include explicit grace-period entry evidence alongside an active-rebind control without grace, without requiring full historical Round 2 re-runs solely for format evolution.
+
+---
+
+## 6. Future Acceptance Test Matrix
+
+### A. Clean-Clone Reproducible CI Suite (Unit + Integration, Deterministic)
+
+1. **Controlled `StopMovement` Semantics (Directional & Navigation):** Moving (`MoveIntent`) and navigating (`MoveToPositionIntent`) entities entering `GracePeriod` emit `StopMovement`, zero velocity, clear navigation (`nav.clear()`), preserve position/properties/timers/globals, and verify bit-exact against live canonical hashes.
+2. **Non-Emission Guards:** Stationary entities, active socket rebind, same-address rejoin without epoch change, and `grace_period_secs == 0` timeouts do **not** emit `StopMovement`.
+3. **Lifecycle & Order Combinations:**
+   - Resume after grace (does not restore prior velocity).
+   - Expiration after grace (fires `Disconnect` + `on_player_leave` once).
+   - Graceful shutdown during grace.
+   - Multiple entities entering grace and others expiring on the **same tick**, including ticks with **zero client inputs**.
+   - Mid-tick Lua `FatalError` aborts without committing partial frame or terminal checkpoint (PR #75).
+4. **Lua Isolation & Callback Guards:** Script that rejects `MoveIntent` (`on_move_intent` returns `false`) + counters in `on_move_intent`, `on_nav_intent`, `on_player_leave`: prove `StopMovement` still stops movement and triggers **zero** extra Lua callbacks.
+5. **Checkpoints, CSV, Spectator & UDP:** Periodic + terminal checkpoints verified; `export_csv` parity; `broadcast_live` spectator stream; separate live UDP grace-entry + resume test without fragile exact-sleep assumptions.
+6. **Format & Validation Fixtures:**
+   - Independent static `v1` fixture (bytes not produced by `v2` recorder) passes `--verify` cleanly.
+   - `v2` fixtures with and without `StopMovement`.
+   - Reject `version = 0`, `version = 3`, `v1` with `engine_event`, dual `intent + engine_event`, empty entry, empty `oneof`, missing `entity_id`, and `0`-checkpoint `--verify`.
+   - **Negative Proof Test:** Strip `StopMovement` from a recorded moving grace-period match and assert `--verify` detects a canonical state desync (`exit 1`).
+   - Legacy reader test: assert `v1`-only reader rejects `v2` payloads cleanly.
+   - Update `tests/recording_integration_test.rs` to assert `header.version == 2`.
+   - CI `x86_64` ↔ `ARM64` cross-architecture `.loci` verification passes.
+
+### B. Local Historical Regression & Future Arena Round 3
+
+- **Local Historical Audit:** Re-verify archived `v1` sample (`32` local Round 2 `.loci` files) with release binary using `--scripts-dir /nonexistent` to confirm `v1` backward-compatibility parity.
+- **Future Arena Round 3:** Run with `v2`-capable `loci2d` binary (`chaos_3v3.py`, `sdk_headless_torture.py`, `soak_runner.py`), plus explicit grace-period entry + resume scenario and active-rebind-only control.
+
+---
+
+## 7. Open Items Awaiting Review
+
+1. Approve ADR-0024 (`ReplayHeader.version = 2`, `EngineEvent`, `StopMovement`) and this implementation plan.
+2. Confirm PR #75 integration ordering (wait for PR #75 merge into `develop` vs carry its diff directly when starting implementation).
+3. Approve adding the dated cross-reference note to ADR-0010 (EN and PT) after ADR-0024 acceptance.

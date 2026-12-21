@@ -1,0 +1,128 @@
+# ADR 0024: Eventos Determinísticos do Engine em Replays (`ReplayHeader.version = 2` e `StopMovement`)
+
+## Status
+
+Proposta (Fase 7 — Pendente de Revisão Humana e Arquitetural)
+
+Estende a [ADR-0010](0010-formato-replay-event-sourcing.md) (que permanece Aceita e íntegra). Apoiada nas ADRs [0005](0005-serializacao-binaria-multilinguagem.md), [0007](0007-simulacao-deterministica-e-ponto-fixo.md), [0008](0008-ciclo-de-vida-sessao-e-identidade-cliente.md), [0011](0011-transmissao-espectador-replay-autoritativo.md), [0013](0013-navegacao-e-movimentacao-por-destino-autoritativa.md), [0014](0014-scripting-embutido-lua-e-command-buffer.md), [0017](0017-maquina-de-estados-do-ciclo-de-vida-e-timers-deterministicos.md) e [0022](0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md). Funciona em sala única e pode ser integrada antes do `RoomManager` (contexto da ADR-0023).
+
+## Contexto
+
+Pela [ADR-0010](0010-formato-replay-event-sourcing.md), arquivos `.loci` registram intenções discretas de clientes (`Join`, `Move`, `MoveToPos`, `Action`, `Disconnect`) carimbadas por `entity_id` em cada tick. Embora `sweep_timeouts_for_loop()` em `src/world/instance.rs` já emita um `DisconnectIntent` sintético quando a sessão expira (`grace_period_secs == 0` ou fim da carência), a entrada em carência não zero (`grace_period_secs > 0`, padrão `30 s`) em `Instance::check_timeouts()` altera o estado canônico da entidade **sem** gravar nenhum evento no replay:
+
+1. `entity.velocity` é zerada (`DeterministicVector2::ZERO`).
+2. `entity.navigation` (quando `Some`) é limpa via `nav.clear()` (`src/world/physics/navigation.rs`).
+
+Tanto `entity.velocity` quanto `entity.navigation` entram diretamente em `compute_canonical_state_hash` (`src/replay/hash.rs`). Ao vivo, uma entidade em movimento ou navegação que entra em carência para imediatamente naquele tick; durante a reprodução de `.loci`, o `ReplayPlayer` (`src/replay/player.rs`) não reavalia relógio real nem timeouts de sessão, fazendo a entidade continuar se movendo ou navegando até retomar ou expirar, o que gera divergência de hash (`DesyncReport`) no checkpoint seguinte.
+
+### Relação com a ADR-0010
+
+- A [ADR-0010](0010-formato-replay-event-sourcing.md) permanece **Aceita** e **inalterada** nesta rodada; o trecho de schema dela vale como referência histórica do `v1`.
+- Permanecem intactos Event Sourcing, `random_seed` e scripts iniciais, associação por `entity_id`, independência de sockets, simulação sequencial e checkpoints SHA-256 canônicos.
+- Após aprovação da ADR-0024, será acrescentada à ADR-0010 (em EN e PT) apenas uma referência datada à extensão.
+- Esta ADR **não** promete compatibilidade arbitrária entre versões distintas de física, scripts Lua ou runtime.
+
+## Decisão
+
+Adotamos a **Opção C: Eventos Internos Determinísticos do Engine na Sequência do Replay**, introduzindo `ReplayHeader.version = 2` com `EngineEvent` em `ReplayIntentEntry` e `StopMovement` como primeiro evento do engine.
+
+### 1. Operação Única `StopMovement` e Regras de Emissão
+
+- **Função Compartilhada em Rust (`apply_stop_movement`):** Tanto `Instance::check_timeouts()` ao vivo quanto `Instance::apply_replay_entry()` no replay executam exatamente a mesma operação Rust sobre `entity_id`:
+  - Define `entity.velocity = DeterministicVector2::ZERO`.
+  - Se `entity.navigation` for `Some(ref mut nav)`, chama `nav.clear()`.
+- **Condição Exata de Emissão:** Ao vivo, em `check_timeouts()`, quando uma sessão ativa entra em `SessionState::GracePeriod` (`grace_period_secs > 0`), `StopMovement` é emitido **somente se** a entidade existir e possuir estado canônico de movimento ativo (`entity.velocity != DeterministicVector2::ZERO` ou `entity.navigation.as_ref().is_some_and(|n| n.target.is_some() || !n.waypoints.is_empty() || n.current_waypoint_index != 0)`).
+  - Emitido **uma única vez** por transição aplicável, no tick exato em que ocorreu — **mesmo em ticks sem inputs de cliente**.
+  - Entidades paradas, rebind ativo de `SocketAddr`, re-join no mesmo endereço sem mudança de época e timeout com `grace_period_secs == 0` (que já emite `Disconnect`) **não** devem emitir `StopMovement`.
+- **Estado Preservado e Limites de Efeitos Colaterais:**
+  - Preserva existência da entidade, `position`, `properties`, colisores, `active_timers` e `globals`.
+  - **Não** invoca callbacks Lua (`on_move_intent`, `on_nav_intent`, `on_player_leave`).
+  - **Não** congela ticks futuros ([ADR-0017](0017-maquina-de-estados-do-ciclo-de-vida-e-timers-deterministicos.md)) e **não** restaura a velocidade anterior na retomada por `session_token`.
+  - A expiração efetiva continua disparando `Disconnect` e `on_player_leave` uma vez, como hoje.
+
+### 2. Ordem Exata do Loop Autoritativo e Reprodução
+
+Em todo tick ao vivo em `GameLoop::start` (`src/game_loop/tick.rs`):
+1. Aplicar intenções de clientes na ordem processada (preservando intenções rejeitadas por Lua que possam alterar a VM, conforme PR #63).
+2. Executar `sweep_timeouts_for_loop()`, emitindo `StopMovement` e/ou `Disconnect` na ordem determinística real de aplicação (inclusive quando várias entidades entram em carência e outras expiram no mesmo tick).
+3. Executar `instance.tick_without_timeouts(tick_count)` (`src/world/simulation.rs`).
+4. **Confirmar apenas após sucesso (alinhado ao PR #75):** Gravar `tick_entries` no `ReplayRecorder` e avançar `completed_tick` **somente depois** que `tick_without_timeouts` concluir sem erro; erro fatal Lua aborta sem certificar estado parcialmente mutado.
+
+Na reprodução (`ReplayPlayer` em `--verify`, `--export-csv` e `--broadcast`):
+- Consumir as entradas de cada tick na ordem gravada (preservando frames legados repetidos no mesmo tick).
+- Avançar o mundo via `instance.tick_without_timeouts(tick)`, **sem** reavaliar relógio real, sessões ou timeout da partida.
+- A limpeza de inatividade de espectadores em `ReplayPlayer::broadcast_live` permanece independente da simulação reproduzida.
+
+### 3. Alternativas Descartadas
+
+| Alternativa | Motivo da Rejeição |
+|---|---|
+| **Movimento neutro sintético `MoveIntent(0, 0)` via Lua** | Invoca `on_move_intent` (que Lua pode rejeitar ou usar para efeitos colaterais), não limpa `NavigationComponent` sem cooperação Lua e mistura input de jogador com ciclo de vida do engine. |
+| **Inferência por inatividade a partir dos ticks** | `CLIENT_TIMEOUT_SECS` depende de relógio real e tráfego não canônico (`PingIntent`, `ObstacleSyncRequest`) renova `last_seen` sem gerar entrada no replay ([ADR-0022](0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md)). |
+| **Patches crus de estado canônico** | Quebra o Event Sourcing da [ADR-0010](0010-formato-replay-event-sourcing.md), infla o `.loci` e mascara bugs de simulação em vez de reexecutar a operação autoritativa. |
+| **Mudar a regra ao vivo de parada na carência** | Deixar jogadores em carência deslizando por até 30 s prejudicaria a justiça da partida WAN ao vivo. |
+
+### 4. Exclusão de Dados Não Canônicos e Independência da Rede
+
+- `StopMovement` **não** carrega `session_token`, `access_token`, `SocketAddr`, `session_epoch`, `client_rtt_us`, heartbeats nem timestamps de relógio real.
+- `compute_canonical_state_hash` (`src/replay/hash.rs`) permanece **inalterado**.
+- `proto/game_packets.proto`, `SCHEMA_VERSION = 1` da rede `v0.7` e os SDKs de cliente permanecem **intactos**.
+
+### 5. Contrato de Armazenamento (`proto/replay.proto`, `ReplayHeader.version = 2`)
+
+Novas gravações usam `ReplayHeader.version = 2`, mantendo `magic = "LOCI_REPLAY"` e todos os números de tags existentes. `ReplayTickFrame.entries = 2` permanece uma única lista ordenada, mantendo `ClientIntent intent = 3` e acrescentando `EngineEvent engine_event = 4` em `ReplayIntentEntry` (sem renomeações gratuitas nos tipos gerados pelo Prost):
+
+```protobuf
+message StopMovementEvent {}
+
+message EngineEvent {
+  oneof event {
+    StopMovementEvent stop_movement = 1;
+  }
+}
+
+message ReplayIntentEntry {
+  uint64 entity_id = 1;
+  string player_name = 2;
+  ClientIntent intent = 3;
+  EngineEvent engine_event = 4; // Adicionado em ReplayHeader.version = 2
+}
+```
+
+**Impacto na API do Prost:** Adicionar `engine_event = 4` gera `pub engine_event: Option<EngineEvent>` em `ReplayIntentEntry`. Testes e helpers em Rust que constroem `ReplayIntentEntry` diretamente apenas adicionam `engine_event: None`.
+
+### 6. Validação na Leitura, Limite de Campos Desconhecidos e Evolução de Versão
+
+- **Versões Suportadas:** Leitores aceitam `ReplayHeader.version == 1 || ReplayHeader.version == 2` e rejeitam explicitamente `0` ou `>= 3` como versão não suportada.
+- **Validação por Entrada (Sem Descarte Silencioso):** Toda `ReplayIntentEntry` é validada com diagnóstico de `(tick, entry_index, entity_id)`:
+  - Em `version == 1`: presença de `engine_event.is_some()` é rejeitada (`v1` inválido).
+  - Em `version == 1` e `version == 2`: exige **exclusividade estrita** entre `intent` e `engine_event` (ambos `Some` ou ambos `None` é rejeitado).
+  - `ClientIntent { intent: None }` e `EngineEvent { event: None }` são rejeitados.
+  - `StopMovement` para `entity_id` inexistente é rejeitado em vez de ignorado silenciosamente.
+- **Ressalva do Prost para Campos Desconhecidos e Regra de Versão:** Como o `prost` descarta tags Protobuf desconhecidas no `decode()`, não se pode prometer detectar toda tag futura desconhecida na mesma versão. Logo, **qualquer futura semântica obrigatória que leitores antigos não possam ignorar DEVE incrementar `ReplayHeader.version` (`>= 3`)**.
+- **Sem Downgrade ou Reparo Especulativo:** Não há downgrade silencioso para `v1`, conversão automática nem reconstrução especulativa de eventos ausentes em arquivos `v1`.
+
+### 7. Checkpoints, Verificação e Semântica do PR #75
+
+Alinhado ao PR #75 (`fix/replay-checkpoints-v07-determinism`):
+- O encerramento normal (`stop` / `SIGINT` / `MatchState::Ended`) grava um checkpoint terminal no último tick concluído (`completed_tick`), sem duplicar checkpoint periódico e sem certificar estado parcialmente mutado após erro fatal Lua.
+- **Leitura vs. Verificação:** `ReplayPlayer::from_bytes` / `load_from_file` pode abrir arquivo sem checkpoints para playback ou CSV, mas `--verify` (`verify_determinism_with_instance`) **deve falhar explicitamente** (código `1`) quando `checkpoints.is_empty()`.
+- **Escopo de Auditoria:** Um `v1` com checkpoints comprova o estado apenas nos pontos gravados; o hash final calculado pela CLI sozinho não demonstra que havia checkpoint terminal.
+
+## Consequências
+
+**Positivas:**
+- **Determinismo na Carência:** Entidades em movimento/navegação que entram em carência passam a produzir hashes idênticos ao vivo e na reprodução `.loci`.
+- **Event Sourcing Limpo:** Preserva ADR-0010, ADR-0014 e ADR-0022 sem poluir callbacks Lua, pacotes de rede ou hash canônico.
+- **Evolução Segura:** `v1` segue legível para auditorias históricas enquanto `v2` traz eventos tipados e validados.
+
+**Negativas:**
+- **Coordenação com Consumidores Externos:** Consumidores como a `loci-arena` que usam o mesmo binário para `--record` e `--verify` precisam atualizar para o binário com suporte `v2` (preservando um binário original `v0.6.5-rev.8`/`d07279e` para auditoria estrita `v1`).
+- **Atualização de Literais Prost:** Testes Rust que instanciam `ReplayIntentEntry` diretamente devem incluir `engine_event: None`.
+
+## Pendências e Próximos Passos
+
+1. **Revisão Humana e Aprovação:** Aprovar ADR-0024 (EN/PT) e [phase7-replay-engine-events-plan.md](../../roadmap-specs/phase7-replay-engine-events-plan.md) antes de codificar.
+2. **Coordenação com PR #75:** Reconciliar com o PR #75 (`fix/replay-checkpoints-v07-determinism`, `OPEN` em `2018988`) antes ou durante a implementação para manter checkpoint terminal e commit pós-simulação.
+3. **Nota Datada na ADR-0010:** Após aprovação, adicionar apenas uma referência datada na ADR-0010 (EN e PT) apontando para a ADR-0024.
+4. **Investigação Separada de Física:** Tratar à parte o overflow em debug observado em 11/32 replays da Rodada 2 em `src/world/physics/collision.rs:292/316`, sem alterar a física nesta correção.
