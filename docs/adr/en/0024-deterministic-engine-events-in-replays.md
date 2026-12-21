@@ -36,6 +36,7 @@ We adopt **Option C: Deterministic Internal Engine Events in Replay Order**, int
   - Stationary entities, active `SocketAddr` rebinds, same-address rejoins without epoch change, and timeouts with `grace_period_secs == 0` (which already emit `Disconnect`) must **not** emit `StopMovement`.
 - **Preserved State & Side-Effect Boundaries:**
   - Preserves entity existence, `position`, `properties`, colliders, `active_timers`, and `globals`.
+  - Preserves `next_entity_id` and `next_obstacle_id`. In `Instance::apply_replay_entry`, return immediately after the shared `apply_stop_movement` helper succeeds, before any client-intent ID bookkeeping (F-04).
   - Does **not** invoke Lua callbacks (`on_move_intent`, `on_nav_intent`, `on_player_leave`).
   - Does **not** freeze future ticks ([ADR-0017](0017-match-lifecycle-and-deterministic-timers.md)) and does **not** restore prior velocity on `session_token` resume.
   - Eventual grace expiration continues firing `Disconnect` and `on_player_leave` once, identically to today.
@@ -125,12 +126,18 @@ message ReplayIntentEntry {
 
 ### 6. Reader Validation, Unknown-Field Limits, and Version Policy
 
+#### Validation order and entry diagnostics (F-04)
+
+`ReplayPlayer::from_bytes` (also used by `load_from_file`) decodes with Prost (`ReplayError::Decode`), checks the header, magic and version, then validates the structure of every entry in the file. Header and entry violations are `ReplayError::Format`. Only after this pass may verification reject an empty checkpoint list (`Unverifiable`, PR #75). Both the CLI and Rust APIs perform that check before script preparation or validation (F-01). Playback and CSV skip the checkpoint requirement.
+
+For each logical tick, concatenate its frames in file order, even if separated by other ticks. Preserve the order within each frame. `entry_index` starts at zero for each distinct tick and continues across its frames. Use this index for recording, loading and application errors. Apply the combined entries once in that order, then advance the simulation once for the tick.
+
 - **Supported Versions:** Readers accept `ReplayHeader.version == 1 || ReplayHeader.version == 2` and explicitly reject `0` or `>= 3` as an unsupported replay format version.
 - **Per-Entry Validation (No Silent Skipping):** Every `ReplayIntentEntry` is validated with `(tick, entry_index, entity_id)` diagnostics:
   - In `version == 1`: `engine_event.is_some()` is rejected (invalid `v1` payload).
   - In `version == 1` and `version == 2`: an entry must have **exact exclusivity** between `intent` and `engine_event` (having both `Some` or both `None` is rejected).
   - `ClientIntent { intent: None }` and `EngineEvent { event: None }` are rejected.
-  - `StopMovement` targeting an unknown/missing `entity_id` is rejected rather than silently ignored.
+- **At application time only**, check that the `StopMovement` target exists after all preceding entries for that tick. An earlier entry may have created or removed it. A missing target is `ReplayError::Format` with the same `(tick, entry_index, entity_id)` context.
 - **Prost Unknown-Field Caveat & Version Bump Rule:** Because `prost` discards unknown Protobuf wire tags during `decode()`, a `v2` reader cannot promise to detect arbitrary future field tags encoded under `version = 2`. Therefore, **any future mandatory engine event or replay semantics that older readers must not skip MUST increment `ReplayHeader.version` (`>= 3`)**.
 - **No Silent Downgrade / Speculative Repair:** `ReplayRecorder` never silently downgrades to `v1`, never auto-converts `v1` files to `v2`, and never speculatively injects `StopMovement` into `v1` recordings.
 

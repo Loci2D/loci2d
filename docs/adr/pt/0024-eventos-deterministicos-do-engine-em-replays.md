@@ -36,6 +36,7 @@ Adotamos a **Opção C: Eventos Internos Determinísticos do Engine na Sequênci
   - Entidades paradas, rebind ativo de `SocketAddr`, re-join no mesmo endereço sem mudança de época e timeout com `grace_period_secs == 0` (que já emite `Disconnect`) **não** devem emitir `StopMovement`.
 - **Estado Preservado e Limites de Efeitos Colaterais:**
   - Preserva existência da entidade, `position`, `properties`, colisores, `active_timers` e `globals`.
+  - Preserva `next_entity_id` e `next_obstacle_id`. Em `Instance::apply_replay_entry`, retornar logo após o sucesso do helper compartilhado `apply_stop_movement`, antes de qualquer ajuste de IDs das intenções de cliente (F-04).
   - **Não** invoca callbacks Lua (`on_move_intent`, `on_nav_intent`, `on_player_leave`).
   - **Não** congela ticks futuros ([ADR-0017](0017-maquina-de-estados-do-ciclo-de-vida-e-timers-deterministicos.md)) e **não** restaura a velocidade anterior na retomada por `session_token`.
   - A expiração efetiva continua disparando `Disconnect` e `on_player_leave` uma vez, como hoje.
@@ -125,12 +126,18 @@ message ReplayIntentEntry {
 
 ### 6. Validação na Leitura, Limite de Campos Desconhecidos e Evolução de Versão
 
+#### Ordem de validação e diagnóstico por entrada (F-04)
+
+`ReplayPlayer::from_bytes` (também usado por `load_from_file`) decodifica com Prost (`ReplayError::Decode`), verifica o cabeçalho, a assinatura `LOCI_REPLAY` e a versão, depois valida a estrutura de todas as entradas do arquivo. Violações de cabeçalho ou de estrutura geram `ReplayError::Format`. Só após essa etapa a verificação pode rejeitar a ausência de checkpoints (`Unverifiable`, PR #75). Tanto a CLI quanto as APIs Rust fazem essa checagem antes de preparar ou validar scripts (F-01). Reprodução e exportação CSV dispensam checkpoints.
+
+Para cada tick lógico, concatenar os frames na ordem do arquivo, mesmo quando houver outros ticks entre eles. Preservar a ordem interna de cada frame. O `entry_index` começa em zero para cada tick distinto e continua entre os frames desse tick. Usar esse índice nos erros de gravação, leitura e aplicação. Aplicar as entradas nessa ordem uma única vez e avançar a simulação uma vez por tick.
+
 - **Versões Suportadas:** Leitores aceitam `ReplayHeader.version == 1 || ReplayHeader.version == 2` e rejeitam explicitamente `0` ou `>= 3` como versão não suportada.
 - **Validação por Entrada (Sem Descarte Silencioso):** Toda `ReplayIntentEntry` é validada com diagnóstico de `(tick, entry_index, entity_id)`:
   - Em `version == 1`: presença de `engine_event.is_some()` é rejeitada (`v1` inválido).
   - Em `version == 1` e `version == 2`: exige **exclusividade estrita** entre `intent` e `engine_event` (ambos `Some` ou ambos `None` é rejeitado).
   - `ClientIntent { intent: None }` e `EngineEvent { event: None }` são rejeitados.
-  - `StopMovement` para `entity_id` inexistente é rejeitado em vez de ignorado silenciosamente.
+- **Somente na aplicação**, verificar se o alvo de `StopMovement` existe após as entradas anteriores do tick. Uma delas pode ter criado ou removido a entidade. Alvo ausente gera `ReplayError::Format` com o mesmo contexto `(tick, entry_index, entity_id)`.
 - **Ressalva do Prost para Campos Desconhecidos e Regra de Versão:** Como o `prost` descarta tags Protobuf desconhecidas no `decode()`, não se pode prometer detectar toda tag futura desconhecida na mesma versão. Logo, **qualquer futura semântica obrigatória que leitores antigos não possam ignorar DEVE incrementar `ReplayHeader.version` (`>= 3`)**.
 - **Sem Downgrade ou Reparo Especulativo:** Não há downgrade silencioso para `v1`, conversão automática nem reconstrução especulativa de eventos ausentes em arquivos `v1`.
 
