@@ -1,6 +1,7 @@
 // Replay player for deterministic match playback and offline verification (ADR-0010, ADR-0011).
 
 use super::csv::{CsvExportReport, CsvTelemetryWriter};
+use super::error::validate_replay_entries;
 pub use super::error::ReplayError;
 use super::hash::compute_canonical_state_hash;
 use crate::network::InboundClientPacket;
@@ -125,12 +126,23 @@ impl ReplayPlayer {
                 ),
             });
         }
-        if header.version != 1 {
+        if header.version != 1 && header.version != 2 {
             return Err(ReplayError::Format {
                 tick: None,
                 entry_index: None,
                 entity_id: None,
-                message: format!("Unsupported replay version: {}, expected 1", header.version),
+                message: format!(
+                    "Unsupported replay version: {}, expected 1 or 2",
+                    header.version
+                ),
+            });
+        }
+        if let Err(err) = validate_replay_entries(header.version, &replay.frames) {
+            return Err(ReplayError::Format {
+                tick: Some(err.tick),
+                entry_index: Some(err.entry_index),
+                entity_id: Some(err.entity_id),
+                message: err.reason,
             });
         }
 
@@ -320,6 +332,30 @@ impl ReplayPlayer {
         Ok(instance)
     }
 
+    fn collect_entries_by_tick(&self) -> (BTreeMap<u64, Vec<&ReplayIntentEntry>>, u64) {
+        let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
+        for frame in &self.replay.frames {
+            entries_by_tick
+                .entry(frame.tick)
+                .or_default()
+                .extend(frame.entries.iter());
+        }
+        let end_tick = entries_by_tick
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .max(
+                self.replay
+                    .checkpoints
+                    .iter()
+                    .map(|c| c.tick)
+                    .max()
+                    .unwrap_or(0),
+            );
+        (entries_by_tick, end_tick)
+    }
+
     fn apply_tick_entries(
         instance: &mut Instance,
         tick: u64,
@@ -374,27 +410,13 @@ impl ReplayPlayer {
         self.ensure_verifiable()?;
         self.validate_prepared_instance(instance)?;
 
-        let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
-        for frame in &self.replay.frames {
-            entries_by_tick
-                .entry(frame.tick)
-                .or_default()
-                .extend(frame.entries.iter());
-        }
-
+        let (entries_by_tick, end_tick) = self.collect_entries_by_tick();
         let checkpoints_by_tick: BTreeMap<u64, &ReplayCheckpoint> = self
             .replay
             .checkpoints
             .iter()
             .map(|c| (c.tick, c))
             .collect();
-
-        let end_tick = entries_by_tick
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .max(checkpoints_by_tick.keys().next_back().copied().unwrap_or(0));
 
         for tick in 0..=end_tick {
             Self::apply_tick_entries(
@@ -458,26 +480,7 @@ impl ReplayPlayer {
     ) -> Result<CsvExportReport, ReplayError> {
         self.validate_prepared_instance(instance)?;
 
-        let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
-        for frame in &self.replay.frames {
-            entries_by_tick
-                .entry(frame.tick)
-                .or_default()
-                .extend(frame.entries.iter());
-        }
-        let end_tick = entries_by_tick
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .max(
-                self.replay
-                    .checkpoints
-                    .iter()
-                    .map(|c| c.tick)
-                    .max()
-                    .unwrap_or(0),
-            );
+        let (entries_by_tick, end_tick) = self.collect_entries_by_tick();
 
         let mut csv = CsvTelemetryWriter::create(&output_path)?;
         for tick in 0..=end_tick {
@@ -559,22 +562,7 @@ impl ReplayPlayer {
         let tick_duration = Duration::from_secs_f64(1.0 / base_tick_hz);
         let max_accumulator = tick_duration * 5;
 
-        let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
-        for frame in &self.replay.frames {
-            entries_by_tick
-                .entry(frame.tick)
-                .or_default()
-                .extend(frame.entries.iter());
-        }
-
-        let end_tick = entries_by_tick.keys().next_back().copied().unwrap_or(0).max(
-            self.replay
-                .checkpoints
-                .iter()
-                .map(|c| c.tick)
-                .max()
-                .unwrap_or(0),
-        );
+        let (entries_by_tick, end_tick) = self.collect_entries_by_tick();
 
         // Track connected spectator clients (SocketAddr -> last activity timestamp)
         let mut spectators: BTreeMap<SocketAddr, Instant> = BTreeMap::new();

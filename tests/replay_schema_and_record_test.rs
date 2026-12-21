@@ -227,17 +227,17 @@ fn generate_static_fixtures() {
 }
 
 #[test]
-fn static_v1_control_verifies_and_v2_fixtures_decode_but_are_rejected_by_v1_reader() {
+fn static_v1_control_and_v2_fixtures_load_and_verify() {
     let dir = fixture_dir();
 
-    // v1 fixture passes verification on the v1 reader
+    // v1 fixture passes verification on the dual v1/v2 reader
     let v1_path = dir.join("synthetic_v1_control.loci");
     let mut v1_player = ReplayPlayer::load_from_file(&v1_path).expect("load v1 control");
     assert_eq!(v1_player.header().version, 1);
     let report = v1_player.verify_determinism().expect("v1 control verifies");
     assert_eq!(report.verified_checkpoints, 2);
 
-    // v2 fixtures decode cleanly at Prost wire level
+    // v2 fixtures decode cleanly at Prost wire level AND verify via ReplayPlayer
     let v2_no_events_bytes = std::fs::read(dir.join("synthetic_v2_no_events.loci")).unwrap();
     let v2_no_events = ReplayFile::decode(&v2_no_events_bytes[..]).unwrap();
     assert_eq!(v2_no_events.header.as_ref().unwrap().version, 2);
@@ -257,12 +257,21 @@ fn static_v1_control_verifies_and_v2_fixtures_decode_but_are_rejected_by_v1_read
         })
     ));
 
-    // In Commit 2, ReplayPlayer still restricts to v1 only
-    for bytes in [&v2_no_events_bytes, &v2_stop_bytes] {
-        let err = ReplayPlayer::from_bytes(bytes).err().unwrap();
-        assert!(matches!(err, ReplayError::Format { .. }));
-        assert!(err.to_string().contains("Unsupported replay version: 2"));
+    for (name, bytes, expected_cps) in [
+        ("v2_no_events", &v2_no_events_bytes, 2usize),
+        ("v2_stop_movement", &v2_stop_bytes, 3usize),
+    ] {
+        let mut player = ReplayPlayer::from_bytes(bytes).expect(name);
+        let report = player.verify_determinism().expect(name);
+        assert_eq!(report.verified_checkpoints, expected_cps, "{name}");
     }
+
+    // Unsupported versions are still rejected explicitly
+    let mut v3 = v2_no_events.clone();
+    v3.header.as_mut().unwrap().version = 3;
+    let err = ReplayPlayer::from_bytes(&v3.encode_to_vec()).err().unwrap();
+    assert!(matches!(err, ReplayError::Format { .. }));
+    assert!(err.to_string().contains("Unsupported replay version: 3"));
 }
 
 #[test]

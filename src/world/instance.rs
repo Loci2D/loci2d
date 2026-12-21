@@ -1539,18 +1539,67 @@ impl Instance {
         self.sessions.keys().copied().collect()
     }
 
-    /// Applies a recorded replay intent entry directly by entity_id without requiring network sockets.
+    /// Applies the canonical `StopMovement` operation to `entity_id` (ADR-0024):
+    /// zeroes `velocity` and clears `navigation` if present.
+    ///
+    /// Returns `None` if the entity does not exist, `Some(true)` if velocity or navigation
+    /// actually changed, or `Some(false)` if the entity was already stationary with clear navigation.
+    pub fn apply_stop_movement(&mut self, entity_id: u64) -> Option<bool> {
+        let entity = self.entities.get_mut(&entity_id)?;
+        let had_velocity = entity.velocity != DeterministicVector2::ZERO;
+        let had_navigation = entity.navigation.as_ref().is_some_and(|n| {
+            n.target.is_some() || !n.waypoints.is_empty() || n.current_waypoint_index != 0
+        });
+        entity.velocity = DeterministicVector2::ZERO;
+        if let Some(ref mut nav) = entity.navigation {
+            nav.clear();
+        }
+        Some(had_velocity || had_navigation)
+    }
+
+    /// Applies a recorded replay intent or engine event entry directly by `entity_id`
+    /// without requiring network sockets.
     pub fn apply_replay_entry(
         &mut self,
         entry: &ReplayIntentEntry,
     ) -> Result<(), ReplayEntryError> {
-        let Some(ClientIntent {
-            intent: Some(ref inner_intent),
-        }) = entry.intent
-        else {
-            return Err(ReplayEntryError::Format(
-                "Replay entry is missing a client intent payload".to_string(),
-            ));
+        let inner_intent = match (&entry.intent, &entry.engine_event) {
+            (Some(_), Some(_)) => {
+                return Err(ReplayEntryError::Format(
+                    "Replay entry cannot contain both intent and engine_event".to_string(),
+                ));
+            }
+            (None, None) => {
+                return Err(ReplayEntryError::Format(
+                    "Replay entry must contain either intent or engine_event".to_string(),
+                ));
+            }
+            (None, Some(ee)) => match &ee.event {
+                Some(crate::network::packets::engine_event::Event::StopMovement(_)) => {
+                    // ADR-0024 (F-07): identify target by entity_id alone and ignore player_name.
+                    if self.apply_stop_movement(entry.entity_id).is_none() {
+                        return Err(ReplayEntryError::Format(format!(
+                            "StopMovement target entity {} does not exist",
+                            entry.entity_id
+                        )));
+                    }
+                    // ADR-0024 (F-04): return immediately before any client-intent ID bookkeeping.
+                    return Ok(());
+                }
+                None => {
+                    return Err(ReplayEntryError::Format(
+                        "EngineEvent payload is empty".to_string(),
+                    ));
+                }
+            },
+            (Some(ci), None) => match ci.intent.as_ref() {
+                Some(intent) => intent,
+                None => {
+                    return Err(ReplayEntryError::Format(
+                        "ClientIntent payload is empty".to_string(),
+                    ));
+                }
+            },
         };
 
         let is_resume =
