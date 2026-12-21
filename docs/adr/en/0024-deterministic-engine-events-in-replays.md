@@ -53,6 +53,12 @@ During replay playback (`ReplayPlayer` for `--verify`, `--export-csv`, and `--br
 - Advance world state via `instance.tick_without_timeouts(tick)`, **never** re-evaluating wall clock, `ClientSession` inactivity, or match timeouts.
 - Live spectator inactivity sweeps in `ReplayPlayer::broadcast_live` remain completely independent of simulation playback.
 
+#### Replay execution failures
+
+All three consumers must stop at the first fatal error while applying an entry or advancing the simulation. Return an execution error with the tick and, for entry failures, the entry index and entity ID. The CLI must exit with code 1 even if the canonical hash would match. Never report success. Omit the failed tick from CSV output and spectator snapshots.
+
+A gameplay rejection (`Rejected`) remains part of the recorded execution. Run its callback once, preserve the resulting VM effects and continue. Keep execution failures distinct from invalid files, missing checkpoints and canonical hash mismatches (`DesyncReport`).
+
 ### 3. Discarded Alternatives
 
 | Alternative | Why Rejected |

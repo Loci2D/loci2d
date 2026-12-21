@@ -44,6 +44,12 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 
 ## 3. Ordered Implementation Sequence
 
+**First implementation commit — Propagate fatal playback errors (P1.1).** Keep the v1 schema and writer unchanged in this commit. Include the regression tests below in the same commit, before introducing v2.
+
+- Return a fallible result from `Instance::apply_replay_entry` and propagate `IntentResult::FatalError` with its cause. Keep the existing `Rejected` behavior, including cleanup after a rejected fresh join and any effects on the Lua VM. Update callers to handle the result.
+- Propagate entry and simulation errors through verification, CSV export and spectator broadcast to `src/main.rs`. Replace log-and-continue and playback panics with explicit errors. Report the tick and, when applicable, entry index and entity ID. Keep execution errors distinct from format errors, unavailable verification and state desync. Preserve PR #75's zero-checkpoint failure.
+- On failure, exit with code 1 before checking the failed tick's hash, exporting its rows or broadcasting its snapshot. Never announce success or send the normal terminal snapshot for a failed broadcast. Keep this behavior when unifying playback in Phase A.
+
 1. **Phase A — Readers & Playback Unification (`v1` + `v2`):**
    - Add strict `ReplayHeader.version` (`1 | 2`) and `ReplayIntentEntry` validation (`v1` forbids `engine_event`; `v1/v2` require exclusive `intent` XOR `engine_event`; reject empty `oneof`s and missing target entities with `(tick, entry_index, entity_id)` diagnostics).
    - Unify `ReplayPlayer` (`verify`, `export_csv`, `broadcast_live`) on a shared deterministic tick-application helper preserving repeated legacy frames per tick and calling `instance.tick_without_timeouts(tick)` (keeping spectator timeout cleanup independent in `broadcast_live`).
@@ -90,6 +96,8 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 ## 6. Future Acceptance Test Matrix
 
 ### A. Clean-Clone Reproducible CI Suite (Unit + Integration, Deterministic)
+
+**P1.1 regression tests (v1, first commit).** Use a synthetic replay with a valid checkpoint and a movement callback that raises a Lua error without changing canonical state. Confirm that verification, CSV export and broadcast each exit with code 1 and identify the failing entry even when the expected hash matches. Repeat with a fatal simulation error and assert the failing tick. Check that no failed tick is emitted and no success is reported. As a control, a callback that returns `false` and updates a Lua counter must run exactly once and allow subsequent ticks to verify (PR #63).
 
 1. **Controlled `StopMovement` Semantics (Directional & Navigation):** Moving (`MoveIntent`) and navigating (`MoveToPositionIntent`) entities entering `GracePeriod` emit `StopMovement`, zero velocity, clear navigation (`nav.clear()`), preserve position/properties/timers/globals, and verify bit-exact against live canonical hashes.
 2. **Non-Emission Guards:** Stationary entities, active socket rebind, same-address rejoin without epoch change, and `grace_period_secs == 0` timeouts do **not** emit `StopMovement`.

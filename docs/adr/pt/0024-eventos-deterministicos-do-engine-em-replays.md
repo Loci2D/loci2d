@@ -53,6 +53,12 @@ Na reprodução (`ReplayPlayer` em `--verify`, `--export-csv` e `--broadcast`):
 - Avançar o mundo via `instance.tick_without_timeouts(tick)`, **sem** reavaliar relógio real, sessões ou timeout da partida.
 - A limpeza de inatividade de espectadores em `ReplayPlayer::broadcast_live` permanece independente da simulação reproduzida.
 
+#### Falhas de execução durante a reprodução
+
+Os três consumidores devem interromper a reprodução na primeira falha fatal ao aplicar uma entrada ou avançar a simulação. Retornar um erro de execução com o tick e, em falhas de entrada, o índice da entrada e o ID da entidade. A CLI deve encerrar com código 1 mesmo que o hash canônico coincida. Nenhum consumidor pode anunciar sucesso. Omitir o tick com falha do CSV e dos snapshots para espectadores.
+
+Uma rejeição pelas regras do jogo (`Rejected`) faz parte da execução gravada. Executar o callback uma vez, preservar os efeitos na VM e continuar. Distinguir falhas de execução de arquivos inválidos, ausência de checkpoints e divergências de hash canônico (`DesyncReport`).
+
 ### 3. Alternativas Descartadas
 
 | Alternativa | Motivo da Rejeição |
