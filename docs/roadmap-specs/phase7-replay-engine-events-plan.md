@@ -1,28 +1,30 @@
 # Phase 7 — Deterministic Engine Events in Replays (`ReplayHeader.version = 2`) Implementation Plan
 
-> **Status:** Draft awaiting human approval. Architectural review complete. This round changes documentation only.
+> **Status:** Approved for implementation on `2026-12-21`. The documentation and implementation are delivered in separate pull requests.
 >
 > **Architecture:** [ADR-0024](../adr/en/0024-deterministic-engine-events-in-replays.md) ([PT-BR](../adr/pt/0024-eventos-deterministicos-do-engine-em-replays.md)) · **Extends:** [ADR-0010](../adr/en/0010-event-sourced-replay-format.md) · **Phase Spec:** [phase7-multi-room-and-wan-spec.md](phase7-multi-room-and-wan-spec.md)
 >
-> **Branch / Worktree:** `codex/adr0024-replay-engine-events` in separate worktree (`../loci2d-adr0024`) from `origin/develop` (`d07279e`, PR #74 merged). RoomManager Rev. 3 is tracked separately on `feat/phase7-room-manager-and-ops` (`10b3f65`).
+> **Documentation branch:** `codex/adr0024-replay-engine-events` started from `d07279e`. RoomManager Rev. 3 is tracked separately on `feat/phase7-room-manager-and-ops` (`10b3f65`).
 >
-> **PR #75 Status:** [`fix/replay-checkpoints-v07-determinism` (PR #75)](https://github.com/Loci2D/loci2d/pull/75) is **`OPEN`** at head `2018988` (`201898838b39aa4c085620fe2ee25b02f490ef46`) against `develop` (`d07279e`). Not merged/incorporated in this round; treated as an integration dependency below.
+> **Implementation base:** [PR #75](https://github.com/Loci2D/loci2d/pull/75) merged into `develop` on `2026-12-21` as `c7085c9`. Its tree matches the reviewed revision `2018988`.
 >
 > **Non-Goals:** Zero changes to `proto/game_packets.proto`, `v0.7` wire `SCHEMA_VERSION = 1`, `sdk-love2d`, physics (`src/world/physics/collision.rs`), or `RoomManager` (ADR-0023 context — integrates independently in single-room mode first).
 
 ---
 
-## 1. PR #75 Overlap & Integration Dependency
+## 1. Behavior inherited from PR #75
 
-Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
+The implementation must preserve the following changes from PR #75 (`2018988` against `d07279e`).
+
 - `src/game_loop/tick.rs` — commits `tick_entries` and updates `completed_tick` **only after** `instance.tick_without_timeouts(tick_count)` succeeds (`break 'game` on intent fatal error), then records a terminal checkpoint at `completed_tick` on shutdown.
 - `src/replay/recorder.rs` — adds `record_state_checkpoint(tick, &instance)` deduplicating against the periodic interval.
 - `src/replay/player.rs` — rejects `checkpoints.is_empty()` in `verify_determinism_with_instance` while still allowing playback/CSV export.
 - `tests/cli_e2e_replay_test.rs`, `tests/v07_protocol_sync_test.rs`, `README.md`, `README.pt-BR.md`.
 
-**Integration Plan:**
+**Implementation order**
+
 - ADR-0024 implementation touches the exact same `GameLoop::start`, `ReplayRecorder`, and `ReplayPlayer` paths.
-- Before or at the start of ADR-0024 implementation, rebase onto `develop` once PR #75 merges (or explicitly carry its terminal-checkpoint + commit-after-tick semantics).
+- After this documentation merges, create a separate implementation branch from the updated `develop`. PR #75 is already included.
 - In `GameLoop::start`, `sweep_timeouts_for_loop()` already runs right before `tick_without_timeouts(tick_count)` and pushes entries into `tick_entries`, which PR #75 commits only after simulation succeeds. ADR-0024 appends `StopMovement` entries into that same `tick_entries` vector in application order.
 
 ---
@@ -87,7 +89,7 @@ Keep the v1 schema and writer unchanged. Include the F-01, F-02 playback and P1.
 ### Commit 2 — Extend the schema and migrate all constructors
 
 - Add `StopMovementEvent`, `EngineEvent` and `ReplayIntentEntry.engine_event = 4` to `proto/replay.proto`. Let the existing build regenerate Prost types. Preserve the field numbers, magic and network schema.
-- In the same commit, update all `ReplayIntentEntry` literals with `engine_event: None` or a shared constructor. At `d07279e` there are 25 across `src/world/instance.rs`, `src/replay/{player,recorder}.rs`, `tests/replay_determinism_test.rs` and `tests/spectator_integration_test.rs`. Recheck after integrating #75.
+- In the same commit, update all `ReplayIntentEntry` literals with `engine_event: None` or a shared constructor. At `c7085c9` there are 25 across `src/world/instance.rs`, `src/replay/{player,recorder}.rs`, `tests/replay_determinism_test.rs` and `tests/spectator_integration_test.rs`. Recheck the count on the implementation branch.
 - Introduce `ReplayRecordError` per §2 and update recording callers. Validate entries against the writer version before encoding in `to_bytes`. Count `entry_index` from zero across all frames of each logical tick (F-04). Return `InvalidEntry` for an engine event in v1 or an invalid payload combination. Preserve the error through `save_to_file` before opening the destination. Handle autosave and final flush errors explicitly without dropping entries or reporting a failed write as successful.
 - Add a static synthetic v1 fixture from the old writer plus independently encoded v2 fixtures with and without an event. Test wire decoding now. Keep the player restricted to v1 and ensure the v1 writer cannot serialize an engine event. Preserve the `version == 1` recording assertion.
 
@@ -114,7 +116,6 @@ Keep the v1 schema and writer unchanged. Include the F-01, F-02 playback and P1.
 - **F-07 (CI).** In `.github/workflows/ci.yml`, run `cargo build --locked --verbose` and `cargo test --locked --verbose` in both `test_x86_64` and `test_arm64`. The cross-verification jobs continue to run the downloaded native binaries without rebuilding.
 - Complete §6A, including the separate live UDP scenario and all four cross-architecture checks from P2.3. Keep the #75 shutdown E2E and the #63 regressions.
 - Retain an original v1 binary for historical audits before rolling out the v2 binary to `loci-arena`. Run the external checks in §6B separately from clean-clone CI.
-- After human approval, add the dated cross-reference to ADR-0010 in English and Portuguese.
 
 ---
 
@@ -227,12 +228,8 @@ Keep PR #75's shutdown E2E scenario and `LOCI_E2E_ARTIFACT_OUT` intact. Each arc
 
 ---
 
-## 7. Review Outcome and Pending Decisions
+## 7. Review outcome and approval
 
 The architectural review is complete. F-01 through F-04, F-06 and F-07 are covered by the five planned commits above. The join ID collision (F-05, [issue #77](https://github.com/Loci2D/loci2d/issues/77)) and the benchmark fixes ([issue #78](https://github.com/Loci2D/loci2d/issues/78)) remain separate work.
 
-### Pending decisions
-
-1. Approve ADR-0024 (`ReplayHeader.version = 2`, `EngineEvent`, `StopMovement`) and this implementation plan.
-2. Confirm PR #75 integration ordering (wait for PR #75 merge into `develop` vs carry its diff directly when starting implementation).
-3. Approve adding the dated cross-reference note to ADR-0010 (EN and PT) after ADR-0024 acceptance.
+ADR-0024 and this plan were approved on `2026-12-21`. The approved storage contract uses `ReplayHeader.version = 2` with `StopMovement` as the first `EngineEvent`. Both the [English](../adr/en/0010-event-sourced-replay-format.md) and [Portuguese](../adr/pt/0010-formato-replay-event-sourcing.md) versions of ADR-0010 retain the v1 decision and include the dated reference to ADR-0024.

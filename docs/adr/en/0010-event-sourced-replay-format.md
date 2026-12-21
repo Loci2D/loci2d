@@ -4,6 +4,8 @@
 
 Accepted (Phase 4)
 
+> **2026-12-21** — [ADR-0024](0024-deterministic-engine-events-in-replays.md) extends this decision with ordered engine events in `.loci` v2, starting with `StopMovement`. The schema below remains the historical v1 reference.
+
 ## Context
 
 For `loci2d` to support persistent match recording, offline determinism verification, and spectator replays, we must define a storage format for match history.

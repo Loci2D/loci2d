@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposed (Phase 7 — Architectural review complete, pending human approval)
+Accepted (Phase 7 — `2026-12-21`)
 
-Extends [ADR-0010](0010-event-sourced-replay-format.md) (which remains Accepted and intact). Grounded in [ADR-0005](0005-cross-language-binary-serialization.md), [ADR-0007](0007-deterministic-simulation-and-fixed-point.md), [ADR-0008](0008-session-lifecycle-and-client-identity.md), [ADR-0011](0011-authoritative-spectator-replay-broadcasting.md), [ADR-0013](0013-server-authoritative-destination-steering-and-navigation.md), [ADR-0014](0014-embedded-lua-scripting-and-command-buffer.md), [ADR-0017](0017-match-lifecycle-and-deterministic-timers.md), and [ADR-0022](0022-v07-unified-protocol-multi-room-and-wan-sync.md). Works in single-room mode and is designed to integrate cleanly before `RoomManager` (ADR-0023 context).
+Extends [ADR-0010](0010-event-sourced-replay-format.md) (which remains Accepted). Grounded in [ADR-0005](0005-cross-language-binary-serialization.md), [ADR-0007](0007-deterministic-simulation-and-fixed-point.md), [ADR-0008](0008-session-lifecycle-and-client-identity.md), [ADR-0011](0011-authoritative-spectator-replay-broadcasting.md), [ADR-0013](0013-server-authoritative-destination-steering-and-navigation.md), [ADR-0014](0014-embedded-lua-scripting-and-command-buffer.md), [ADR-0017](0017-match-lifecycle-and-deterministic-timers.md), and [ADR-0022](0022-v07-unified-protocol-multi-room-and-wan-sync.md). Works in single-room mode and is designed to integrate cleanly before `RoomManager` (ADR-0023 context).
 
 ## Context
 
@@ -17,9 +17,8 @@ The canonical hash includes both velocity and navigation (`src/replay/hash.rs`).
 
 ### Relation to ADR-0010
 
-- [ADR-0010](0010-event-sourced-replay-format.md) remains **Accepted** and is **not** modified in this proposal round; its Protobuf block is treated as the historical `v1` reference.
+- [ADR-0010](0010-event-sourced-replay-format.md) retains its original decision and historical `v1` Protobuf schema. Both language versions now link to this extension.
 - Event sourcing, `random_seed` + initial script preservation, `entity_id` stamping, socket independence, sequential simulation, and canonical SHA-256 checkpoints remain unchanged.
-- After ADR-0024 is approved, only a short dated cross-reference note will be added to ADR-0010 (EN and PT) pointing to this extension.
 - This ADR does **not** promise arbitrary cross-version compatibility across different physics rules, Lua scripts, or runtime versions.
 
 ## Decision
@@ -171,9 +170,8 @@ This detects a missing stop if the canonical states differ at the end of the tra
 - **Two-Step Rollout with External Consumers:** Consumers like `loci-arena` using one `loci2d` binary for `--record` and `--verify` must update to a `v2`-capable binary (while keeping an archived `v0.6.5-rev.8`/`d07279e` binary if strict `v1`-only auditing is needed).
 - **Prost Literal Updates:** Existing Rust tests constructing `ReplayIntentEntry` directly must populate `engine_event: None`.
 
-## Pending Decisions & Next Steps
+## Implementation
 
-1. **Human Review & Approval:** Approve ADR-0024 (EN/PT) and [phase7-replay-engine-events-plan.md](../../roadmap-specs/phase7-replay-engine-events-plan.md) before writing code.
-2. **PR #75 Coordination:** Reconcile with PR #75 (`fix/replay-checkpoints-v07-determinism`, `OPEN` at `2018988`) before or during implementation so terminal checkpoint and commit-after-tick semantics are preserved cleanly.
-3. **Post-Approval ADR-0010 Note:** After approval, add a single dated cross-reference note to ADR-0010 (EN and PT) pointing to ADR-0024.
-4. **Separate Physics Investigation:** Track the independent debug-mode overflow observed on 11/32 historical Round 2 replays at `src/world/physics/collision.rs:292/316` separately without altering physics in this replay fix.
+The [implementation plan](../../roadmap-specs/phase7-replay-engine-events-plan.md) was approved with this ADR on `2026-12-21`. Start the five implementation commits from `develop` after the documentation merges. [PR #75](https://github.com/Loci2D/loci2d/pull/75) merged into `develop` at `c7085c9`. Preserve its terminal checkpoints and record inputs only after successful simulation.
+
+[Issue #76](https://github.com/Loci2D/loci2d/issues/76) tracks the independent debug overflow observed in 11 of 32 historical Round 2 replays at `src/world/physics/collision.rs:292/316`. Physics remains outside this change.

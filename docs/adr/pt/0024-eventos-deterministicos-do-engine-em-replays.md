@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposta (Fase 7 — Revisão arquitetural concluída, aguardando aprovação humana)
+Aceita (Fase 7 — `2026-12-21`)
 
-Estende a [ADR-0010](0010-formato-replay-event-sourcing.md) (que permanece Aceita e íntegra). Apoiada nas ADRs [0005](0005-serializacao-binaria-multilinguagem.md), [0007](0007-simulacao-deterministica-e-ponto-fixo.md), [0008](0008-ciclo-de-vida-sessao-e-identidade-cliente.md), [0011](0011-transmissao-espectador-replay-autoritativo.md), [0013](0013-navegacao-e-movimentacao-por-destino-autoritativa.md), [0014](0014-scripting-embutido-lua-e-command-buffer.md), [0017](0017-maquina-de-estados-do-ciclo-de-vida-e-timers-deterministicos.md) e [0022](0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md). Funciona em sala única e pode ser integrada antes do `RoomManager` (contexto da ADR-0023).
+Estende a [ADR-0010](0010-formato-replay-event-sourcing.md) (que permanece Aceita). Apoiada nas ADRs [0005](0005-serializacao-binaria-multilinguagem.md), [0007](0007-simulacao-deterministica-e-ponto-fixo.md), [0008](0008-ciclo-de-vida-sessao-e-identidade-cliente.md), [0011](0011-transmissao-espectador-replay-autoritativo.md), [0013](0013-navegacao-e-movimentacao-por-destino-autoritativa.md), [0014](0014-scripting-embutido-lua-e-command-buffer.md), [0017](0017-maquina-de-estados-do-ciclo-de-vida-e-timers-deterministicos.md) e [0022](0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md). Funciona em sala única e pode ser integrada antes do `RoomManager` (contexto da ADR-0023).
 
 ## Contexto
 
@@ -17,9 +17,8 @@ O hash canônico inclui a velocidade e a navegação (`src/replay/hash.rs`). Se 
 
 ### Relação com a ADR-0010
 
-- A [ADR-0010](0010-formato-replay-event-sourcing.md) permanece **Aceita** e **inalterada** nesta rodada; o trecho de schema dela vale como referência histórica do `v1`.
+- A [ADR-0010](0010-formato-replay-event-sourcing.md) preserva a decisão original e o schema Protobuf histórico da `v1`. As duas versões do documento agora remetem a esta extensão.
 - Permanecem intactos Event Sourcing, `random_seed` e scripts iniciais, associação por `entity_id`, independência de sockets, simulação sequencial e checkpoints SHA-256 canônicos.
-- Após aprovação da ADR-0024, será acrescentada à ADR-0010 (em EN e PT) apenas uma referência datada à extensão.
 - Esta ADR **não** promete compatibilidade arbitrária entre versões distintas de física, scripts Lua ou runtime.
 
 ## Decisão
@@ -171,9 +170,8 @@ Essa política detecta a omissão da parada se os estados canônicos diferirem a
 - **Coordenação com Consumidores Externos:** Consumidores como a `loci-arena` que usam o mesmo binário para `--record` e `--verify` precisam atualizar para o binário com suporte `v2` (preservando um binário original `v0.6.5-rev.8`/`d07279e` para auditoria estrita `v1`).
 - **Atualização de Literais Prost:** Testes Rust que instanciam `ReplayIntentEntry` diretamente devem incluir `engine_event: None`.
 
-## Pendências e Próximos Passos
+## Implementação
 
-1. **Revisão Humana e Aprovação:** Aprovar ADR-0024 (EN/PT) e [phase7-replay-engine-events-plan.md](../../roadmap-specs/phase7-replay-engine-events-plan.md) antes de codificar.
-2. **Coordenação com PR #75:** Reconciliar com o PR #75 (`fix/replay-checkpoints-v07-determinism`, `OPEN` em `2018988`) antes ou durante a implementação para manter checkpoint terminal e commit pós-simulação.
-3. **Nota Datada na ADR-0010:** Após aprovação, adicionar apenas uma referência datada na ADR-0010 (EN e PT) apontando para a ADR-0024.
-4. **Investigação Separada de Física:** Tratar à parte o overflow em debug observado em 11/32 replays da Rodada 2 em `src/world/physics/collision.rs:292/316`, sem alterar a física nesta correção.
+O [plano de implementação](../../roadmap-specs/phase7-replay-engine-events-plan.md) foi aprovado com esta ADR em `2026-12-21`. Iniciar os cinco commits de implementação a partir de `develop` após a integração da documentação. O [PR #75](https://github.com/Loci2D/loci2d/pull/75) foi integrado a `develop` em `c7085c9`. Preservar os checkpoints terminais e registrar as entradas somente após o sucesso da simulação.
+
+A [issue #76](https://github.com/Loci2D/loci2d/issues/76) acompanha o overflow em debug observado em 11 dos 32 replays históricos da Rodada 2 em `src/world/physics/collision.rs:292/316`. A física permanece fora do escopo desta mudança.
