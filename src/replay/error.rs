@@ -1,7 +1,135 @@
 // Public error types for replay playback and recording (ADR-0024, F-02).
 
 use super::player::DesyncReport;
+use crate::network::packets::ReplayTickFrame;
+use std::collections::BTreeMap;
 use std::fmt;
+
+/// Error returned while encoding, validating, or persisting a `.loci` replay recording.
+#[derive(Debug)]
+pub enum ReplayRecordError {
+    Io(std::io::Error),
+    Encode(prost::EncodeError),
+    InvalidEntry {
+        tick: u64,
+        entry_index: usize,
+        entity_id: u64,
+        reason: String,
+    },
+}
+
+impl fmt::Display for ReplayRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReplayRecordError::Io(err) => write!(f, "Replay recording I/O error: {err}"),
+            ReplayRecordError::Encode(err) => write!(f, "Replay recording encode error: {err}"),
+            ReplayRecordError::InvalidEntry {
+                tick,
+                entry_index,
+                entity_id,
+                reason,
+            } => write!(
+                f,
+                "Invalid replay entry at tick {tick} entry {entry_index} (entity {entity_id}): {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplayRecordError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ReplayRecordError::Io(err) => Some(err),
+            ReplayRecordError::Encode(err) => Some(err),
+            ReplayRecordError::InvalidEntry { .. } => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ReplayRecordError {
+    fn from(err: std::io::Error) -> Self {
+        ReplayRecordError::Io(err)
+    }
+}
+
+impl From<prost::EncodeError> for ReplayRecordError {
+    fn from(err: prost::EncodeError) -> Self {
+        ReplayRecordError::Encode(err)
+    }
+}
+
+/// Structural validation failure returned by [`validate_replay_entries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EntryValidationFailure {
+    pub tick: u64,
+    pub entry_index: usize,
+    pub entity_id: u64,
+    pub reason: String,
+}
+
+/// Validates every entry across all frames in file order using zero-based `entry_index` per
+/// logical tick (even when frames for the same tick are non-consecutive) (ADR-0024, F-04).
+pub(crate) fn validate_replay_entries(
+    version: u32,
+    frames: &[ReplayTickFrame],
+) -> Result<(), EntryValidationFailure> {
+    let mut next_index_by_tick: BTreeMap<u64, usize> = BTreeMap::new();
+    for frame in frames {
+        let next_idx = next_index_by_tick.entry(frame.tick).or_insert(0);
+        for entry in &frame.entries {
+            let entry_index = *next_idx;
+            *next_idx += 1;
+
+            if version == 1 && entry.engine_event.is_some() {
+                return Err(EntryValidationFailure {
+                    tick: frame.tick,
+                    entry_index,
+                    entity_id: entry.entity_id,
+                    reason: "EngineEvent is not supported in replay format version 1".to_string(),
+                });
+            }
+
+            match (&entry.intent, &entry.engine_event) {
+                (Some(_), Some(_)) => {
+                    return Err(EntryValidationFailure {
+                        tick: frame.tick,
+                        entry_index,
+                        entity_id: entry.entity_id,
+                        reason: "Replay entry cannot contain both intent and engine_event"
+                            .to_string(),
+                    });
+                }
+                (None, None) => {
+                    return Err(EntryValidationFailure {
+                        tick: frame.tick,
+                        entry_index,
+                        entity_id: entry.entity_id,
+                        reason: "Replay entry must contain either intent or engine_event"
+                            .to_string(),
+                    });
+                }
+                (Some(ci), None) if ci.intent.is_none() => {
+                    return Err(EntryValidationFailure {
+                        tick: frame.tick,
+                        entry_index,
+                        entity_id: entry.entity_id,
+                        reason: "ClientIntent payload is empty".to_string(),
+                    });
+                }
+                (None, Some(ee)) if ee.event.is_none() => {
+                    return Err(EntryValidationFailure {
+                        tick: frame.tick,
+                        entry_index,
+                        entity_id: entry.entity_id,
+                        reason: "EngineEvent payload is empty".to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Error returned while loading, validating, preparing scripts for, or executing a `.loci` replay.
 #[derive(Debug)]

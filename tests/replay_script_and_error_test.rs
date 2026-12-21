@@ -29,6 +29,7 @@ fn join_entry(entity_id: u64, name: &str) -> ReplayIntentEntry {
                 access_token: String::new(),
             })),
         }),
+        engine_event: None,
     }
 }
 
@@ -44,6 +45,7 @@ fn move_entry(entity_id: u64, dx: f32, dy: f32) -> ReplayIntentEntry {
                 }),
             })),
         }),
+        engine_event: None,
     }
 }
 

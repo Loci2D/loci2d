@@ -46,6 +46,7 @@ fn test_live_spectator_replay_broadcasting() {
                         player_name: "Alice".to_string(),
                     schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
                 }),
+                engine_event: None,
             },
             ReplayIntentEntry {
                 entity_id: 2,
@@ -55,6 +56,7 @@ fn test_live_spectator_replay_broadcasting() {
                         player_name: "Bob".to_string(),
                     schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
                 }),
+                engine_event: None,
             },
         ],
     );
@@ -78,6 +80,7 @@ fn test_live_spectator_replay_broadcasting() {
                         }),
                     })),
                 }),
+                engine_event: None,
             },
             ReplayIntentEntry {
                 entity_id: 2,
@@ -90,6 +93,7 @@ fn test_live_spectator_replay_broadcasting() {
                         }),
                     })),
                 }),
+                engine_event: None,
             },
         ],
     );

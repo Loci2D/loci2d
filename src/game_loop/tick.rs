@@ -3,7 +3,7 @@ use crate::network::packets::{
     MAX_UDP_DATAGRAM_BYTES, Pong, ServerPacket, encode_or_fragment_world_state_packets,
     encode_world_state_server_packet, server_packet,
 };
-use crate::replay::{CsvTelemetryWriter, ReplayRecorder};
+use crate::replay::{CsvTelemetryWriter, ReplayRecordError, ReplayRecorder};
 use crate::world::instance::Instance;
 use prost::Message;
 use std::collections::BTreeMap;
@@ -64,6 +64,8 @@ pub struct GameLoop {
     running: Arc<AtomicBool>,
     recorder: Option<ReplayRecorder>,
     record_path: Option<String>,
+    last_record_error: Option<ReplayRecordError>,
+    autosave_failure_count: usize,
     csv_writer: Option<CsvTelemetryWriter>,
     csv_path: Option<String>,
 }
@@ -75,6 +77,8 @@ impl GameLoop {
             running: Arc::new(AtomicBool::new(true)),
             recorder: None,
             record_path: None,
+            last_record_error: None,
+            autosave_failure_count: 0,
             csv_writer: None,
             csv_path: None,
         }
@@ -114,6 +118,21 @@ impl GameLoop {
     /// Returns a reference to the active replay recorder, if recording is enabled.
     pub fn recorder(&self) -> Option<&ReplayRecorder> {
         self.recorder.as_ref()
+    }
+
+    /// Returns the most recent recording error encountered during autosave or final flush.
+    pub fn last_record_error(&self) -> Option<&ReplayRecordError> {
+        self.last_record_error.as_ref()
+    }
+
+    /// Takes and clears the most recent recording error, if any.
+    pub fn take_record_error(&mut self) -> Option<ReplayRecordError> {
+        self.last_record_error.take()
+    }
+
+    /// Returns the number of periodic autosave failures observed during the loop.
+    pub fn autosave_failure_count(&self) -> usize {
+        self.autosave_failure_count
     }
 
     /// Returns a cloned handle to the running atomic flag for external shutdown coordination.
@@ -312,8 +331,17 @@ impl GameLoop {
                 if let Some(ref mut recorder) = self.recorder
                     && recorder.maybe_record_checkpoint(tick_count, &instance)
                     && let Some(ref path) = self.record_path
+                    && let Err(e) = recorder.save_to_file(path)
                 {
-                    let _ = recorder.save_to_file(path);
+                    self.autosave_failure_count += 1;
+                    crate::log_error!(
+                        "Replay",
+                        "Autosave failed for '{}' at tick {} (entries preserved): {}",
+                        path,
+                        tick_count,
+                        e
+                    );
+                    self.last_record_error = Some(e);
                 }
 
                 // 5. Push updated obstacle chunks to versioned clients when geometry changed
@@ -445,7 +473,9 @@ impl GameLoop {
             }
             if let Err(e) = recorder.save_to_file(path) {
                 crate::log_error!("Replay", "Failed to save replay file '{}': {}", path, e);
+                self.last_record_error = Some(e);
             } else {
+                self.last_record_error = None;
                 crate::log_info!(
                     "Replay",
                     "Saved replay file '{}' ({} frames, {} checkpoints)",

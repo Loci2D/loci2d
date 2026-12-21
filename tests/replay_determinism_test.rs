@@ -63,6 +63,7 @@ fn test_1000_tick_multi_player_replay_determinism() {
                         access_token: String::new(),
                     })),
                 }),
+                engine_event: None,
             });
         }
 
@@ -83,6 +84,7 @@ fn test_1000_tick_multi_player_replay_determinism() {
                                 direction: Some(DeterministicVector2::from_f32(dx, dy).to_proto()),
                             })),
                         }),
+                        engine_event: None,
                     });
                 }
             }
@@ -101,6 +103,7 @@ fn test_1000_tick_multi_player_replay_determinism() {
                             reason: "Test complete".to_string(),
                         })),
                     }),
+                    engine_event: None,
                 });
             }
         }
@@ -173,6 +176,7 @@ fn test_rejoin_entity_state_preservation_determinism() {
                     player_name: "Alice".to_string(),
                 schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             }),
+            engine_event: None,
         }],
     );
     live_instance.tick(1);
@@ -192,6 +196,7 @@ fn test_rejoin_entity_state_preservation_determinism() {
                     }),
                 })),
             }),
+            engine_event: None,
         }],
     );
 
@@ -211,6 +216,7 @@ fn test_rejoin_entity_state_preservation_determinism() {
                     player_name: "Alice_Updated".to_string(),
                 schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             }),
+            engine_event: None,
         }],
     );
 
@@ -317,6 +323,7 @@ fn test_desync_diagnostic_report_on_tampered_frame() {
                     player_name: "Alice".to_string(),
                 schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             }),
+            engine_event: None,
         }],
     );
     instance.tick(1);
@@ -402,6 +409,7 @@ fn test_click_to_move_replay_determinism() {
                     player_name: name,
                 schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             }),
+            engine_event: None,
         });
     }
     recorder.record_tick(1, join_entries);
@@ -432,6 +440,7 @@ fn test_click_to_move_replay_determinism() {
                     entity_id: pid,
                     player_name: String::new(),
                     intent: Some(move_to_pos_intent),
+                    engine_event: None,
                 });
             }
         }
@@ -452,6 +461,7 @@ fn test_click_to_move_replay_determinism() {
                 entity_id: 2,
                 player_name: String::new(),
                 intent: Some(wasd_intent),
+                engine_event: None,
             });
         }
 
@@ -1103,6 +1113,7 @@ fn test_same_tick_intents_and_timeout_merge_determinism() {
                 access_token: String::new(),
                 })),
             }),
+            engine_event: None,
         }],
     );
     recorder.record_tick(
@@ -1118,6 +1129,7 @@ fn test_same_tick_intents_and_timeout_merge_determinism() {
                     }),
                 })),
             }),
+            engine_event: None,
         }],
     );
     recorder.record_tick(
@@ -1130,6 +1142,7 @@ fn test_same_tick_intents_and_timeout_merge_determinism() {
                     reason: "Inactivity timeout".to_string(),
                 })),
             }),
+            engine_event: None,
         }],
     );
 

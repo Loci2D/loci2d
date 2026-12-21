@@ -869,6 +869,7 @@ impl Instance {
                             intent,
                             Some(&player_name),
                         )),
+                        engine_event: None,
                     })
                 };
                 return ApplyIntentResult::Rejected {
@@ -900,6 +901,7 @@ impl Instance {
                 entity_id,
                 player_name,
                 intent: Some(sanitized_intent),
+                engine_event: None,
             })
         };
 
@@ -1119,6 +1121,7 @@ impl Instance {
                 intent: Some(ClientIntent {
                     intent: Some(disconnect_intent),
                 }),
+                engine_event: None,
             });
         }
         Ok(entries)

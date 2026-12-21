@@ -604,9 +604,22 @@ fn main() {
             log_error!("Script", "Failed to load script payload in game loop: {}", e);
         }
         game_loop.start(instance, intent_rx, loop_socket);
+        game_loop.take_record_error()
     });
 
-    let _ = loop_thread.join();
+    match loop_thread.join() {
+        Ok(Some(err)) => {
+            log_error!("Replay", "Replay recording failed: {}", err);
+            logging::flush();
+            process::exit(1);
+        }
+        Err(_) => {
+            log_error!("Server", "Game loop thread panicked");
+            logging::flush();
+            process::exit(1);
+        }
+        Ok(None) => {}
+    }
     log_info!("Server", "Shutdown complete");
     logging::flush();
     process::exit(0);

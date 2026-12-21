@@ -7,7 +7,7 @@ pub mod player;
 pub mod recorder;
 
 pub use csv::{CsvExportReport, CsvTelemetryWriter};
-pub use error::ReplayError;
+pub use error::{ReplayError, ReplayRecordError};
 pub use hash::compute_canonical_state_hash;
 pub use player::{
     DesyncReport, ReplayPlayer, ReplayScriptSelection, VerificationReport, hex_encode,

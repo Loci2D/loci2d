@@ -751,6 +751,7 @@ mod tests {
                         player_name: "Alice".to_string(),
                     schema_version: 1, session_token: String::new(), client_capabilities: 0, access_token: String::new() })),
                 }),
+                engine_event: None,
             }],
         );
 
@@ -763,6 +764,7 @@ mod tests {
                 intent: Some(ClientIntent {
                     intent: Some(client_intent::Intent::Ping(crate::network::packets::PingIntent { client_rtt_us: 0 })),
                 }),
+                engine_event: None,
             }],
         );
 
@@ -803,6 +805,7 @@ mod tests {
                         player_name: "Bob".to_string(),
                     schema_version: 1, session_token: String::new(), client_capabilities: 0, access_token: String::new() })),
                 }),
+                engine_event: None,
             }],
         );
 
