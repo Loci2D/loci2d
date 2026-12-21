@@ -331,9 +331,12 @@ fn test_desync_diagnostic_report_on_tampered_frame() {
     let bytes = recorder.to_bytes().unwrap();
     let mut player = ReplayPlayer::from_bytes(&bytes).unwrap();
 
-    let desync = player
+    let loci2d::replay::ReplayError::Desync(desync) = player
         .verify_determinism()
-        .expect_err("Desync must be detected");
+        .expect_err("Desync must be detected")
+    else {
+        panic!("Expected ReplayError::Desync");
+    };
     assert_eq!(desync.tick, 10);
     assert_eq!(
         desync.expected_hash,
@@ -1137,7 +1140,7 @@ fn test_same_tick_intents_and_timeout_merge_determinism() {
     for t in 0..=5 {
         for frame in recorder.frames().iter().filter(|f| f.tick == t) {
             for entry in &frame.entries {
-                sim.apply_replay_entry(entry);
+                sim.apply_replay_entry(entry).unwrap();
             }
         }
         sim.tick_without_timeouts(t).unwrap();

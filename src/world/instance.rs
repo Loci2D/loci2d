@@ -93,6 +93,23 @@ pub enum ApplyIntentResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayEntryError {
+    Format(String),
+    Execution(String),
+}
+
+impl std::fmt::Display for ReplayEntryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReplayEntryError::Format(msg) => write!(f, "{msg}"),
+            ReplayEntryError::Execution(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ReplayEntryError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchState {
     Paused,
     Running,
@@ -418,6 +435,14 @@ impl Instance {
         hex
     }
 
+    /// Computes the canonical lowercase hex SHA-256 digest of a script payload string.
+    pub fn hash_script_payload(payload: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(payload.as_bytes());
+        let hash_bytes: [u8; 32] = hasher.finalize().into();
+        hash_bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
     /// Evaluates a Lua script content string inside the instance's script engine.
     pub fn load_script(&mut self, script_content: &str) -> Result<(), String> {
         self.script_engine.load_script(script_content)?;
@@ -428,24 +453,16 @@ impl Instance {
             .map_err(|e| e.to_string())?;
         cmd_buffer.flush_and_apply(self);
 
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(script_content.as_bytes());
-        let hash_bytes: [u8; 32] = hasher.finalize().into();
-        self.script_hash = hash_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        self.script_hash = Self::hash_script_payload(script_content);
         self.script_payload = script_content.to_string();
         Ok(())
     }
 
-    /// Evaluates a Lua script file from the specified path inside the instance's script engine.
-    /// It recursively bundles all `.lua` files in the parent directory of `path` (the map directory)
-    /// into a JSON Virtual Filesystem (VFS) to support multi-file modules and replay self-containment.
-    ///
-    /// NOTE: Map directories must be dedicated exclusively to a single map; all `.lua` files and
-    /// subdirectories within will be bundled into the map's authoritative VFS.
-    pub fn load_script_from_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
+    /// Prepares the exact normalized script content or deterministic JSON VFS bundle from disk
+    /// without initializing Lua.
+    pub fn prepare_script_payload_from_file<P: AsRef<Path>>(path: P) -> Result<String, String> {
         let path_ref = path.as_ref();
-        
+
         // If path is a directory containing main.lua, or a main.lua file inside a map directory, bundle as VFS.
         let (map_dir, is_bundle) = if path_ref.is_dir() {
             (path_ref, true)
@@ -457,10 +474,9 @@ impl Instance {
 
         // Fallback if not a bundle or map_dir is empty or doesn't exist
         if !is_bundle || !map_dir.exists() || !map_dir.is_dir() {
-            let content = std::fs::read_to_string(path_ref)
-                .map_err(|e| format!("Failed to read script file '{}': {e}", path_ref.display()))?
-                .replace("\r\n", "\n");
-            return self.load_script(&content);
+            return std::fs::read_to_string(path_ref)
+                .map_err(|e| format!("Failed to read script file '{}': {e}", path_ref.display()))
+                .map(|content| content.replace("\r\n", "\n"));
         }
 
         const MAX_VFS_FILES: usize = 256;
@@ -514,8 +530,18 @@ impl Instance {
             return Err(format!("'main.lua' not found in map directory '{}'", map_dir.display()));
         }
 
-        let bundle_payload = serde_json::to_string(&vfs).map_err(|e| e.to_string())?;
-        self.load_script(&bundle_payload)
+        serde_json::to_string(&vfs).map_err(|e| e.to_string())
+    }
+
+    /// Evaluates a Lua script file from the specified path inside the instance's script engine.
+    /// It recursively bundles all `.lua` files in the parent directory of `path` (the map directory)
+    /// into a JSON Virtual Filesystem (VFS) to support multi-file modules and replay self-containment.
+    ///
+    /// NOTE: Map directories must be dedicated exclusively to a single map; all `.lua` files and
+    /// subdirectories within will be bundled into the map's authoritative VFS.
+    pub fn load_script_from_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
+        let payload = Self::prepare_script_payload_from_file(path)?;
+        self.load_script(&payload)
     }
 
     /// Handles an incoming client intent and returns an optional replay entry for match logging.
@@ -1511,12 +1537,17 @@ impl Instance {
     }
 
     /// Applies a recorded replay intent entry directly by entity_id without requiring network sockets.
-    pub fn apply_replay_entry(&mut self, entry: &ReplayIntentEntry) {
+    pub fn apply_replay_entry(
+        &mut self,
+        entry: &ReplayIntentEntry,
+    ) -> Result<(), ReplayEntryError> {
         let Some(ClientIntent {
             intent: Some(ref inner_intent),
         }) = entry.intent
         else {
-            return;
+            return Err(ReplayEntryError::Format(
+                "Replay entry is missing a client intent payload".to_string(),
+            ));
         };
 
         let is_resume =
@@ -1531,6 +1562,7 @@ impl Instance {
         ) {
             crate::world::intent_handler::IntentResult::FatalError(e) => {
                 crate::log_error!("Replay", "Error applying intent: {}", e);
+                return Err(ReplayEntryError::Execution(e));
             }
             crate::world::intent_handler::IntentResult::Rejected(r) => {
                 if matches!(inner_intent, Intent::Join(_)) && !is_resume {
@@ -1546,6 +1578,7 @@ impl Instance {
         if entry.entity_id >= current_next {
             self.next_entity_id.set(entry.entity_id + 1);
         }
+        Ok(())
     }
 }
 

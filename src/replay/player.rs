@@ -1,13 +1,14 @@
 // Replay player for deterministic match playback and offline verification (ADR-0010, ADR-0011).
 
 use super::csv::{CsvExportReport, CsvTelemetryWriter};
+pub use super::error::ReplayError;
 use super::hash::compute_canonical_state_hash;
 use crate::network::InboundClientPacket;
 use crate::network::packets::{
     ReplayCheckpoint, ReplayFile, ReplayHeader, ReplayIntentEntry, ReplayTickFrame, ServerPacket,
     client_intent, server_packet,
 };
-use crate::world::instance::Instance;
+use crate::world::instance::{Instance, ReplayEntryError};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -17,6 +18,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Specifies which Lua script source to prepare for replay playback.
+#[derive(Debug, Clone, Copy)]
+pub enum ReplayScriptSelection<'a> {
+    /// Use the embedded payload from the replay header if present, otherwise require an empty hash.
+    Embedded,
+    /// Use an explicit local script path (file or directory) with no fallback on failure or mismatch.
+    ExplicitPath(&'a Path),
+    /// Check `{dir}/{map_name}/main.lua`; if absent, fall back to the embedded payload.
+    /// If the local script exists, never fall back on failure or mismatch.
+    LocalDirOrEmbedded(&'a Path),
+}
 
 /// Diagnostic report generated when a state checksum mismatch occurs during replay verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,9 +44,6 @@ pub struct DesyncReport {
 
 impl std::fmt::Display for DesyncReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.expected_hash.is_empty() && self.actual_hash.is_empty() {
-            return write!(f, "Replay verification unavailable: no checkpoints recorded");
-        }
         writeln!(
             f,
             "================================================================================"
@@ -62,6 +72,8 @@ impl std::fmt::Display for DesyncReport {
     }
 }
 
+impl std::error::Error for DesyncReport {}
+
 /// Report summarizing a successful deterministic replay verification run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationReport {
@@ -87,38 +99,267 @@ pub struct ReplayPlayer {
 
 impl ReplayPlayer {
     /// Loads and parses a .loci replay file from disk.
-    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, ReplayError> {
         let bytes = std::fs::read(path)?;
         Self::from_bytes(&bytes)
     }
 
     /// Parses a .loci replay file from raw bytes, verifying header magic and version.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ReplayError> {
         let replay = ReplayFile::decode(bytes)?;
 
-        let header = replay.header.as_ref().ok_or("Missing replay header")?;
+        let header = replay.header.as_ref().ok_or_else(|| ReplayError::Format {
+            tick: None,
+            entry_index: None,
+            entity_id: None,
+            message: "Missing replay header".to_string(),
+        })?;
         if header.magic != "LOCI_REPLAY" {
-            return Err(format!(
-                "Invalid magic bytes: '{}', expected 'LOCI_REPLAY'",
-                header.magic
-            )
-            .into());
+            return Err(ReplayError::Format {
+                tick: None,
+                entry_index: None,
+                entity_id: None,
+                message: format!(
+                    "Invalid magic bytes: '{}', expected 'LOCI_REPLAY'",
+                    header.magic
+                ),
+            });
         }
         if header.version != 1 {
-            return Err(
-                format!("Unsupported replay version: {}, expected 1", header.version).into(),
-            );
+            return Err(ReplayError::Format {
+                tick: None,
+                entry_index: None,
+                entity_id: None,
+                message: format!("Unsupported replay version: {}, expected 1", header.version),
+            });
         }
 
         Ok(Self { replay })
     }
 
-    /// Runs headless verification against recorded state checksums as fast as possible.
-    /// Reads and verifies all frames, applying them to a newly created empty instance.
-    pub fn verify_determinism(&mut self) -> Result<VerificationReport, DesyncReport> {
-        let header = self.replay.header.as_ref().unwrap();
+    /// Ensures the replay has at least one recorded checkpoint for verification (PR #75).
+    /// Call before preparing or validating scripts (F-04).
+    pub fn ensure_verifiable(&self) -> Result<(), ReplayError> {
+        if self.replay.checkpoints.is_empty() {
+            return Err(ReplayError::Unverifiable(
+                "Replay verification unavailable: no checkpoints recorded".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates the embedded script payload bytes against `header.script_hash` whenever present.
+    fn validate_embedded_script_payload(&self) -> Result<(), ReplayError> {
+        let header = self.header();
+        if !header.script_payload.is_empty() {
+            let actual_hash = Instance::hash_script_payload(&header.script_payload);
+            if header.script_hash.is_empty() {
+                return Err(ReplayError::ScriptMismatch {
+                    source: "embedded replay payload".to_string(),
+                    expected_hash: header.script_hash.clone(),
+                    actual_hash: Some(actual_hash),
+                    reason: "Embedded script payload present but header script_hash is empty"
+                        .to_string(),
+                });
+            }
+            if actual_hash != header.script_hash {
+                return Err(ReplayError::ScriptMismatch {
+                    source: "embedded replay payload".to_string(),
+                    expected_hash: header.script_hash.clone(),
+                    actual_hash: Some(actual_hash),
+                    reason: "Embedded script payload SHA-256 does not match header script_hash"
+                        .to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates both the recording's embedded payload and a caller-prepared instance unconditionally.
+    /// Never reloads the script or re-runs `on_init`.
+    fn validate_prepared_instance(&self, instance: &Instance) -> Result<(), ReplayError> {
+        self.validate_embedded_script_payload()?;
+        let header = self.header();
+        if instance.script_hash != header.script_hash {
+            let actual_hash = (!instance.script_hash.is_empty()).then(|| instance.script_hash.clone());
+            let reason = if header.script_hash.is_empty() {
+                "Header expects no script, but prepared instance has a script loaded"
+            } else if instance.script_hash.is_empty() {
+                "Replay requires a script, but prepared instance has no script loaded"
+            } else {
+                "Prepared instance script hash does not match replay header script_hash"
+            };
+            return Err(ReplayError::ScriptMismatch {
+                source: "prepared instance".to_string(),
+                expected_hash: header.script_hash.clone(),
+                actual_hash,
+                reason: reason.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates the recording and the selected script source before initializing Lua,
+    /// then constructs a fresh `Instance` and runs `on_init` at most once (ADR-0024, F-01).
+    pub fn prepare_instance(
+        &self,
+        selection: ReplayScriptSelection<'_>,
+        logging_enabled: bool,
+    ) -> Result<Instance, ReplayError> {
+        // Always validate the recorded embedded payload first, even if a local override is selected.
+        self.validate_embedded_script_payload()?;
+
+        let header = self.header();
+        enum ChosenSource<'a> {
+            Local(&'a Path),
+            LocalOwned(std::path::PathBuf),
+            Embedded,
+            None,
+        }
+
+        let chosen = match selection {
+            ReplayScriptSelection::ExplicitPath(path) => ChosenSource::Local(path),
+            ReplayScriptSelection::LocalDirOrEmbedded(dir) => {
+                let candidate = dir.join(&header.map_name).join("main.lua");
+                if candidate.exists() {
+                    ChosenSource::LocalOwned(candidate)
+                } else if !header.script_payload.is_empty() {
+                    ChosenSource::Embedded
+                } else {
+                    ChosenSource::None
+                }
+            }
+            ReplayScriptSelection::Embedded => {
+                if !header.script_payload.is_empty() {
+                    ChosenSource::Embedded
+                } else {
+                    ChosenSource::None
+                }
+            }
+        };
+
         let mut instance =
             Instance::new(header.instance_id, header.tick_rate, 60, header.random_seed);
+        instance.logging_enabled = logging_enabled;
+
+        let local_path_opt = match chosen {
+            ChosenSource::Local(p) => Some(p.to_path_buf()),
+            ChosenSource::LocalOwned(p) => Some(p),
+            ChosenSource::Embedded => {
+                crate::log_info!(
+                    "Replay",
+                    "Loading embedded script payload from replay header (hash: {})",
+                    header.script_hash
+                );
+                instance
+                    .load_script(&header.script_payload)
+                    .map_err(|message| ReplayError::ScriptInitialization {
+                        source: "embedded replay payload".to_string(),
+                        message,
+                    })?;
+                return Ok(instance);
+            }
+            ChosenSource::None => {
+                if !header.script_hash.is_empty() {
+                    return Err(ReplayError::ScriptMismatch {
+                        source: "no script available".to_string(),
+                        expected_hash: header.script_hash.clone(),
+                        actual_hash: None,
+                        reason: "Replay requires a script, but no embedded or local script is available"
+                            .to_string(),
+                    });
+                }
+                return Ok(instance);
+            }
+        };
+
+        let local_path = local_path_opt.unwrap();
+        let source_label = format!("local script '{}'", local_path.display());
+        if !local_path.exists() {
+            return Err(ReplayError::ScriptMismatch {
+                source: source_label,
+                expected_hash: header.script_hash.clone(),
+                actual_hash: None,
+                reason: "Selected local script path does not exist".to_string(),
+            });
+        }
+
+        let payload = Instance::prepare_script_payload_from_file(&local_path).map_err(|message| {
+            ReplayError::ScriptInitialization {
+                source: source_label.clone(),
+                message,
+            }
+        })?;
+        let actual_hash = Instance::hash_script_payload(&payload);
+        if header.script_hash.is_empty() || actual_hash != header.script_hash {
+            let reason = if header.script_hash.is_empty() {
+                "Header expects no script, but a local script was selected"
+            } else {
+                "Selected local script SHA-256 does not match replay header script_hash"
+            };
+            return Err(ReplayError::ScriptMismatch {
+                source: source_label,
+                expected_hash: header.script_hash.clone(),
+                actual_hash: Some(actual_hash),
+                reason: reason.to_string(),
+            });
+        }
+
+        crate::log_info!(
+            "Replay",
+            "Loading local script bundle from '{}'",
+            local_path.display()
+        );
+        instance
+            .load_script(&payload)
+            .map_err(|message| ReplayError::ScriptInitialization {
+                source: source_label,
+                message,
+            })?;
+
+        Ok(instance)
+    }
+
+    fn apply_tick_entries(
+        instance: &mut Instance,
+        tick: u64,
+        entries: Option<&[&ReplayIntentEntry]>,
+    ) -> Result<(), ReplayError> {
+        instance.set_active_tick(tick);
+        if let Some(entries) = entries {
+            for (entry_index, entry) in entries.iter().enumerate() {
+                instance.apply_replay_entry(entry).map_err(|err| match err {
+                    ReplayEntryError::Format(message) => ReplayError::Format {
+                        tick: Some(tick),
+                        entry_index: Some(entry_index),
+                        entity_id: Some(entry.entity_id),
+                        message,
+                    },
+                    ReplayEntryError::Execution(message) => ReplayError::Execution {
+                        tick,
+                        entry_index: Some(entry_index),
+                        entity_id: Some(entry.entity_id),
+                        message,
+                    },
+                })?;
+            }
+        }
+        instance
+            .tick_without_timeouts(tick)
+            .map_err(|message| ReplayError::Execution {
+                tick,
+                entry_index: None,
+                entity_id: None,
+                message,
+            })
+    }
+
+    /// Runs headless verification against recorded state checksums as fast as possible.
+    /// Reads and verifies all frames, applying them to a newly created instance prepared
+    /// from the replay's embedded script payload (or script-free if hash and payload are empty).
+    pub fn verify_determinism(&mut self) -> Result<VerificationReport, ReplayError> {
+        self.ensure_verifiable()?;
+        let mut instance = self.prepare_instance(ReplayScriptSelection::Embedded, false)?;
         self.verify_determinism_with_instance(&mut instance)
     }
 
@@ -127,32 +368,11 @@ impl ReplayPlayer {
     pub fn verify_determinism_with_instance(
         &mut self,
         instance: &mut Instance,
-    ) -> Result<VerificationReport, DesyncReport> {
-        let header = self.replay.header.as_ref().unwrap();
+    ) -> Result<VerificationReport, ReplayError> {
         // Playback and CSV export can still consume a replay without hashes.
         // Verification, however, must compare at least one recorded state.
-        if self.replay.checkpoints.is_empty() {
-            return Err(DesyncReport {
-                tick: 0,
-                expected_hash: String::new(),
-                actual_hash: String::new(),
-                expected_entities: 0,
-                actual_entities: 0,
-                entity_summary: vec!["Replay contains no checkpoints".into()],
-            });
-        }
-        if !instance.script_hash.is_empty() && instance.script_hash != header.script_hash {
-            return Err(DesyncReport {
-                tick: 0,
-                expected_hash: header.script_hash.clone(),
-                actual_hash: instance.script_hash.clone(),
-                expected_entities: 0,
-                actual_entities: 0,
-                entity_summary: vec![
-                    "Script version mismatch (hash). Replay playback aborted.".to_string(),
-                ],
-            });
-        }
+        self.ensure_verifiable()?;
+        self.validate_prepared_instance(instance)?;
 
         let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
         for frame in &self.replay.frames {
@@ -177,17 +397,12 @@ impl ReplayPlayer {
             .max(checkpoints_by_tick.keys().next_back().copied().unwrap_or(0));
 
         for tick in 0..=end_tick {
-            // 1. Apply recorded intents for this fixed tick
-            if let Some(entries) = entries_by_tick.get(&tick) {
-                for entry in entries {
-                    instance.apply_replay_entry(entry);
-                }
-            }
+            Self::apply_tick_entries(
+                instance,
+                tick,
+                entries_by_tick.get(&tick).map(Vec::as_slice),
+            )?;
 
-            // 2. Advance simulation physics
-            instance.tick(tick).unwrap();
-
-            // 3. Check for state hash checkpoint verification
             if let Some(checkpoint) = checkpoints_by_tick.get(&tick) {
                 let actual_hash = compute_canonical_state_hash(instance, tick);
                 if actual_hash.as_slice() != checkpoint.state_sha256.as_slice() {
@@ -204,14 +419,14 @@ impl ReplayPlayer {
                         })
                         .collect();
 
-                    return Err(DesyncReport {
+                    return Err(ReplayError::Desync(DesyncReport {
                         tick,
                         expected_hash: hex_encode(&checkpoint.state_sha256),
                         actual_hash: hex_encode(&actual_hash),
                         expected_entities: checkpoint.active_entities,
                         actual_entities: instance.entities.len(),
                         entity_summary,
-                    });
+                    }));
                 }
             }
         }
@@ -230,15 +445,8 @@ impl ReplayPlayer {
     pub fn export_csv<P: AsRef<Path>>(
         &self,
         output_path: P,
-    ) -> Result<CsvExportReport, Box<dyn std::error::Error>> {
-        let header = self.replay.header.as_ref().ok_or("Missing replay header")?;
-        let mut instance =
-            Instance::new(header.instance_id, header.tick_rate, 60, header.random_seed);
-        if !header.script_payload.is_empty() {
-            instance
-                .load_script(&header.script_payload)
-                .map_err(|e| format!("Failed to load embedded replay script: {}", e))?;
-        }
+    ) -> Result<CsvExportReport, ReplayError> {
+        let mut instance = self.prepare_instance(ReplayScriptSelection::Embedded, false)?;
         self.export_csv_with_instance(&mut instance, output_path)
     }
 
@@ -247,15 +455,8 @@ impl ReplayPlayer {
         &self,
         instance: &mut Instance,
         output_path: P,
-    ) -> Result<CsvExportReport, Box<dyn std::error::Error>> {
-        let header = self.replay.header.as_ref().ok_or("Missing replay header")?;
-        if !instance.script_hash.is_empty() && instance.script_hash != header.script_hash {
-            return Err(format!(
-                "Script version mismatch (expected {}, got {}). CSV export aborted.",
-                header.script_hash, instance.script_hash
-            )
-            .into());
-        }
+    ) -> Result<CsvExportReport, ReplayError> {
+        self.validate_prepared_instance(instance)?;
 
         let mut entries_by_tick: BTreeMap<u64, Vec<&ReplayIntentEntry>> = BTreeMap::new();
         for frame in &self.replay.frames {
@@ -280,14 +481,11 @@ impl ReplayPlayer {
 
         let mut csv = CsvTelemetryWriter::create(&output_path)?;
         for tick in 0..=end_tick {
-            if let Some(entries) = entries_by_tick.get(&tick) {
-                for entry in entries {
-                    instance.apply_replay_entry(entry);
-                }
-            }
-            instance
-                .tick(tick)
-                .map_err(|e| format!("Simulation error during CSV export at tick {}: {}", tick, e))?;
+            Self::apply_tick_entries(
+                instance,
+                tick,
+                entries_by_tick.get(&tick).map(Vec::as_slice),
+            )?;
             csv.write_instance_tick(tick, instance)?;
         }
         csv.flush()?;
@@ -308,7 +506,31 @@ impl ReplayPlayer {
         speed: f32,
         max_spectators: usize,
         running: Arc<AtomicBool>,
-    ) {
+    ) -> Result<(), ReplayError> {
+        let mut instance = self.prepare_instance(ReplayScriptSelection::Embedded, false)?;
+        self.broadcast_live_with_instance(
+            &mut instance,
+            socket,
+            intent_rx,
+            speed,
+            max_spectators,
+            running,
+        )
+    }
+
+    /// Streams the replay match against a caller-prepared `Instance` and broadcasts
+    /// authoritative WorldState snapshots over UDP to all connected spectator clients.
+    pub fn broadcast_live_with_instance(
+        &mut self,
+        instance: &mut Instance,
+        socket: Arc<UdpSocket>,
+        intent_rx: mpsc::Receiver<InboundClientPacket>,
+        speed: f32,
+        max_spectators: usize,
+        running: Arc<AtomicBool>,
+    ) -> Result<(), ReplayError> {
+        self.validate_prepared_instance(instance)?;
+
         let max_spectators = if max_spectators == 0 {
             128
         } else {
@@ -317,16 +539,7 @@ impl ReplayPlayer {
         const TERMINAL_FRAME_RETRIES: usize = 3;
         const TERMINAL_FRAME_DELAY_MS: u64 = 15;
 
-        let header = self.replay.header.as_ref().unwrap();
-        let mut instance =
-            Instance::new(header.instance_id, header.tick_rate, 60, header.random_seed);
-
-        if !header.script_payload.is_empty() {
-            instance
-                .load_script(&header.script_payload)
-                .expect("Failed to load script payload from replay");
-        }
-
+        let header = self.header();
         let original_speed = speed;
         let speed = if speed <= 0.0 {
             1.0
@@ -431,17 +644,14 @@ impl ReplayPlayer {
                     }
                 });
 
-                // 3. Apply recorded match intents for this fixed tick
-                if let Some(entries) = entries_by_tick.get(&tick_count) {
-                    for entry in entries {
-                        instance.apply_replay_entry(entry);
-                    }
-                }
+                // 3. Apply recorded match intents & advance deterministic simulation physics
+                Self::apply_tick_entries(
+                    instance,
+                    tick_count,
+                    entries_by_tick.get(&tick_count).map(Vec::as_slice),
+                )?;
 
-                // 4. Advance deterministic simulation physics
-                instance.tick(tick_count).unwrap();
-
-                // 5. Generate WorldState snapshot
+                // 4. Generate WorldState snapshot
                 let world_state = instance.create_snapshot(tick_count);
                 instance.clear_tick_actions();
                 let packet = ServerPacket {
@@ -452,7 +662,7 @@ impl ReplayPlayer {
                     payload: Some(server_packet::Payload::WorldState(world_state)),
                 };
 
-                // 6. Encode and broadcast to all active spectators
+                // 5. Encode and broadcast to all active spectators
                 out_buf.clear();
                 if let Ok(()) = packet.encode(&mut out_buf) {
                     for spectator_addr in spectators.keys() {
@@ -491,6 +701,7 @@ impl ReplayPlayer {
             "Replay broadcast finished at tick {}",
             tick_count.saturating_sub(1)
         );
+        Ok(())
     }
 
     pub fn header(&self) -> &ReplayHeader {
@@ -600,7 +811,10 @@ mod tests {
 
         let bytes = recorder.to_bytes().unwrap();
         let mut player = ReplayPlayer::from_bytes(&bytes).unwrap();
-        let err = player.verify_determinism().expect_err("Must detect desync");
+        let ReplayError::Desync(err) = player.verify_determinism().expect_err("Must detect desync")
+        else {
+            panic!("Expected ReplayError::Desync");
+        };
 
         assert_eq!(err.tick, 5);
         assert_eq!(err.expected_hash, hex_encode(&[0xFF; 32]));

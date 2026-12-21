@@ -2,7 +2,7 @@ use loci2d::config::ServerConfig;
 use loci2d::game_loop::tick::GameLoop;
 use loci2d::logging::{self, LogLevel};
 use loci2d::network::server::run_server;
-use loci2d::replay::player::ReplayPlayer;
+use loci2d::replay::player::{ReplayError, ReplayPlayer, ReplayScriptSelection};
 use loci2d::world::instance::Instance;
 use loci2d::{log_error, log_info, log_warn};
 use std::net::UdpSocket;
@@ -75,11 +75,7 @@ fn build_replay_instance(
     player: &ReplayPlayer,
     custom_scripts_dir: &Option<String>,
     custom_script_path: &Option<String>,
-) -> Result<Instance, String> {
-    let header = player.header();
-    let mut instance = Instance::new(header.instance_id, header.tick_rate, 60, header.random_seed);
-    instance.logging_enabled = true;
-
+) -> Result<Instance, ReplayError> {
     let mut cfg = ServerConfig::from_env();
     if let Some(dir) = custom_scripts_dir {
         cfg.scripts_dir = dir.clone();
@@ -88,28 +84,13 @@ fn build_replay_instance(
         cfg.script_path = Some(path.clone());
     }
 
-    let script_path = cfg.resolve_script_path(&header.map_name);
-    if custom_script_path.is_some() || std::path::Path::new(&script_path).exists() {
-        log_info!(
-            "Replay",
-            "Loading local script bundle from '{}'",
-            script_path
-        );
-        instance
-            .load_script_from_file(&script_path)
-            .map_err(|e| format!("Failed to load script bundle '{}': {}", script_path, e))?;
-    } else if !header.script_payload.is_empty() {
-        log_info!(
-            "Replay",
-            "Loading embedded script payload from replay header (hash: {})",
-            header.script_hash
-        );
-        instance
-            .load_script(&header.script_payload)
-            .map_err(|e| format!("Failed to load embedded replay script: {}", e))?;
-    }
+    let selection = if let Some(ref explicit) = cfg.script_path {
+        ReplayScriptSelection::ExplicitPath(std::path::Path::new(explicit))
+    } else {
+        ReplayScriptSelection::LocalDirOrEmbedded(std::path::Path::new(&cfg.scripts_dir))
+    };
 
-    Ok(instance)
+    player.prepare_instance(selection, true)
 }
 
 fn spawn_console_listener(running: Arc<AtomicBool>) {
@@ -310,6 +291,7 @@ fn main() {
                 Ok(p) => p,
                 Err(e) => {
                     log_error!("Replay", "Failed to load replay file: {}", e);
+                    logging::flush();
                     process::exit(1);
                 }
             };
@@ -332,12 +314,18 @@ fn main() {
             );
 
             if verify_mode {
+                if let Err(e) = player.ensure_verifiable() {
+                    log_error!("Verify", "❌ {}", e);
+                    logging::flush();
+                    process::exit(1);
+                }
                 let mut instance =
                     match build_replay_instance(&player, &custom_scripts_dir, &custom_script_path)
                     {
                         Ok(inst) => inst,
                         Err(e) => {
                             log_error!("Verify", "{}", e);
+                            logging::flush();
                             process::exit(1);
                         }
                     };
@@ -345,8 +333,8 @@ fn main() {
                     Ok(report) => {
                         log_info!("Verify", "✅ {}", report);
                     }
-                    Err(desync) => {
-                        log_error!("Verify", "❌ {}", desync);
+                    Err(err) => {
+                        log_error!("Verify", "❌ {}", err);
                         logging::flush();
                         process::exit(1);
                     }
@@ -409,6 +397,16 @@ fn main() {
                 }
             };
 
+            let mut instance =
+                match build_replay_instance(&player, &custom_scripts_dir, &custom_script_path) {
+                    Ok(inst) => inst,
+                    Err(e) => {
+                        log_error!("Spectator", "{}", e);
+                        logging::flush();
+                        process::exit(1);
+                    }
+                };
+
             let socket = match UdpSocket::bind(&bind_target) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
@@ -445,7 +443,18 @@ fn main() {
                 "Spectator",
                 "Type 'stop' or 'quit' (or press Ctrl+C) to shut down the spectator server"
             );
-            player.broadcast_live(socket, intent_rx, replay_speed, cfg.max_spectators, running);
+            if let Err(e) = player.broadcast_live_with_instance(
+                &mut instance,
+                socket,
+                intent_rx,
+                replay_speed,
+                cfg.max_spectators,
+                running,
+            ) {
+                log_error!("Spectator", "Replay broadcast failed: {}", e);
+                logging::flush();
+                process::exit(1);
+            }
             log_info!("Spectator", "Replay broadcast completed");
             logging::flush();
             process::exit(0);
