@@ -4,7 +4,7 @@
 >
 > **Architecture:** [ADR-0024](../adr/en/0024-deterministic-engine-events-in-replays.md) ([PT-BR](../adr/pt/0024-eventos-deterministicos-do-engine-em-replays.md)) · **Extends:** [ADR-0010](../adr/en/0010-event-sourced-replay-format.md) · **Phase Spec:** [phase7-multi-room-and-wan-spec.md](phase7-multi-room-and-wan-spec.md)
 >
-> **Branch / Worktree:** `codex/adr0024-replay-engine-events` in separate worktree (`../loci2d-adr0024`) from `origin/develop` (`d07279e`, PR #74 merged). Original `feat/phase7-room-manager-and-ops` checkout (`a70bc0d` + uncommitted Rev. 3 docs) untouched.
+> **Branch / Worktree:** `codex/adr0024-replay-engine-events` in separate worktree (`../loci2d-adr0024`) from `origin/develop` (`d07279e`, PR #74 merged). RoomManager Rev. 3 is tracked separately on `feat/phase7-room-manager-and-ops` (`10b3f65`).
 >
 > **PR #75 Status:** [`fix/replay-checkpoints-v07-determinism` (PR #75)](https://github.com/Loci2D/loci2d/pull/75) is **`OPEN`** at head `2018988` (`201898838b39aa4c085620fe2ee25b02f490ef46`) against `develop` (`d07279e`). Not merged/incorporated in this round; treated as an integration dependency below.
 >
@@ -44,28 +44,40 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 
 ## 3. Ordered Implementation Sequence
 
-**First implementation commit — Propagate fatal playback errors (P1.1).** Keep the v1 schema and writer unchanged in this commit. Include the regression tests below in the same commit, before introducing v2.
+Use five independently buildable commits (P2.1). Include the tests for each change in its own commit. Run `cargo check --locked --all-targets` and `cargo test --locked` at each step. Keep the writer on v1 through commit 3.
+
+### Commit 1 — Propagate fatal playback errors (P1.1)
+
+Keep the v1 schema and writer unchanged. Include the P1.1 regressions from §6A.
 
 - Return a fallible result from `Instance::apply_replay_entry` and propagate `IntentResult::FatalError` with its cause. Keep the existing `Rejected` behavior, including cleanup after a rejected fresh join and any effects on the Lua VM. Update callers to handle the result.
 - Propagate entry and simulation errors through verification, CSV export and spectator broadcast to `src/main.rs`. Replace log-and-continue and playback panics with explicit errors. Report the tick and, when applicable, entry index and entity ID. Keep execution errors distinct from format errors, unavailable verification and state desync. Preserve PR #75's zero-checkpoint failure.
-- On failure, exit with code 1 before checking the failed tick's hash, exporting its rows or broadcasting its snapshot. Never announce success or send the normal terminal snapshot for a failed broadcast. Keep this behavior when unifying playback in Phase A.
+- On failure, exit with code 1 before checking the failed tick's hash, exporting its rows or broadcasting its snapshot. Never announce success or send the normal terminal snapshot for a failed broadcast. Preserve this behavior in commit 3.
 
-1. **Phase A — Readers & Playback Unification (`v1` + `v2`):**
-   - Add strict `ReplayHeader.version` (`1 | 2`) and `ReplayIntentEntry` validation (`v1` forbids `engine_event`; `v1/v2` require exclusive `intent` XOR `engine_event`; reject empty `oneof`s and missing target entities with `(tick, entry_index, entity_id)` diagnostics).
-   - Unify `ReplayPlayer` (`verify`, `export_csv`, `broadcast_live`) on a shared deterministic tick-application helper preserving repeated legacy frames per tick and calling `instance.tick_without_timeouts(tick)` (keeping spectator timeout cleanup independent in `broadcast_live`).
-   - Add static `v1` fixture tests before changing the recorder.
-2. **Phase B — Schema, `StopMovement` Helper, and Recorder (`v2`):**
-   - Extend `proto/replay.proto` (`StopMovementEvent`, `EngineEvent`, `ReplayIntentEntry.engine_event = 4`).
-   - Implement `Instance::apply_stop_movement` and wire both `check_timeouts` / `sweep_timeouts_for_loop` (live) and `apply_replay_entry` (replay) through it.
-   - **P1.2 production policy (option B).** Have the live stop helper report whether it changed velocity or navigation. Accumulate that fact across the room for this tick, separately from the ordered entries. A missing or filtered entry must not suppress the checkpoint request. Continue applying every transition in order, even after the first change.
-   - After a successful tick, commit its entries and use PR #75's `record_state_checkpoint` for a grace-entry change or a periodic deadline. Deduplicate by tick, including tick zero and shutdown. Drop the tick-local request on any fatal error. Recording stays optional.
-   - Calculate whether periodic autosave is due independently of checkpoint insertion. A grace-only checkpoint stays in memory until the next scheduled save or final flush. A coincident periodic deadline must still save exactly once on schedule. Keep the final flush even when the terminal checkpoint already exists.
-   - Switch `ReplayRecorder::new` to `version = 2` (reconciled with PR #75).
-3. **Phase C — Tests, Rollout, and ADR-0010 Cross-Reference:**
-   - Update `tests/recording_integration_test.rs` (`version == 2`) and `ReplayIntentEntry` literals across tests.
-   - Implement the Section 6 test matrix. Require both the E2E and grace-entry replays to pass verification in both directions between x86_64 and ARM64.
-   - Archive an original `v1` binary (`v0.6.5-rev.8` / `d07279e`) for historical `v1`-only audits before rolling the `v2` binary into `loci-arena`.
-   - After human approval, add the single dated cross-reference note to ADR-0010 (EN and PT).
+### Commit 2 — Extend the schema and migrate all constructors
+
+- Add `StopMovementEvent`, `EngineEvent` and `ReplayIntentEntry.engine_event = 4` to `proto/replay.proto`. Let the existing build regenerate Prost types. Preserve the field numbers, magic and network schema.
+- In the same commit, update all `ReplayIntentEntry` literals with `engine_event: None` or a shared constructor. At `d07279e` there are 25 across `src/world/instance.rs`, `src/replay/{player,recorder}.rs`, `tests/replay_determinism_test.rs` and `tests/spectator_integration_test.rs`. Recheck after integrating #75.
+- Add a static synthetic v1 fixture from the old writer plus independently encoded v2 fixtures with and without an event. Test wire decoding now. Keep the player restricted to v1 and ensure the v1 writer cannot serialize an engine event. Preserve the `version == 1` recording assertion.
+
+### Commit 3 — Read v1 and v2 before changing the writer
+
+- Validate header versions and entry structure per §4. Require exactly one payload, reject empty variants and forbid engine events in v1. Check the target of `StopMovement` at application time, after earlier entries have run. Include `(tick, entry_index, entity_id)` in entry diagnostics.
+- Implement the shared Rust `apply_stop_movement` helper and dispatch it during replay. Unify verification, CSV export and broadcast around ordered entry processing and `tick_without_timeouts`. Preserve repeated frames at the same tick, Lua rejection semantics and independent spectator timeouts.
+- Exercise both fixture versions and invalid inputs through the readers. Confirm new recordings still use v1. Deploy reader support before enabling v2 output wherever readers and writers are upgraded separately.
+
+### Commit 4 — Record v2 events and grace-entry checkpoints
+
+- In the same commit, switch `ReplayRecorder::new` and the assertion in `tests/recording_integration_test.rs` to version 2. Route the live timeout sweep through the shared helper and emit `StopMovement` in application order. Include the controlled P1.2 regressions from §6A.
+- **P1.2 production policy (option B).** Have the live stop helper report whether it changed velocity or navigation. Accumulate that fact across the room for this tick, separately from the ordered entries. A missing or filtered entry must not suppress the checkpoint request. Continue applying every transition in order, even after the first change.
+- After a successful tick, commit its entries and use PR #75's `record_state_checkpoint` for a grace-entry change or a periodic deadline. Deduplicate by tick, including tick zero and shutdown. Drop the tick-local request on any fatal error. Recording stays optional.
+- Calculate whether periodic autosave is due independently of checkpoint insertion. A grace-only checkpoint stays in memory until the next scheduled save or final flush. A coincident periodic deadline must still save exactly once on schedule. Keep the final flush even when the terminal checkpoint already exists.
+
+### Commit 5 — Validate integration and cross-architecture playback
+
+- Complete §6A, including the separate live UDP scenario and all four cross-architecture checks from P2.3. Keep the #75 shutdown E2E and the #63 regressions.
+- Retain an original v1 binary for historical audits before rolling out the v2 binary to `loci-arena`. Run the external checks in §6B separately from clean-clone CI.
+- After human approval, add the dated cross-reference to ADR-0010 in English and Portuguese.
 
 ---
 
@@ -73,18 +85,22 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 
 | Reader | Input File | Expected Behavior |
 |---|---|---|
-| **Old (`v1`, `d07279e`)** | `v1` `.loci` | Reads and verifies normally (within `v1` limitations). |
-| **Old (`v1`, `d07279e`)** | `v2` `.loci` | Fails explicitly (`unsupported replay version` if version check added, or ignores unknown tag if unpatched — hence **must upgrade readers before deploying `v2` writers**). |
+| **v1 readers at `d07279e` and PR #75 (`2018988`)** | Valid v1 with checkpoints | Both read v1 and compare the recorded checkpoints. |
+| **v1 readers at `d07279e` and PR #75 (`2018988`)** | v2 with or without engine events | Both reject the header in `ReplayPlayer::from_bytes` before playback. The CLI exits 1 with `Unsupported replay version: 2, expected 1`. |
+| **v1 reader at `d07279e`** | Valid v1 without checkpoints | `--verify` can exit 0 without comparing any hashes. This historical behavior provides no evidence of determinism. |
+| **v1 reader in PR #75 (`2018988`)** | Valid v1 without checkpoints | Playback and CSV export remain available. `--verify` exits 1. |
 | **New (`v2`)** | `v1` `.loci` (valid, `>= 1` checkpoint) | Reads and verifies up to its recorded checkpoints (no speculative `StopMovement` injection). |
 | **New (`v2`)** | `v1` `.loci` containing `engine_event` | **Rejected** explicitly with `(tick, entry_index, entity_id)` format error. |
-| **New (`v2`)** | `v2` `.loci` (valid, `>= 1` checkpoint) | Reads, dispatches `intent` / `engine_event` in order, and verifies deterministically. |
+| **New (`v2`)** | `v2` `.loci` (valid, `>= 1` checkpoint) | Applies intents and engine events in order and compares the recorded checkpoints. |
 | **New (`v2`)** | `0` or `>= 3` `.loci` | **Rejected** explicitly as unsupported format version. |
-| **New (`v2`)** | Empty/dual `ReplayIntentEntry`, empty `oneof`, missing entity | **Rejected** explicitly with `(tick, entry_index, entity_id)` diagnostic. |
+| **New (`v2`)** | Empty/dual `ReplayIntentEntry`, empty `oneof`, or `StopMovement` targeting an absent entity | **Rejected** explicitly with `(tick, entry_index, entity_id)` diagnostic. |
 | **New (`v2`)** | `0`-checkpoint `.loci` | Loadable for `--replay` playback / `--export-csv`; **rejected (exit `1`)** by `--verify`. |
 
 ---
 
 ## 5. Evidence & Context (Separating Prior Review vs. Direct Checks)
+
+- **Legacy reader behavior (P2.2, directly checked).** Both release binaries in §4 accepted the same synthetic v1 control and rejected a copy with only the header version changed to 2. The no-checkpoint control returned 0 on `d07279e` and 1 on `2018988`. Header validation is independent of how Prost handles unknown fields. Reading an older format does not guarantee identical simulation across physics or runtime changes.
 
 - **Prior Review Grace-Period Repro (Reported):** In `v0.7` loopback with `examples/lua-template/main.lua`, `seed = 42`, `30 Hz`, `checkpoint_interval = 5`, constant X movement (`0.125`), `grace_period_secs = 30`, and resume on another socket at `~1.25 s`: `10 s` timeout control passed `9/9`, whereas `1 s` timeout first diverged at checkpoint `35` (both resumed `epoch 1 -> 2`). Because `35` depends on wall-clock timing rather than being a fixed constant, the test suite must pair deterministic controlled-transition tests with a separate UDP test that does not rely on exact sleep timing.
 - **Historical Regressions (Directly Checked):** PR #63 and Trello `#153` addressed Lua-rejected intents and timeout ordering (`tests/replay_determinism_test.rs`). Do not conflate those prior fixes with grace-period `StopMovement`; preserve all existing regressions.
@@ -122,7 +138,6 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
    - Independent static `v1` fixture (bytes not produced by `v2` recorder) passes `--verify` cleanly.
    - `v2` fixtures with and without `StopMovement`.
    - Reject `version = 0`, `version = 3`, `v1` with `engine_event`, dual `intent + engine_event`, empty entry, empty `oneof`, missing `entity_id`, and `0`-checkpoint `--verify`.
-   - Legacy reader test: assert `v1`-only reader rejects `v2` payloads cleanly.
    - Update `tests/recording_integration_test.rs` to assert `header.version == 2`.
 
 #### P2.3 — Dedicated cross-architecture replay for grace entry (option B)
@@ -136,6 +151,7 @@ Keep PR #75's shutdown E2E scenario and `LOCI_E2E_ARTIFACT_OUT` intact. Each arc
 
 ### B. Local Historical Regression & Future Arena Round 3
 
+- **Legacy reader check (P2.2).** With the archived `d07279e` and `2018988` binaries, verify the v1 control and assert exit 1 with the unsupported-version diagnostic for both v2 fixtures. Keep archived executables outside the repository.
 - **Local Historical Audit:** Re-verify archived `v1` sample (`32` local Round 2 `.loci` files) with release binary using `--scripts-dir /nonexistent` to confirm `v1` backward-compatibility parity.
 - **Future Arena Round 3:** Run with `v2`-capable `loci2d` binary (`chaos_3v3.py`, `sdk_headless_torture.py`, `soak_runner.py`), plus explicit grace-period entry + resume scenario and active-rebind-only control.
 
