@@ -81,17 +81,23 @@ impl ReplayRecorder {
     #[allow(clippy::manual_is_multiple_of)]
     pub fn maybe_record_checkpoint(&mut self, tick: u64, instance: &Instance) -> bool {
         if tick > 0 && tick % self.checkpoint_interval_ticks == 0 {
-            let state_hash = compute_canonical_state_hash(instance, tick);
-            let active_entities = instance.entities.len() as u32;
-            self.checkpoints.push(ReplayCheckpoint {
-                tick,
-                state_sha256: state_hash.to_vec(),
-                active_entities,
-            });
-            true
+            self.record_state_checkpoint(tick, instance)
         } else {
             false
         }
+    }
+
+    /// Cover the last completed tick, including tick zero, without duplicating a periodic save.
+    pub(crate) fn record_state_checkpoint(&mut self, tick: u64, instance: &Instance) -> bool {
+        if self.checkpoints.last().is_some_and(|cp| cp.tick == tick) {
+            return false;
+        }
+        self.record_checkpoint(
+            tick,
+            compute_canonical_state_hash(instance, tick),
+            instance.entities.len() as u32,
+        );
+        true
     }
 
     /// Explicitly records a checkpoint (e.g. at match end).
@@ -148,6 +154,21 @@ impl ReplayRecorder {
 mod tests {
     use super::*;
     use crate::network::packets::{ClientIntent, JoinIntent, MoveIntent, Vector2, client_intent};
+
+    #[test]
+    fn terminal_checkpoint_covers_short_matches_and_skips_periodic_duplicates() {
+        let mut instance = Instance::new(1, 30, 60, 42);
+        let mut recorder = ReplayRecorder::new(
+            1, 30, 42, "short".into(), 1, String::new(), String::new(),
+        );
+        instance.tick(0).unwrap();
+        assert!(!recorder.maybe_record_checkpoint(0, &instance));
+        assert!(recorder.record_state_checkpoint(0, &instance));
+        instance.tick(1).unwrap();
+        assert!(recorder.maybe_record_checkpoint(1, &instance));
+        assert!(!recorder.record_state_checkpoint(1, &instance));
+        assert_eq!(recorder.checkpoint_count(), 2);
+    }
 
     #[test]
     fn test_replay_recorder_roundtrip() {
