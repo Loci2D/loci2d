@@ -4,6 +4,8 @@
 
 Aceito (Fase 4)
 
+> **2026-12-21** — A [ADR-0024](0024-eventos-deterministicos-do-engine-em-replays.md) estende esta decisão com eventos do engine em ordem de execução no formato `.loci` v2, começando por `StopMovement`. O schema abaixo permanece como referência histórica da v1.
+
 ## Contexto
 
 Para que o `loci2d` suporte gravação persistente de partidas, verificação offline de determinismo e replays para espectadores, é necessário definir um formato de armazenamento para o histórico de partidas.
