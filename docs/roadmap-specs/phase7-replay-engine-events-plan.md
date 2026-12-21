@@ -38,7 +38,7 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 | **Replay Player (Unified Path)** | `src/replay/player.rs` | Validate `version` (`1` or `2`), reject invalid/unknown/empty/dual entries with `(tick, entry_index, entity_id)` context, unify `verify_determinism_with_instance`, `export_csv_with_instance`, and `broadcast_live` around a shared frame-application helper that preserves legacy repeated frames per tick and calls `instance.tick_without_timeouts(tick)`. |
 | **CLI Error Classification** | `src/main.rs` | Distinguish format/version errors, execution/script errors, and state-desync / 0-checkpoint unverifiable errors cleanly on `--replay --verify` / `--export-csv` / `--broadcast`. |
 | **Benchmark & Existing Tests** | `src/bin/benchmark.rs`, `tests/recording_integration_test.rs` (`L129` expects `version == 1`), `tests/replay_determinism_test.rs`, `tests/spectator_integration_test.rs`, `tests/lua_template_test.rs`, `tests/logging_and_csv_test.rs`, `tests/v07_protocol_sync_test.rs` | Update `ReplayIntentEntry` literals (`engine_event: None` or helper), update `recording_integration_test.rs` assertion to `version == 2`, and preserve PR #63 (`rejected intents` + timeout ordering) regressions. |
-| **CI & External Consumers** | `.github/workflows/ci.yml`, `loci-arena` (`chaos_3v3.py`, `sdk_headless_torture.py`, `soak_runner.py`) | CI already cross-verifies `x86_64` ↔ `ARM64` `.loci` artifacts. `loci-arena` runners use a single `loci2d` binary for both `--record` and `--verify` (all set `CLIENT_TIMEOUT_SECS=100`). |
+| **CI & External Consumers** | `.github/workflows/ci.yml`, `loci-arena` (`chaos_3v3.py`, `sdk_headless_torture.py`, `soak_runner.py`) | Preserve the existing cross-architecture E2E replay and add a separate grace-entry replay per architecture (§6A, P2.3). `loci-arena` runners use a single `loci2d` binary for both `--record` and `--verify` (all set `CLIENT_TIMEOUT_SECS=100`). |
 
 ---
 
@@ -63,7 +63,7 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
    - Switch `ReplayRecorder::new` to `version = 2` (reconciled with PR #75).
 3. **Phase C — Tests, Rollout, and ADR-0010 Cross-Reference:**
    - Update `tests/recording_integration_test.rs` (`version == 2`) and `ReplayIntentEntry` literals across tests.
-   - Implement the full Section 6 test matrix; verify CI `x86_64` ↔ `ARM64` parity.
+   - Implement the Section 6 test matrix. Require both the E2E and grace-entry replays to pass verification in both directions between x86_64 and ARM64.
    - Archive an original `v1` binary (`v0.6.5-rev.8` / `d07279e`) for historical `v1`-only audits before rolling the `v2` binary into `loci-arena`.
    - After human approval, add the single dated cross-reference note to ADR-0010 (EN and PT).
 
@@ -124,7 +124,15 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
    - Reject `version = 0`, `version = 3`, `v1` with `engine_event`, dual `intent + engine_event`, empty entry, empty `oneof`, missing `entity_id`, and `0`-checkpoint `--verify`.
    - Legacy reader test: assert `v1`-only reader rejects `v2` payloads cleanly.
    - Update `tests/recording_integration_test.rs` to assert `header.version == 2`.
-   - CI `x86_64` ↔ `ARM64` cross-architecture `.loci` verification passes.
+
+#### P2.3 — Dedicated cross-architecture replay for grace entry (option B)
+
+Keep PR #75's shutdown E2E scenario and `LOCI_E2E_ARTIFACT_OUT` intact. Each architecture must also produce its own `grace_<arch>.loci` through a separate test. Give that test a distinct output path, for example `LOCI_GRACE_ARTIFACT_OUT`. The live UDP test remains independent.
+
+1. Use the P1.2 controlled scenario with a fixed seed and embedded script. Move at tick 0, enter grace without client inputs at tick 1 and expire at tick 2. Control session timing directly without sleeps or sockets. Use the production timeout sweep, successful tick commit and v2 recorder. Keep the periodic interval above 2 so the tick 1 checkpoint can only come from the transition.
+2. Reopen the generated file before upload. Require version 2, exactly one `StopMovement` for the expected entity at tick 1, one checkpoint at tick 1, and the disconnect and terminal checkpoint at tick 2. Verify the original locally. Use a separate copy for the P1.2 negative test and upload only the original.
+3. Stage both nonempty replays with the producer's binary. In each existing cross-verification job, run the native binary against **both** files from the opposite architecture. For the grace replay, force the embedded bundle with `SCRIPT_PATH='' LOCI_LOG=info ./loci2d --replay "$grace_file" --scripts-dir /nonexistent --verify` and confirm its source in the log.
+4. Require all four checks to pass (two files in each direction). Fail on a missing file, missing event or checkpoint, unexpected script source, or verification error. Identify the scenario and producer/consumer architectures in the job output. No historical Arena files are required.
 
 ### B. Local Historical Regression & Future Arena Round 3
 
