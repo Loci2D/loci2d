@@ -376,6 +376,67 @@ fn f04_split_frame_application_order_and_missing_stop_target() {
     };
     let mut player = ReplayPlayer::from_bytes(&valid_split.encode_to_vec()).unwrap();
     player.verify_determinism().unwrap();
+    player.export_csv(dir.path().join("split_v2.csv")).unwrap();
+    {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (tx, rx) = mpsc::channel();
+        let net_sock = Arc::clone(&sock);
+        thread::spawn(move || run_server(net_sock, tx));
+        player
+            .broadcast_live(sock, rx, 10.0, 4, Arc::new(AtomicBool::new(true)))
+            .unwrap();
+    }
+
+    // v1 valid split tick 5: Join(1), Move(1), [tick 6 dummy], Move(1) across all 3 consumers
+    let v1_frames = vec![
+        ReplayTickFrame {
+            tick: 5,
+            entries: vec![join_entry(1, "Alice"), move_entry(1, 3.0, 0.0)],
+        },
+        ReplayTickFrame {
+            tick: 6,
+            entries: vec![move_entry(1, 0.0, 0.0)],
+        },
+        ReplayTickFrame {
+            tick: 5,
+            entries: vec![move_entry(1, 0.5, 0.0)],
+        },
+    ];
+    let mut sim_v1 = Instance::new(1, 30, 60, 42);
+    sim_v1.load_script(script).unwrap();
+    for t in 0..=6 {
+        if t == 5 {
+            sim_v1.apply_replay_entry(&v1_frames[0].entries[0]).unwrap();
+            sim_v1.apply_replay_entry(&v1_frames[0].entries[1]).unwrap();
+            sim_v1.apply_replay_entry(&v1_frames[2].entries[0]).unwrap();
+        } else if t == 6 {
+            sim_v1.apply_replay_entry(&v1_frames[1].entries[0]).unwrap();
+        }
+        sim_v1.tick_without_timeouts(t).unwrap();
+    }
+    let v1_split = ReplayFile {
+        header: Some(make_header(1, hash.clone(), script.to_string())),
+        frames: v1_frames,
+        checkpoints: vec![ReplayCheckpoint {
+            tick: 6,
+            state_sha256: compute_canonical_state_hash(&sim_v1, 6).to_vec(),
+            active_entities: sim_v1.entities.len() as u32,
+        }],
+    };
+    let mut v1_player = ReplayPlayer::from_bytes(&v1_split.encode_to_vec()).unwrap();
+    v1_player.verify_determinism().unwrap();
+    v1_player
+        .export_csv(dir.path().join("split_v1.csv"))
+        .unwrap();
+    {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (tx, rx) = mpsc::channel();
+        let net_sock = Arc::clone(&sock);
+        thread::spawn(move || run_server(net_sock, tx));
+        v1_player
+            .broadcast_live(sock, rx, 10.0, 4, Arc::new(AtomicBool::new(true)))
+            .unwrap();
+    }
 
     // Replace Move(1) with Disconnect(1) -> loads cleanly, fails only at application time
     let missing_target = ReplayFile {

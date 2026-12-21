@@ -26,17 +26,28 @@ jobs:
           target
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --locked --verbose
     - name: Run All Tests (includes determinism + iterator safety)
       env:
         LOCI_E2E_ARTIFACT_OUT: ${{ github.workspace }}/e2e_x86_64.loci
-      run: cargo test --verbose
-    - name: Stage x86_64 E2E replay & binary artifact
+        LOCI_GRACE_ARTIFACT_OUT: ${{ github.workspace }}/grace_x86_64.loci
+      run: cargo test --locked --verbose
+    - name: Stage & verify x86_64 E2E and grace replay artifacts
       run: |
+        set -euo pipefail
         test -s e2e_x86_64.loci
+        test -s grace_x86_64.loci
         test -x target/debug/loci2d
+        echo "Pre-upload native check: grace_x86_64.loci on x86_64 (embedded script)"
+        out="$(SCRIPT_PATH='' LOCI_LOG=info ./target/debug/loci2d --replay grace_x86_64.loci --scripts-dir /nonexistent --verify 2>&1)" || {
+          printf '%s\n' "$out"
+          exit 1
+        }
+        printf '%s\n' "$out"
+        grep -Fq "Loading embedded script payload from replay header" <<<"$out"
         mkdir -p ci_artifacts
         cp e2e_x86_64.loci ci_artifacts/e2e_x86_64.loci
+        cp grace_x86_64.loci ci_artifacts/grace_x86_64.loci
         cp target/debug/loci2d ci_artifacts/loci2d
     - name: Upload x86_64 E2E replay & binary
       uses: actions/upload-artifact@v4
@@ -62,17 +73,28 @@ jobs:
           target
         key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('**/Cargo.lock') }}
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --locked --verbose
     - name: Run All Tests (includes determinism + iterator safety)
       env:
         LOCI_E2E_ARTIFACT_OUT: ${{ github.workspace }}/e2e_arm64.loci
-      run: cargo test --verbose
-    - name: Stage arm64 E2E replay & binary artifact
+        LOCI_GRACE_ARTIFACT_OUT: ${{ github.workspace }}/grace_arm64.loci
+      run: cargo test --locked --verbose
+    - name: Stage & verify arm64 E2E and grace replay artifacts
       run: |
+        set -euo pipefail
         test -s e2e_arm64.loci
+        test -s grace_arm64.loci
         test -x target/debug/loci2d
+        echo "Pre-upload native check: grace_arm64.loci on arm64 (embedded script)"
+        out="$(SCRIPT_PATH='' LOCI_LOG=info ./target/debug/loci2d --replay grace_arm64.loci --scripts-dir /nonexistent --verify 2>&1)" || {
+          printf '%s\n' "$out"
+          exit 1
+        }
+        printf '%s\n' "$out"
+        grep -Fq "Loading embedded script payload from replay header" <<<"$out"
         mkdir -p ci_artifacts
         cp e2e_arm64.loci ci_artifacts/e2e_arm64.loci
+        cp grace_arm64.loci ci_artifacts/grace_arm64.loci
         cp target/debug/loci2d ci_artifacts/loci2d
     - name: Upload arm64 E2E replay & binary
       uses: actions/upload-artifact@v4
@@ -95,10 +117,21 @@ jobs:
       with:
         name: e2e-replay-arm64
         path: arm64
-    - name: Verify x86_64 .loci replay on ARM64
+    - name: Verify x86_64 .loci replays on ARM64
       run: |
+        set -euo pipefail
         chmod +x arm64/loci2d
+        test -s x86_64/e2e_x86_64.loci
+        test -s x86_64/grace_x86_64.loci
+        echo "Cross-verify [shutdown E2E]: producer=x86_64 consumer=arm64"
         ./arm64/loci2d --replay x86_64/e2e_x86_64.loci --verify
+        echo "Cross-verify [grace StopMovement]: producer=x86_64 consumer=arm64 (embedded script)"
+        out="$(SCRIPT_PATH='' LOCI_LOG=info ./arm64/loci2d --replay x86_64/grace_x86_64.loci --scripts-dir /nonexistent --verify 2>&1)" || {
+          printf '%s\n' "$out"
+          exit 1
+        }
+        printf '%s\n' "$out"
+        grep -Fq "Loading embedded script payload from replay header" <<<"$out"
 
   verify_arm64_on_x86_64:
     needs: [test_x86_64, test_arm64]
@@ -114,7 +147,18 @@ jobs:
       with:
         name: e2e-replay-x86_64
         path: x86_64
-    - name: Verify ARM64 .loci replay on x86_64
+    - name: Verify ARM64 .loci replays on x86_64
       run: |
+        set -euo pipefail
         chmod +x x86_64/loci2d
+        test -s arm64/e2e_arm64.loci
+        test -s arm64/grace_arm64.loci
+        echo "Cross-verify [shutdown E2E]: producer=arm64 consumer=x86_64"
         ./x86_64/loci2d --replay arm64/e2e_arm64.loci --verify
+        echo "Cross-verify [grace StopMovement]: producer=arm64 consumer=x86_64 (embedded script)"
+        out="$(SCRIPT_PATH='' LOCI_LOG=info ./x86_64/loci2d --replay arm64/grace_arm64.loci --scripts-dir /nonexistent --verify 2>&1)" || {
+          printf '%s\n' "$out"
+          exit 1
+        }
+        printf '%s\n' "$out"
+        grep -Fq "Loading embedded script payload from replay header" <<<"$out"

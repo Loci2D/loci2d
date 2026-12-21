@@ -597,3 +597,171 @@ fn p12_controlled_grace_nav_resume_isolation_cadence_and_negative_masking() {
         .verify_determinism()
         .expect("terminal-only checkpoint hides tick 1 divergence");
 }
+
+#[test]
+fn s6a_zero_grace_waypoint_only_reject_move_periodic_overlap_and_fatal_midtick() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(5);
+
+    // 1. Zero-grace timeout disconnects immediately without StopMovement or grace checkpoint
+    let mut zero_inst = Instance::new(1, 30, 5, 42).with_grace_period_secs(0);
+    zero_inst.load_script(GRACE_SCRIPT).unwrap();
+    let az: SocketAddr = "127.0.0.1:47001".parse().unwrap();
+    zero_inst.apply_intent(az, join_intent("Zero", ""));
+    zero_inst.apply_intent(az, move_intent(2.0, 0.0));
+    zero_inst.sessions.get_mut(&az).unwrap().last_seen = t0;
+    let oz = zero_inst.sweep_timeouts_for_loop_outcome_at(t1).unwrap();
+    assert!(!oz.grace_state_changed);
+    assert_eq!(oz.entries.len(), 1);
+    assert!(is_disconnect(&oz.entries[0]));
+    assert!(!is_stop_movement(&oz.entries[0]));
+
+    // 2. Waypoint-only / non-zero current_waypoint_index with zero velocity still triggers StopMovement
+    let mut wp_inst = Instance::new(1, 30, 5, 42).with_grace_period_secs(10);
+    wp_inst.load_script(GRACE_SCRIPT).unwrap();
+    let aw: SocketAddr = "127.0.0.1:47002".parse().unwrap();
+    wp_inst.apply_intent(aw, join_intent("Walker", ""));
+    wp_inst.entities.get_mut(&1).unwrap().velocity = DeterministicVector2::ZERO;
+    let nav = wp_inst.entities.get_mut(&1).unwrap().navigation.as_mut().unwrap();
+    nav.waypoints.push(DeterministicVector2::from_i32(10, 0));
+    nav.current_waypoint_index = 1;
+    wp_inst.sessions.get_mut(&aw).unwrap().last_seen = t0;
+    let ow = wp_inst.sweep_timeouts_for_loop_outcome_at(t1).unwrap();
+    assert!(ow.grace_state_changed);
+    assert_eq!(ow.entries.len(), 1);
+    assert!(is_stop_movement(&ow.entries[0]));
+    let nav_after = wp_inst.get_entity(1).unwrap().navigation.as_ref().unwrap();
+    assert!(nav_after.target.is_none());
+    assert!(nav_after.waypoints.is_empty());
+    assert_eq!(nav_after.current_waypoint_index, 0);
+
+    // 3. Script where on_move_intent rejects MoveIntent (returns false), yet StopMovement stops entity
+    //    that is already moving with zero extra Lua callbacks and verifies bit-exactly.
+    let reject_script = r#"
+        move_calls = 0
+        nav_calls = 0
+        leave_calls = 0
+        function on_player_join(id)
+            Loci.Commands.set_velocity(id, { x = 1.5, y = 0.0 })
+        end
+        function on_move_intent(id, dx, dy)
+            move_calls = move_calls + 1
+            return false, "blocked"
+        end
+        function on_nav_intent(id, x, y)
+            nav_calls = nav_calls + 1
+            return false, "blocked"
+        end
+        function on_player_leave(id)
+            leave_calls = leave_calls + 1
+        end
+    "#;
+    let mut rj_inst = Instance::new(1, 30, 5, 42).with_grace_period_secs(10);
+    rj_inst.load_script(reject_script).unwrap();
+    let mut rj_rec = ReplayRecorder::new(
+        1,
+        30,
+        42,
+        "reject_stop".into(),
+        60,
+        rj_inst.script_hash.clone(),
+        rj_inst.script_payload.clone(),
+    );
+    let ar: SocketAddr = "127.0.0.1:47003".parse().unwrap();
+    let mut r0 = Vec::new();
+    if let ApplyIntentResult::Ok(Some(e)) = rj_inst.apply_intent(ar, join_intent("Rej", "")) {
+        r0.push(e);
+    }
+    if let ApplyIntentResult::Rejected {
+        replay_entry: Some(e),
+        ..
+    } = rj_inst.apply_intent(ar, move_intent(1.0, 0.0))
+    {
+        r0.push(e);
+    }
+    rj_inst.sessions.get_mut(&ar).unwrap().last_seen = t0;
+    rj_inst.tick_without_timeouts(0).unwrap();
+    rj_rec.commit_completed_tick(0, r0, false, &rj_inst);
+    assert_eq!(rj_inst.get_entity(1).unwrap().velocity, DeterministicVector2::from_f32(1.5, 0.0));
+
+    let moves_before: i64 = rj_inst.script_engine.lua().globals().get("move_calls").unwrap();
+    let navs_before: i64 = rj_inst.script_engine.lua().globals().get("nav_calls").unwrap();
+    let leaves_before: i64 = rj_inst.script_engine.lua().globals().get("leave_calls").unwrap();
+    let ro1 = rj_inst.sweep_timeouts_for_loop_outcome_at(t1).unwrap();
+    assert!(ro1.grace_state_changed);
+    assert_eq!(ro1.entries.len(), 1);
+    assert!(is_stop_movement(&ro1.entries[0]));
+    assert_eq!(rj_inst.get_entity(1).unwrap().velocity, DeterministicVector2::ZERO);
+    assert_eq!(rj_inst.script_engine.lua().globals().get::<i64>("move_calls").unwrap(), moves_before);
+    assert_eq!(rj_inst.script_engine.lua().globals().get::<i64>("nav_calls").unwrap(), navs_before);
+    assert_eq!(rj_inst.script_engine.lua().globals().get::<i64>("leave_calls").unwrap(), leaves_before);
+    rj_inst.tick_without_timeouts(1).unwrap();
+    rj_rec.commit_completed_tick(1, ro1.entries, ro1.grace_state_changed, &rj_inst);
+    ReplayPlayer::from_bytes(&rj_rec.to_bytes().unwrap())
+        .unwrap()
+        .verify_determinism()
+        .unwrap();
+
+    // 4. Transition on periodic deadline (tick 60) + normal shutdown on tick 60
+    //    -> 1 checkpoint at 60, scheduled save due, shutdown deduplicates, final flush succeeds
+    let mut p_inst = Instance::new(1, 30, 5, 42).with_grace_period_secs(10);
+    p_inst.load_script(GRACE_SCRIPT).unwrap();
+    let mut p_rec = ReplayRecorder::new(
+        1,
+        30,
+        42,
+        "periodic_overlap".into(),
+        60,
+        p_inst.script_hash.clone(),
+        p_inst.script_payload.clone(),
+    );
+    let ap: SocketAddr = "127.0.0.1:47004".parse().unwrap();
+    p_inst.apply_intent(ap, join_intent("Per", ""));
+    p_inst.apply_intent(ap, move_intent(1.0, 0.0));
+    p_inst.sessions.get_mut(&ap).unwrap().last_seen = t0;
+    let op = p_inst.sweep_timeouts_for_loop_outcome_at(t1).unwrap();
+    p_inst.tick_without_timeouts(60).unwrap();
+    assert!(p_rec.commit_completed_tick(60, op.entries, op.grace_state_changed, &p_inst));
+    assert!(!p_rec.record_state_checkpoint(60, &p_inst));
+    assert_eq!(p_rec.checkpoint_count(), 1);
+    let overlap_path = dir.path().join("overlap_60.loci");
+    p_rec.save_to_file(&overlap_path).unwrap();
+    assert!(overlap_path.exists());
+
+    // 5. Mid-tick fatal Lua error in GameLoop after a grace stop aborts without committing
+    //    the partial frame, grace checkpoint, or terminal checkpoint on the failed tick.
+    let fatal_after_stop_script = r#"
+        function on_move_intent(id, dx, dy)
+            Loci.Commands.set_velocity(id, { x = dx, y = dy })
+        end
+        function on_tick(tick)
+            if tick == 0 then
+                error("boom after stop")
+            end
+        end
+    "#;
+    let fatal_path = dir.path().join("fatal_after_stop.loci");
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let (tx, rx) = mpsc::channel();
+    let mut game_loop = loci2d::game_loop::tick::GameLoop::new(30);
+    game_loop.enable_recording(
+        1,
+        42,
+        "fatal_stop".into(),
+        60,
+        fatal_path.to_str().unwrap().to_string(),
+        Instance::hash_script_payload(fatal_after_stop_script),
+        fatal_after_stop_script.to_string(),
+    );
+    let mut f_inst = Instance::new(1, 30, 0, 42).with_grace_period_secs(30);
+    f_inst.load_script(fatal_after_stop_script).unwrap();
+    let af: SocketAddr = "127.0.0.1:47005".parse().unwrap();
+    f_inst.apply_intent(af, join_intent("Doomed", ""));
+    f_inst.apply_intent(af, move_intent(1.0, 0.0));
+    drop(tx);
+    game_loop.start(f_inst, rx, sock);
+    let saved = ReplayPlayer::load_from_file(&fatal_path).expect("saved empty replay on abort");
+    assert_eq!(saved.frames().len(), 0);
+    assert_eq!(saved.checkpoints().len(), 0);
+}
