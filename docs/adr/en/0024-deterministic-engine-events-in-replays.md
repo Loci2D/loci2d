@@ -53,6 +53,16 @@ During replay playback (`ReplayPlayer` for `--verify`, `--export-csv`, and `--br
 - Advance world state via `instance.tick_without_timeouts(tick)`, **never** re-evaluating wall clock, `ClientSession` inactivity, or match timeouts.
 - Live spectator inactivity sweeps in `ReplayPlayer::broadcast_live` remain completely independent of simulation playback.
 
+#### Script validation before playback (F-01, option C)
+
+Apply the script version rule in ADR-0010 §2 to verification, CSV export and spectator broadcast, including their Rust APIs, for v1 and v2. Before tick 0, check both the recording and the execution source.
+
+1. Whenever `header.script_payload` is nonempty, compute SHA-256 over its exact stored bytes and require a match with `header.script_hash`, even when a local script or a prepared instance will be used. A matching local copy cannot excuse an inconsistent recording.
+2. Independently check the selected script against the same hash using the recorder's byte representation. If a local source is selected, an error or mismatch must stop playback even if the embedded copy is valid. A legacy v1 recording with only a script hash can run with a matching local script or prepared instance. If a script is required and unavailable, fail. An empty hash is valid only when both the embedded payload and the execution script are absent.
+3. Validate the bytes before loading Lua in a player-managed instance. Execute only the selected source and run `on_init` once per instance. For a caller-prepared instance, require `instance.script_hash == header.script_hash` even when either value is empty. Preserve its configuration and never initialize it a second time.
+
+Report missing scripts, mismatches and Lua initialization failures explicitly. The CLI exits with code 1 before emitting replay output. These checks establish consistency with the recorded header. They do not authenticate the author of the file.
+
 #### Replay execution failures
 
 All three consumers must stop at the first fatal error while applying an entry or advancing the simulation. Return an execution error with the tick and, for entry failures, the entry index and entity ID. The CLI must exit with code 1 even if the canonical hash would match. Never report success. Omit the failed tick from CSV output and spectator snapshots.

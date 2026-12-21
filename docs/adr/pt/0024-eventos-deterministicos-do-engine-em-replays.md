@@ -53,6 +53,16 @@ Na reprodução (`ReplayPlayer` em `--verify`, `--export-csv` e `--broadcast`):
 - Avançar o mundo via `instance.tick_without_timeouts(tick)`, **sem** reavaliar relógio real, sessões ou timeout da partida.
 - A limpeza de inatividade de espectadores em `ReplayPlayer::broadcast_live` permanece independente da simulação reproduzida.
 
+#### Validação dos scripts antes da reprodução (F-01, opção C)
+
+Aplicar a regra de versionamento de scripts da ADR-0010 §2 à verificação, à exportação CSV e à transmissão para espectadores, inclusive nas APIs Rust, em v1 e v2. Antes do tick 0, conferir tanto a gravação quanto a origem do script usado na execução.
+
+1. Sempre que `header.script_payload` contiver dados, calcular o SHA-256 dos bytes exatamente como foram armazenados e exigir correspondência com `header.script_hash`, mesmo ao usar um script local ou uma instância preparada. Uma cópia local correta não pode encobrir uma gravação inconsistente.
+2. Conferir separadamente o script selecionado com o mesmo hash, usando a representação em bytes do gravador. Se a origem local selecionada falhar ou divergir, interromper a reprodução mesmo que a cópia embutida seja válida. Uma gravação v1 legada com apenas o hash do script pode usar um script local ou uma instância preparada correspondente. Se o script exigido estiver indisponível, falhar. O hash vazio só é válido quando não há conteúdo embutido nem script em execução.
+3. Nas instâncias preparadas pelo leitor, validar os bytes antes de carregar o Lua. Executar apenas a origem selecionada e chamar `on_init` uma vez por instância. Nas instâncias já preparadas pelo chamador, exigir `instance.script_hash == header.script_hash` mesmo quando um dos valores estiver vazio. Preservar a configuração e nunca inicializar a instância pela segunda vez.
+
+Informar explicitamente a ausência de script obrigatório, as incompatibilidades e as falhas de inicialização do Lua. A CLI encerra com código 1 antes de produzir resultados da reprodução. Essas verificações comprovam a consistência com o cabeçalho gravado. A autoria do arquivo permanece sem autenticação.
+
 #### Falhas de execução durante a reprodução
 
 Os três consumidores devem interromper a reprodução na primeira falha fatal ao aplicar uma entrada ou avançar a simulação. Retornar um erro de execução com o tick e, em falhas de entrada, o índice da entrada e o ID da entidade. A CLI deve encerrar com código 1 mesmo que o hash canônico coincida. Nenhum consumidor pode anunciar sucesso. Omitir o tick com falha do CSV e dos snapshots para espectadores.

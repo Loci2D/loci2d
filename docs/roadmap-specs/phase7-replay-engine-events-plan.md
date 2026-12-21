@@ -35,6 +35,7 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 | **Public Re-exports** | `src/network/packets.rs`, `src/network/mod.rs` | Automatically re-exports generated `EngineEvent` and `StopMovementEvent` via `pub use packets::*;`. |
 | **Instance & Timeouts** | `src/world/instance.rs`, `src/world/physics/navigation.rs` | Add shared `apply_stop_movement(&mut self, entity_id: u64)` helper (`velocity = ZERO` + `nav.clear()`). Update `check_timeouts()` / `sweep_timeouts_for_loop()` to emit `StopMovement` entries when grace entry mutates active velocity/navigation. Update `apply_replay_entry()` to dispatch `engine_event` cleanly and validate exclusive `intent` vs `engine_event` (`3` existing `ReplayIntentEntry` literals in `instance.rs`). |
 | **Game Loop & Recorder** | `src/game_loop/tick.rs`, `src/replay/recorder.rs` | Bump `ReplayHeader.version` to `2` in `ReplayRecorder::new`. Preserve PR #75 commit-after-tick and terminal checkpoint semantics. Add one checkpoint per tick with a grace-entry mutation, independent of autosave (§3). |
+| **Script preparation (F-01)** | `src/main.rs`, `src/replay/player.rs`, `src/world/instance.rs` | Share script selection and validation across the CLI and Rust APIs. Reuse the recorder's script preparation and hashing rules. Preserve the bytes and hashes of existing recordings. |
 | **Replay Player (Unified Path)** | `src/replay/player.rs` | Validate `version` (`1` or `2`), reject invalid/unknown/empty/dual entries with `(tick, entry_index, entity_id)` context, unify `verify_determinism_with_instance`, `export_csv_with_instance`, and `broadcast_live` around a shared frame-application helper that preserves legacy repeated frames per tick and calls `instance.tick_without_timeouts(tick)`. |
 | **CLI Error Classification** | `src/main.rs` | Distinguish format/version errors, execution/script errors, and state-desync / 0-checkpoint unverifiable errors cleanly on `--replay --verify` / `--export-csv` / `--broadcast`. |
 | **Benchmark & Existing Tests** | `src/bin/benchmark.rs`, `tests/recording_integration_test.rs` (`L129` expects `version == 1`), `tests/replay_determinism_test.rs`, `tests/spectator_integration_test.rs`, `tests/lua_template_test.rs`, `tests/logging_and_csv_test.rs`, `tests/v07_protocol_sync_test.rs` | Update `ReplayIntentEntry` literals (`engine_event: None` or helper), update `recording_integration_test.rs` assertion to `version == 2`, and preserve PR #63 (`rejected intents` + timeout ordering) regressions. |
@@ -46,9 +47,14 @@ Inspected `gh pr diff 75` (`2018988` vs `d07279e`). PR #75 modifies:
 
 Use five independently buildable commits (P2.1). Include the tests for each change in its own commit. Run `cargo check --locked --all-targets` and `cargo test --locked` at each step. Keep the writer on v1 through commit 3.
 
-### Commit 1 — Propagate fatal playback errors (P1.1)
+### Commit 1 — Validate scripts and propagate fatal playback errors (F-01, P1.1)
 
-Keep the v1 schema and writer unchanged. Include the P1.1 regressions from §6A.
+Keep the v1 schema and writer unchanged. Include the F-01 and P1.1 regressions from §6A. Keep these checks when adding v2 reading in commit 3.
+
+- **Validate the recording first.** For every nonempty embedded payload, compare SHA-256 over `header.script_payload.as_bytes()` with `header.script_hash` before loading Lua, including when a local override or a prepared instance is supplied. Do not parse and reserialize the embedded VFS for this check.
+- **Resolve and validate the execution source.** Preserve the CLI's explicit script override and local map lookup, then use the embedded payload when no local source was selected. Apply the same policy to broadcast. Never fall back after a selected source fails to load or match. For local scripts, prepare the same normalized bytes or deterministic VFS bundle as `Instance::load_script_from_file`. Check those bytes before execution and load that same buffer exactly once.
+- **Cover every API.** Standalone `verify_determinism()`, `export_csv()` and `broadcast_live()` must use the embedded payload when no caller supplies a source. A nonempty hash requires a matching script. Allow a script-free match only when the header hash, embedded payload and actual script are all absent. For `*_with_instance`, validate the embedded copy and compare the prepared instance's hash unconditionally. Never reload its script or repeat `on_init`.
+- **Fail before playback.** Propagate script lookup, hash, Lua load and `on_init` failures through the CLI with exit 1. Identify the source and failure without dumping script contents. Do not report a state desync, create or truncate CSV output, send snapshots or announce success on these failures. Remove the broadcast loader's `expect`.
 
 - Return a fallible result from `Instance::apply_replay_entry` and propagate `IntentResult::FatalError` with its cause. Keep the existing `Rejected` behavior, including cleanup after a rejected fresh join and any effects on the Lua VM. Update callers to handle the result.
 - Propagate entry and simulation errors through verification, CSV export and spectator broadcast to `src/main.rs`. Replace log-and-continue and playback panics with explicit errors. Report the tick and, when applicable, entry index and entity ID. Keep execution errors distinct from format errors, unavailable verification and state desync. Preserve PR #75's zero-checkpoint failure.
@@ -115,6 +121,20 @@ Keep the v1 schema and writer unchanged. Include the P1.1 regressions from §6A.
 ## 6. Future Acceptance Test Matrix
 
 ### A. Clean-Clone Reproducible CI Suite (Unit + Integration, Deterministic)
+
+**F-01 script checks (option C).** Start in commit 1 with synthetic v1 fixtures and repeat for v2 in commit 3. Exercise the Rust APIs and all three CLI modes. Keep a matching checkpoint even when omitting Lua would leave canonical state unchanged.
+
+| Embedded payload | Selected execution source | Expected result |
+|---|---|---|
+| Matches the header | Embedded or matching local bundle | Pass. Confirm the selected source and one initialization per instance. |
+| Differs from the header | Correct local override or matching prepared instance | Reject the recording before playback. |
+| Matches the header | Missing explicit override, different local bundle or uninitialized caller instance | Reject the selected source without fallback. |
+| Absent, hash present | Matching local script or prepared instance | Pass, including legacy v1. |
+| Absent, hash present | No script available | Fail even if all state checkpoints would match. |
+| Absent, hash empty | No script | Pass. Reject an unexpected script or nonempty payload with an empty hash. |
+| Matches the header | Syntax error or failing `on_init` in the selected script | Return a startup error without panic. |
+
+Assert CLI exit 1 on failures, no success or `Desync Tick:` message and no CSV or spectator output. Use a matching hash for the malformed Lua case so it reaches the loader. Include a prepared instance with custom geometry and a counter to catch duplicate initialization.
 
 **P1.1 regression tests (v1, first commit).** Use a synthetic replay with a valid checkpoint and a movement callback that raises a Lua error without changing canonical state. Confirm that verification, CSV export and broadcast each exit with code 1 and identify the failing entry even when the expected hash matches. Repeat with a fatal simulation error and assert the failing tick. Check that no failed tick is emitted and no success is reported. As a control, a callback that returns `false` and updates a Lua counter must run exactly once and allow subsequent ticks to verify (PR #63).
 
