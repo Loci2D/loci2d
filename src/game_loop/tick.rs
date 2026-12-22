@@ -198,6 +198,11 @@ impl GameLoop {
         self
     }
 
+    pub fn with_running_handle(mut self, running: Arc<AtomicBool>) -> Self {
+        self.running = running;
+        self
+    }
+
     pub fn with_capture_error_callback(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.capture_error_cb = Some(cb);
         self

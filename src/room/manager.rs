@@ -916,6 +916,7 @@ impl RoomManager {
                     let mut game_loop = GameLoop::new(tick_rate)
                         .with_max_packets_per_tick(cfg_worker.max_packets_per_tick)
                         .with_metrics(Arc::clone(&metrics_worker))
+                        .with_running_handle(Arc::clone(&running_worker))
                         .with_stop_reason_handle(stop_reason_worker)
                         .with_capture_error_callback({
                             let flag = Arc::clone(&shared_worker.has_capture_or_fatal_error);
@@ -939,16 +940,6 @@ impl RoomManager {
                     }
                     if let Some(ref sender) = hooks_worker.pong_sender {
                         game_loop = game_loop.with_pong_sender(Arc::clone(sender));
-                    }
-
-                    // Link GameLoop's running flag to RoomManager's shared flag.
-                    let loop_running = game_loop.running_handle();
-                    // Keep them synchronized via a dedicated shared handle swap: we simply check
-                    // both by passing shutdown directly to loop_running below once we register.
-                    let _ = &running_worker;
-                    // Copy current running state in case stop arrived during init.
-                    if !running_worker.load(Ordering::Acquire) {
-                        loop_running.store(false, Ordering::Release);
                     }
 
                     let (replay_path_str, tel_path_str) = if no_record {
@@ -1106,19 +1097,6 @@ impl RoomManager {
                         _ => {
                             // Cancelled before publication: exit without ticking or sending RoomCompletion.
                             return;
-                        }
-                    }
-
-                    // Store GameLoop's real running flag into the RoomEntry so stop/destroy-room reaches it.
-                    {
-                        let mut st = shared_worker.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(entry) = st.active_rooms.get_mut(&room_id)
-                            && entry.match_seq == match_seq
-                        {
-                            if !entry.running.load(Ordering::Acquire) {
-                                loop_running.store(false, Ordering::Release);
-                            }
-                            entry.running = Arc::clone(&loop_running);
                         }
                     }
 
