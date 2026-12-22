@@ -100,6 +100,13 @@ impl AdminCommandQueue {
             .pending_rejections
     }
 
+    fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
     fn pop_next(&self) -> AdminPop {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -256,8 +263,11 @@ impl ConsolePipeline {
                                 if line.is_empty() {
                                     continue;
                                 }
-                                if flag_e.load(Ordering::Acquire) {
-                                    break;
+                                // R3-03 Option B: Never break early; close queue and loop back
+                                // so `AdminPop::DrainAndExit` emits any final rejection balance once.
+                                if flag_e.load(Ordering::Acquire) || q_e.is_closed() {
+                                    q_e.close();
+                                    continue;
                                 }
                                 let action = execute_console_line(
                                     &mgr_e,
@@ -267,7 +277,7 @@ impl ConsolePipeline {
                                 );
                                 if action == ConsoleAction::Shutdown {
                                     trigger_immediate_shutdown(&flag_e, &q_e, &mgr_e);
-                                    break;
+                                    continue;
                                 }
                             }
                             AdminPop::DrainAndExit { rejected_remaining } => {
@@ -1249,5 +1259,187 @@ mod tests {
         let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
         assert!(text.contains("2 commands rejected"), "got: {text}");
         assert!(!text.contains("SYN_OVERFLOW_"));
+    }
+
+    #[test]
+    fn test_r3_03_overflow_notice_blocks_then_drains_remaining_rejections() {
+        use std::sync::mpsc;
+
+        struct NoticeBlockWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+            hit_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            rel_rx: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+            fail_writes: bool,
+        }
+        impl Write for NoticeBlockWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.hit_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.rel_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+                if self.fail_writes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected writer error",
+                    ));
+                }
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_writes {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected flush error",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        struct ChanReader {
+            rx: mpsc::Receiver<String>,
+            pending: Vec<u8>,
+            pos: usize,
+        }
+        impl std::io::Read for ChanReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                while self.pos >= self.pending.len() {
+                    match self.rx.recv() {
+                        Ok(s) => {
+                            self.pending = s.into_bytes();
+                            self.pos = 0;
+                        }
+                        Err(_) => return Ok(0),
+                    }
+                }
+                let n = out.len().min(self.pending.len() - self.pos);
+                out[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        // 1. Healthy writer blocked INSIDE the first overflow notice (capacity=1).
+        let flag = Arc::new(AtomicBool::new(false));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mgr = Arc::new(
+            RoomManager::start(
+                sock,
+                RoomManagerConfig {
+                    multi_room: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (in_tx, in_rx) = mpsc::channel();
+        let (hit_tx, hit_rx) = mpsc::channel();
+        let (rel_tx, rel_rx) = mpsc::channel();
+        let pipeline = ConsolePipeline::spawn(
+            Arc::clone(&mgr),
+            Arc::clone(&flag),
+            std::io::BufReader::new(ChanReader {
+                rx: in_rx,
+                pending: Vec::new(),
+                pos: 0,
+            }),
+            NoticeBlockWriter {
+                buf: Arc::clone(&out_buf),
+                hit_tx: Arc::new(Mutex::new(Some(hit_tx))),
+                rel_rx: Arc::new(Mutex::new(Some(rel_rx))),
+                fail_writes: false,
+            },
+            || false,
+            1,
+        );
+
+        // First burst before mark_ready(): 1 admitted, 1 rejected.
+        in_tx.send("create-room --map never_1 --no-record\n".into()).unwrap();
+        in_tx.send("create-room --access-token SYN_R303_A\n".into()).unwrap();
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while pipeline.queue().pending_rejections() < 1 && std::time::Instant::now() < dl {
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(pipeline.queue().pending_rejections(), 1);
+
+        // Release executor -> blocks inside the first overflow notice write!
+        pipeline.mark_ready();
+        hit_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+
+        // Second burst while blocked in the first notice: 1 admitted, 2 rejected, then `stop`.
+        in_tx.send("create-room --map never_2 --no-record\n".into()).unwrap();
+        in_tx.send("create-room --access-token SYN_R303_B\n".into()).unwrap();
+        in_tx.send("create-room --access-token SYN_R303_C\n".into()).unwrap();
+        in_tx.send("stop\n".into()).unwrap();
+
+        // Observe shutdown requested & queue closed BEFORE releasing writer!
+        let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (!mgr.is_shutdown_requested() || !pipeline.queue().is_closed())
+            && std::time::Instant::now() < dl2
+        {
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(mgr.is_shutdown_requested());
+        assert!(pipeline.queue().is_closed());
+        assert_eq!(pipeline.queue().pending_rejections(), 2);
+
+        rel_tx.send(()).unwrap();
+        pipeline.finish_executor();
+        mgr.finish_shutdown();
+
+        assert_eq!(pipeline.queue().pending_rejections(), 0);
+        assert!(mgr.list_rooms().is_empty());
+        assert!(mgr.finished_history().is_empty(), "neither admitted command may execute");
+        let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("1 command rejected"), "got: {text}");
+        assert!(text.contains("2 commands rejected"), "got: {text}");
+        assert!(!text.contains("SYN_R303_"));
+
+        // 2. Failing writer still stops cleanly without retry loop.
+        let flag2 = Arc::new(AtomicBool::new(false));
+        let sock2 = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mgr2 = Arc::new(
+            RoomManager::start(
+                sock2,
+                RoomManagerConfig {
+                    multi_room: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let (in_tx2, in_rx2) = mpsc::channel();
+        let pipeline2 = ConsolePipeline::spawn(
+            Arc::clone(&mgr2),
+            Arc::clone(&flag2),
+            std::io::BufReader::new(ChanReader {
+                rx: in_rx2,
+                pending: Vec::new(),
+                pos: 0,
+            }),
+            NoticeBlockWriter {
+                buf: Arc::new(Mutex::new(Vec::new())),
+                hit_tx: Arc::new(Mutex::new(None)),
+                rel_rx: Arc::new(Mutex::new(None)),
+                fail_writes: true,
+            },
+            || false,
+            1,
+        );
+        in_tx2.send("rooms\n".into()).unwrap();
+        in_tx2.send("rooms\n".into()).unwrap();
+        in_tx2.send("stop\n".into()).unwrap();
+        let dl3 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !mgr2.is_shutdown_requested() && std::time::Instant::now() < dl3 {
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(mgr2.is_shutdown_requested());
+        pipeline2.finish_executor();
+        mgr2.finish_shutdown();
+        assert!(!mgr2.should_exit_nonzero(), "console write failure alone must keep exit 0");
     }
 }
