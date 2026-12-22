@@ -3,7 +3,7 @@ use crate::network::packets::{
     MAX_UDP_DATAGRAM_BYTES, Pong, ServerPacket, encode_or_fragment_world_state_packets,
     encode_world_state_server_packet, server_packet,
 };
-use crate::replay::{CsvTelemetryWriter, ReplayRecorder};
+use crate::replay::{CsvTelemetryWriter, ReplayRecordError, ReplayRecorder};
 use crate::world::instance::Instance;
 use prost::Message;
 use std::collections::BTreeMap;
@@ -64,6 +64,8 @@ pub struct GameLoop {
     running: Arc<AtomicBool>,
     recorder: Option<ReplayRecorder>,
     record_path: Option<String>,
+    last_record_error: Option<ReplayRecordError>,
+    autosave_failure_count: usize,
     csv_writer: Option<CsvTelemetryWriter>,
     csv_path: Option<String>,
 }
@@ -75,6 +77,8 @@ impl GameLoop {
             running: Arc::new(AtomicBool::new(true)),
             recorder: None,
             record_path: None,
+            last_record_error: None,
+            autosave_failure_count: 0,
             csv_writer: None,
             csv_path: None,
         }
@@ -114,6 +118,21 @@ impl GameLoop {
     /// Returns a reference to the active replay recorder, if recording is enabled.
     pub fn recorder(&self) -> Option<&ReplayRecorder> {
         self.recorder.as_ref()
+    }
+
+    /// Returns the most recent recording error encountered during autosave or final flush.
+    pub fn last_record_error(&self) -> Option<&ReplayRecordError> {
+        self.last_record_error.as_ref()
+    }
+
+    /// Takes and clears the most recent recording error, if any.
+    pub fn take_record_error(&mut self) -> Option<ReplayRecordError> {
+        self.last_record_error.take()
+    }
+
+    /// Returns the number of periodic autosave failures observed during the loop.
+    pub fn autosave_failure_count(&self) -> usize {
+        self.autosave_failure_count
     }
 
     /// Returns a cloned handle to the running atomic flag for external shutdown coordination.
@@ -232,12 +251,13 @@ impl GameLoop {
                 }
 
                 // 1.5. Sweep timeouts before simulation & recording so live and replay
-                // execute timeout disconnects and tick_running in identical order.
-                match instance.sweep_timeouts_for_loop() {
-                    Ok(timeout_entries) => {
+                // execute grace StopMovement, timeout disconnects, and tick_running in identical order.
+                let grace_state_changed = match instance.sweep_timeouts_for_loop_outcome() {
+                    Ok(outcome) => {
                         if self.recorder.is_some() {
-                            tick_entries.extend(timeout_entries);
+                            tick_entries.extend(outcome.entries);
                         }
+                        outcome.grace_state_changed
                     }
                     Err(e) => {
                         crate::log_error!(
@@ -246,9 +266,9 @@ impl GameLoop {
                             e
                         );
                         self.running.store(false, Ordering::Relaxed);
-                        break;
+                        break 'game;
                     }
-                }
+                };
 
                 // 2. Advance deterministic simulation physics
                 if let Err(e) = instance.tick_without_timeouts(tick_count) {
@@ -280,14 +300,21 @@ impl GameLoop {
                             let _ = socket.send_to(&out_buf, target.addr);
                         }
                     }
-                    break;
+                    break 'game;
                 }
 
-                // 3. Only commit inputs for successfully simulated ticks.
+                // 3. Only commit inputs and grace-entry checkpoint requests for successfully simulated ticks.
                 completed_tick = Some(tick_count);
-                if let Some(ref mut recorder) = self.recorder {
-                    recorder.record_tick(tick_count, tick_entries);
-                }
+                let autosave_due = if let Some(ref mut recorder) = self.recorder {
+                    recorder.commit_completed_tick(
+                        tick_count,
+                        tick_entries,
+                        grace_state_changed,
+                        &instance,
+                    )
+                } else {
+                    false
+                };
 
                 if let Some(ref mut csv) = self.csv_writer
                     && let Err(e) = csv.write_instance_tick(tick_count, &instance)
@@ -308,12 +335,21 @@ impl GameLoop {
                     self.running.store(false, Ordering::Relaxed);
                 }
 
-                // 4. Record state checkpoint if on checkpoint interval and auto-save incrementally
-                if let Some(ref mut recorder) = self.recorder
-                    && recorder.maybe_record_checkpoint(tick_count, &instance)
+                // 4. Auto-save incrementally only on the periodic schedule (independent of grace checkpoints)
+                if autosave_due
+                    && let Some(ref recorder) = self.recorder
                     && let Some(ref path) = self.record_path
+                    && let Err(e) = recorder.save_to_file(path)
                 {
-                    let _ = recorder.save_to_file(path);
+                    self.autosave_failure_count += 1;
+                    crate::log_error!(
+                        "Replay",
+                        "Autosave failed for '{}' at tick {} (entries preserved): {}",
+                        path,
+                        tick_count,
+                        e
+                    );
+                    self.last_record_error = Some(e);
                 }
 
                 // 5. Push updated obstacle chunks to versioned clients when geometry changed
@@ -445,7 +481,9 @@ impl GameLoop {
             }
             if let Err(e) = recorder.save_to_file(path) {
                 crate::log_error!("Replay", "Failed to save replay file '{}': {}", path, e);
+                self.last_record_error = Some(e);
             } else {
+                self.last_record_error = None;
                 crate::log_info!(
                     "Replay",
                     "Saved replay file '{}' ({} frames, {} checkpoints)",

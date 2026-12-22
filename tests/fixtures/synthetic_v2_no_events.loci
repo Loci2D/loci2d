@@ -1,0 +1,11 @@
+
+í
+LOCI_REPLAY(0*:fixture_v2_no_eventsB@5ce5b69a3c43985759a70ce4b6a9631157370fd8a4c8420251b8587722903c27J~
+function on_move_intent(entity_id, dx, dy)
+    Loci.Commands.set_velocity(entity_id, { x = dx, y = dy })
+    return true
+end
+&Alice*	
+Alice
+
+€€$ *XÏÊýtQ€gÒ¦¦hZ\tÛ-0E¦ýîÉ”Šø& ®‚y´ès²Ž·Õw>s_&ÑÃˆ°ÞO{i¹I
