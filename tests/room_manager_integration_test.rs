@@ -3009,6 +3009,10 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         .unwrap();
     thread::sleep(Duration::from_millis(80));
     let ws_a2 = wait_for_world_state(&client, Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        ws_a2.ack_movement_sequence_id, 0,
+        "stale-epoch MoveIntent must not advance ack_movement_sequence_id"
+    );
     if let Some(server_packet::Payload::WorldState(ws)) = ws_a2.payload {
         assert!(ws.globals.iter().any(|g| g.key == "room_tag" && g.value == "A"));
         assert!(ws.globals.iter().any(|g| g.key == "join_count" && g.value == "1"));
@@ -3020,6 +3024,18 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
     mgr.set_default_room(r_b.room_id).unwrap();
     assert_eq!(mgr.default_room_id(), Some(2));
     let o_a2 = mgr.destroy_room(1).unwrap();
+    // Stale-epoch MoveIntent must not appear in A2's recorded replay frames.
+    let pa2 = ReplayPlayer::load_from_file(r_a2.replay_path.as_deref().unwrap()).unwrap();
+    assert!(
+        pa2.frames()
+            .iter()
+            .flat_map(|f| &f.entries)
+            .all(|e| !matches!(
+                e.intent.as_ref().and_then(|i| i.intent.as_ref()),
+                Some(client_intent::Intent::Move(_))
+            )),
+        "stale-epoch MoveIntent must not be recorded in A2 replay"
+    );
     if let Some(ft) = o_a2.final_tick {
         assert!(
             run_verify_cli(&[
@@ -3133,14 +3149,41 @@ fn test_r05_matrix_2_independent_vfs_bundles_and_obstacle_sync() {
     )
     .unwrap();
 
-    let ws_a = wait_for_world_state(&ca, Duration::from_secs(2)).unwrap();
-    let ws_b = wait_for_world_state(&cb, Duration::from_secs(2)).unwrap();
-    if let Some(server_packet::Payload::WorldState(w)) = ws_a.payload {
-        assert!(w.globals.iter().any(|g| g.key == "map_name" && g.value == "ALPHA_VFS"));
-    }
-    if let Some(server_packet::Payload::WorldState(w)) = ws_b.payload {
-        assert!(w.globals.iter().any(|g| g.key == "map_name" && g.value == "BETA_VFS"));
-    }
+    let drain_ws_and_obstacles = |sock: &UdpSocket, expected_global: &str, expected_bp: &str| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_ws = false;
+        let mut saw_obstacle = false;
+        while Instant::now() < deadline && !(saw_ws && saw_obstacle) {
+            if let Some(pkt) = recv_server_packet(sock, Duration::from_millis(40)) {
+                match pkt.payload {
+                    Some(server_packet::Payload::WorldState(w)) => {
+                        if w.globals
+                            .iter()
+                            .any(|g| g.key == "map_name" && g.value == expected_global)
+                        {
+                            saw_ws = true;
+                        }
+                    }
+                    Some(server_packet::Payload::ObstacleSync(chunk)) => {
+                        if chunk.obstacles.iter().any(|o| o.blueprint == expected_bp) {
+                            saw_obstacle = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_ws,
+            "did not observe WorldState map_name={expected_global}"
+        );
+        assert!(
+            saw_obstacle,
+            "did not observe ObstacleSync blueprint={expected_bp}"
+        );
+    };
+    drain_ws_and_obstacles(&ca, "ALPHA_VFS", "wall_a");
+    drain_ws_and_obstacles(&cb, "BETA_VFS", "wall_b");
 
     let oa = mgr.destroy_room(ra.room_id).unwrap();
     let ob = mgr.destroy_room(rb.room_id).unwrap();
@@ -3188,54 +3231,379 @@ fn test_r05_matrix_5_four_way_canonical_parity_across_sibling_variations() {
             Loci.Commands.set_velocity(id, { x = dx, y = dy })
         end
     "#;
-    let run_controlled_a = |scenario: &str, replay_path: &Path| -> Vec<(u64, [u8; 32])> {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut gl = GameLoop::new(30).with_max_packets_per_tick(4);
-        gl.enable_recording(
-            1,
-            42,
-            "parity_a".into(),
-            2, // periodic checkpoint at tick 2
-            replay_path.to_str().unwrap().to_string(),
-            Instance::hash_script_payload(script_a),
-            script_a.to_string(),
-        );
-        let mut inst = Instance::new(1, 30, 5, 42).with_grace_period_secs(10);
-        inst.load_script(script_a).unwrap();
-        let a1: SocketAddr = "127.0.0.1:49101".parse().unwrap();
-        let t0 = Instant::now();
-        let mut hashes = Vec::new();
-        let mut buf = Vec::new();
+    let script_a_path = dir.path().join("parity_a.lua");
+    std::fs::write(&script_a_path, script_a).unwrap();
 
-        // Tick 0: Join + Move
-        tx.send(make_inbound(a1, 1, 1, 0, t0, join_intent("Alice", "", 0, ""))).unwrap();
-        tx.send(make_inbound(a1, 2, 1, 0, t0, move_intent(2.0, 0.0))).unwrap();
-        let mut step = |tick: u64, now: Instant, h: &mut Vec<(u64, [u8; 32])>| {
-            gl.step_single_tick_at(&mut inst, &rx, &sock, tick, now, now, &mut buf)
-                .unwrap_or_else(|e| panic!("{scenario}: tick {tick} failed: {e:?}"));
-            h.push((tick, compute_canonical_state_hash(&inst, tick)));
+    // Helper: drive Room A as a REAL RoomManager worker with deterministic clock,
+    // FIFO boundaries (N=4, N+1=5, stale epoch at N, resume), and synchronous stop before tick 6.
+    let run_real_room_a = |scenario: &str, with_sibling: Option<&str>| -> (Vec<(u64, [u8; 32])>, String) {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let server_addr = sock.local_addr().unwrap();
+        let mgr = Arc::new(
+            RoomManager::start(
+                sock,
+                RoomManagerConfig {
+                    multi_room: true,
+                    max_packets_per_tick: 4,
+                    client_timeout_secs: 5,
+                    grace_period_secs: 10,
+                    checkpoint_interval: 2,
+                    room_queue_capacity: 16,
+                    rate_limit_pps: 10_000,
+                    rate_limit_burst: 10_000,
+                    replays_dir: Some(dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        // Optional concurrent sibling Room B.
+        let b_pause_hit = Arc::new(AtomicBool::new(false));
+        let (b_release_tx, b_release_rx) = mpsc::channel::<()>();
+        let b_release_rx = Arc::new(Mutex::new(b_release_rx));
+        let b_autosave_fails = Arc::new(AtomicUsize::new(0));
+        let mut b_created = None;
+
+        if let Some(var) = with_sibling {
+            let b_script = match var {
+                "fatal_lua_b" => {
+                    let p = dir.path().join("b_fatal.lua");
+                    std::fs::write(&p, "function on_tick(t) if t == 1 then error(\"b boom\") end end\n").unwrap();
+                    Some(p.to_str().unwrap().to_string())
+                }
+                "different_map_b" => {
+                    let p = dir.path().join("b_map.lua");
+                    std::fs::write(
+                        &p,
+                        r#"
+                        function on_init()
+                            Loci.Commands.set_global("b", "1")
+                            Loci.Commands.spawn_static_obstacle({
+                                blueprint = "b_wall",
+                                position = { x = 5, y = 5 },
+                                width = 2, height = 2, is_solid = true
+                            })
+                        end
+                        "#,
+                    )
+                    .unwrap();
+                    Some(p.to_str().unwrap().to_string())
+                }
+                _ => None,
+            };
+            let b_hooks = RoomTestHooks {
+                before_tick: (var == "saturated_queue_b").then(|| {
+                    let hit = Arc::clone(&b_pause_hit);
+                    let rx = Arc::clone(&b_release_rx);
+                    Arc::new(move |_rid: u64, tick: u64| {
+                        if tick == 0 && !hit.swap(true, Ordering::AcqRel) {
+                            let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                        }
+                    }) as loci2d::room::manager::RoomBeforeTickCallback
+                }),
+                replay_fault_hook: (var == "autosave_fail_b").then(|| {
+                    let ctr = Arc::clone(&b_autosave_fails);
+                    Arc::new(move |is_final: bool, _tick: Option<u64>| {
+                        if !is_final {
+                            ctr.fetch_add(1, Ordering::AcqRel);
+                            Err(ReplayRecordError::Io(io::Error::other("b autosave fail")))
+                        } else {
+                            Ok(())
+                        }
+                    }) as loci2d::room::ReplayWriteFaultHook
+                }),
+                ..Default::default()
+            };
+            let rb = mgr
+                .create_room(RoomCreateSpec {
+                    explicit_room_id: Some(2),
+                    map_name: var.into(),
+                    script_path: b_script,
+                    tick_rate: Some(60),
+                    test_hooks: Some(b_hooks),
+                    ..Default::default()
+                })
+                .unwrap();
+            b_created = Some(rb);
+        }
+
+        // Room A deterministic clock & tick latches.
+        let t0 = Instant::now();
+        let tick_times = Arc::new(vec![
+            t0,
+            t0 + Duration::from_secs(1),
+            t0 + Duration::from_secs(2),
+            t0 + Duration::from_secs(9),  // > 5s timeout -> grace + StopMovement + grace cp
+            t0 + Duration::from_secs(10), // resume JoinIntent
+            t0 + Duration::from_secs(11), // idle tail tick (final_tick = 5)
+        ]);
+        let current_tick_idx = Arc::new(AtomicUsize::new(0));
+        let hashes = Arc::new(Mutex::new(Vec::<(u64, [u8; 32])>::new()));
+
+        let (at_tick_tx, at_tick_rx) = mpsc::channel::<u64>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = Arc::new(Mutex::new(go_rx));
+
+        let a_hooks = RoomTestHooks {
+            before_tick: Some({
+                let idx = Arc::clone(&current_tick_idx);
+                let tx = at_tick_tx.clone();
+                let rx = Arc::clone(&go_rx);
+                Arc::new(move |_rid: u64, tick: u64| {
+                    idx.store(tick as usize, Ordering::Release);
+                    if matches!(tick, 0 | 1 | 2 | 3 | 4 | 5 | 6) {
+                        let _ = tx.send(tick);
+                        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    }
+                })
+            }),
+            after_tick_hash: Some({
+                let h = Arc::clone(&hashes);
+                Arc::new(move |_rid: u64, tick: u64, hash: [u8; 32]| {
+                    h.lock().unwrap().push((tick, hash));
+                })
+            }),
+            step_clock_factory: Some({
+                let idx = Arc::clone(&current_tick_idx);
+                let times = Arc::clone(&tick_times);
+                Arc::new(move |_rid: u64, _seq: u64| {
+                    let idx_c = Arc::clone(&idx);
+                    let times_c = Arc::clone(&times);
+                    Box::new(move || {
+                        let i = idx_c.load(Ordering::Acquire).min(times_c.len() - 1);
+                        times_c[i]
+                    })
+                })
+            }),
+            ..Default::default()
         };
-        step(0, t0, &mut hashes);
-        // Tick 1: timeout sweep triggers grace + StopMovement + grace checkpoint (no disk write).
-        step(1, t0 + Duration::from_secs(6), &mut hashes);
-        // Tick 2: no inputs, periodic checkpoint.
-        step(2, t0 + Duration::from_secs(7), &mut hashes);
-        // Tick 3: no inputs, no frame, no checkpoint.
-        step(3, t0 + Duration::from_secs(8), &mut hashes);
-        gl.recorder()
-            .unwrap()
-            .save_to_file(replay_path)
+
+        let alice_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let alice_addr = alice_sock.local_addr().unwrap();
+
+        let ra = mgr
+            .create_room(RoomCreateSpec {
+                explicit_room_id: Some(1),
+                map_name: format!("parity_a_{scenario}"),
+                script_path: Some(script_a_path.to_str().unwrap().to_string()),
+                tick_rate: Some(60),
+                test_hooks: Some(a_hooks),
+                ..Default::default()
+            })
             .unwrap();
-        hashes
+
+        // Tick 0: Join Alice + Move(2.0, 0.0)
+        assert_eq!(at_tick_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        mgr.send_inbound_for_test(
+            1,
+            make_inbound(alice_addr, 1, 1, 0, t0, join_intent("Alice", "", 0, "")),
+        )
+        .unwrap();
+        mgr.send_inbound_for_test(
+            1,
+            make_inbound(alice_addr, 2, 1, 0, t0, move_intent(2.0, 0.0)),
+        )
+        .unwrap();
+        go_tx.send(()).unwrap();
+
+        // Tick 1: read Alice's join token + epoch_1, then enqueue N+1=5 packets (1 stale + 3 valid + 1 overflow).
+        assert_eq!(at_tick_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        let resp0 = wait_for_response(&alice_sock, Duration::from_secs(2)).unwrap();
+        let (alice_token, epoch_1) = match resp0.payload.unwrap() {
+            server_packet::Payload::Response(r) => {
+                assert_eq!(r.status, "joined");
+                (r.session_token, r.session_epoch)
+            }
+            _ => panic!("{scenario}: expected joined response"),
+        };
+        let t1 = t0 + Duration::from_secs(1);
+        for (seq, ep, x) in [
+            (99, epoch_1.wrapping_add(999), 9.0), // stale epoch consumes budget #1
+            (3, epoch_1, 1.0),                    // budget #2
+            (4, epoch_1, 1.5),                    // budget #3
+            (5, epoch_1, 2.5),                    // budget #4
+            (6, epoch_1, 3.0),                    // packet #5 (N+1) -> deferred to tick 2!
+        ] {
+            mgr.send_inbound_for_test(1, make_inbound(alice_addr, seq, 1, ep, t1, move_intent(x, 0.0)))
+                .unwrap();
+        }
+        go_tx.send(()).unwrap();
+
+        // Tick 2: deferred packet #5 processed; periodic checkpoint fires at tick 2.
+        assert_eq!(at_tick_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        go_tx.send(()).unwrap();
+
+        // Tick 3: timeout sweep triggers grace + StopMovement + grace checkpoint.
+        assert_eq!(at_tick_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 3);
+        // For recreate_b, destroy and recreate Room B MID-MATCH while Room A is paused!
+        if with_sibling == Some("recreate_b") {
+            let old_b = b_created.as_ref().unwrap();
+            let _ = mgr.destroy_room(2).unwrap();
+            let new_b = mgr
+                .create_room(RoomCreateSpec {
+                    explicit_room_id: Some(2),
+                    map_name: "recreated_b".into(),
+                    tick_rate: Some(60),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_ne!(new_b.match_seq, old_b.match_seq);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if mgr.room_summary(2).map(|s| s.metrics.ticks_executed >= 2).unwrap_or(false) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(mgr.room_summary(2).unwrap().metrics.ticks_executed >= 2);
+        }
+        go_tx.send(()).unwrap();
+
+        // Tick 4: valid resume JoinIntent renews epoch and exits grace.
+        assert_eq!(at_tick_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 4);
+        mgr.send_inbound_for_test(
+            1,
+            make_inbound(
+                alice_addr,
+                7,
+                1,
+                0,
+                t0 + Duration::from_secs(10),
+                join_intent("Alice", &alice_token, 0, ""),
+            ),
+        )
+        .unwrap();
+        go_tx.send(()).unwrap();
+
+        // Tick 5: idle tail tick (final_tick = 5).
+        assert_eq!(at_tick_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 5);
+        go_tx.send(()).unwrap();
+
+        // Tick 6 latch: verify Room B reached its concurrent variation BEFORE destroying Room A!
+        assert_eq!(at_tick_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 6);
+        if let Some(var) = with_sibling {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            match var {
+                "normal_b" | "different_map_b" => {
+                    while Instant::now() < deadline {
+                        if mgr.room_summary(2).map(|s| s.metrics.ticks_executed >= 2).unwrap_or(false) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(
+                        mgr.room_summary(2).unwrap().metrics.ticks_executed >= 2,
+                        "{var}: Room B did not advance concurrently"
+                    );
+                }
+                "saturated_queue_b" => {
+                    while !b_pause_hit.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    assert!(b_pause_hit.load(Ordering::Acquire), "Room B never hit pause latch");
+                    let flood = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    let pkt = encode_game_packet(1, 2, 0, ping_intent(0));
+                    for _ in 0..64 {
+                        flood.send_to(&pkt, server_addr).unwrap();
+                    }
+                    while Instant::now() < deadline {
+                        if mgr.edge_metrics_snapshot().queue_full_dropped > 0
+                            && mgr
+                                .room_summary(2)
+                                .map(|s| s.metrics.ingress_queue_dropped > 0)
+                                .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(
+                        mgr.room_summary(2).unwrap().metrics.ingress_queue_dropped > 0,
+                        "expected Room B queue saturation drops"
+                    );
+                    assert!(mgr.edge_metrics_snapshot().queue_full_dropped > 0);
+                    assert_eq!(mgr.edge_metrics_snapshot().rate_limited_dropped, 0);
+                }
+                "autosave_fail_b" => {
+                    while Instant::now() < deadline {
+                        if b_autosave_fails.load(Ordering::Acquire) >= 1
+                            && mgr
+                                .room_summary(2)
+                                .map(|s| s.metrics.capture_failed)
+                                .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(b_autosave_fails.load(Ordering::Acquire) >= 1);
+                    assert!(mgr.room_summary(2).unwrap().metrics.capture_failed);
+                }
+                "fatal_lua_b" => {
+                    while Instant::now() < deadline {
+                        if mgr
+                            .finished_history()
+                            .iter()
+                            .any(|o| o.room_id == 2 && o.reason.is_fatal())
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(
+                        mgr.finished_history()
+                            .iter()
+                            .any(|o| o.room_id == 2 && o.reason.is_fatal()),
+                        "expected fatal Lua RoomOutcome for Room B"
+                    );
+                }
+                "recreate_b" => {
+                    // Already destroyed and recreated mid-match at tick 3.
+                }
+                _ => {}
+            }
+        }
+
+        // Destroy Room A synchronously while paused at before_tick(6), then release so tick 6 never runs.
+        let mgr_d = Arc::clone(&mgr);
+        let destroy_th = thread::spawn(move || mgr_d.destroy_room(1));
+        let w_deadline = Instant::now() + Duration::from_secs(3);
+        while mgr.is_routed(1) && Instant::now() < w_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!mgr.is_routed(1), "{scenario}: route must be withdrawn before release");
+        let _ = go_tx.send(());
+        let o_a = destroy_th.join().unwrap().unwrap();
+        assert_eq!(o_a.final_tick, Some(5), "{scenario}: unexpected final_tick");
+        assert!(!o_a.has_error, "{scenario}: Room A must remain error-free");
+
+        let _ = b_release_tx.send(());
+        mgr.shutdown_all();
+
+        let replay_path = ra.replay_path.unwrap();
+        let out = run_verify_cli(&[
+            "--replay",
+            &replay_path,
+            "--embedded-only",
+            "--verify",
+            "--expect-final-tick",
+            "5",
+        ]);
+        assert!(
+            out.status.success(),
+            "{scenario}: verify failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (hashes.lock().unwrap().clone(), replay_path)
     };
 
-    let replay_hashes = |path: &Path| -> Vec<(u64, [u8; 32])> {
-        let player = ReplayPlayer::load_from_file(path).unwrap();
-        let mut inst = Instance::new(1, 30, 60, 42);
+    let replay_hashes = |path: &str| -> Vec<(u64, [u8; 32])> {
+        let player = ReplayPlayer::load_from_file(Path::new(path)).unwrap();
+        let mut inst = Instance::new(1, 60, 60, 42);
         inst.load_script(&player.header().script_payload).unwrap();
         let mut out = Vec::new();
-        for tick in 0..=3u64 {
+        for tick in 0..=5u64 {
             for frame in player.frames().iter().filter(|f| f.tick == tick) {
                 for e in &frame.entries {
                     inst.apply_replay_entry(e).unwrap();
@@ -3247,13 +3615,12 @@ fn test_r05_matrix_5_four_way_canonical_parity_across_sibling_variations() {
         out
     };
 
-    // Baseline: A isolated.
-    let iso_path = dir.path().join("iso.loci");
-    let iso_live = run_controlled_a("isolated", &iso_path);
+    // Baseline: real RoomManager running ONLY Room A.
+    let (iso_live, iso_path) = run_real_room_a("isolated", None);
     let iso_replay = replay_hashes(&iso_path);
+    assert_eq!(iso_live.len(), 6);
     assert_eq!(iso_live, iso_replay);
 
-    // Accompanied variations on a live RoomManager running Room B concurrently.
     let variations = [
         "normal_b",
         "saturated_queue_b",
@@ -3262,74 +3629,15 @@ fn test_r05_matrix_5_four_way_canonical_parity_across_sibling_variations() {
         "recreate_b",
         "fatal_lua_b",
     ];
-    for (idx, var) in variations.iter().enumerate() {
-        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-        let mgr = RoomManager::start(
-            sock,
-            RoomManagerConfig {
-                multi_room: true,
-                room_queue_capacity: 2,
-                replays_dir: Some(dir.path().to_path_buf()),
-                checkpoint_interval: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let b_script = if *var == "fatal_lua_b" {
-            let p = dir.path().join("b_fatal.lua");
-            std::fs::write(&p, "function on_tick(t) if t == 1 then error(\"b boom\") end end\n").unwrap();
-            Some(p.to_str().unwrap().to_string())
-        } else if *var == "different_map_b" {
-            let p = dir.path().join("b_map.lua");
-            std::fs::write(&p, "function on_init() Loci.Commands.set_global(\"b\", \"1\") end\n").unwrap();
-            Some(p.to_str().unwrap().to_string())
-        } else {
-            None
-        };
-        let b_hooks = (*var == "autosave_fail_b").then(|| RoomTestHooks {
-            replay_fault_hook: Some(Arc::new(|is_final, _| {
-                if !is_final {
-                    Err(ReplayRecordError::Io(io::Error::other("b autosave fail")))
-                } else {
-                    Ok(())
-                }
-            })),
-            ..Default::default()
-        });
-        let rb = mgr
-            .create_room(RoomCreateSpec {
-                explicit_room_id: Some(2),
-                map_name: (*var).into(),
-                script_path: b_script,
-                tick_rate: Some(60),
-                test_hooks: b_hooks,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let acc_path = dir.path().join(format!("acc_{idx}_{var}.loci"));
-        let acc_live = run_controlled_a(var, &acc_path);
+    for var in variations {
+        let (acc_live, acc_path) = run_real_room_a(var, Some(var));
         let acc_replay = replay_hashes(&acc_path);
-
-        if *var == "recreate_b" {
-            let _ = mgr.destroy_room(rb.room_id).unwrap();
-            let _rb2 = mgr
-                .create_room(RoomCreateSpec {
-                    explicit_room_id: Some(2),
-                    map_name: "recreated_b".into(),
-                    ..Default::default()
-                })
-                .unwrap();
-        }
-
-        // 4-way equality at every completed tick!
-        for t in 0..=3usize {
+        assert_eq!(acc_live.len(), 6);
+        for t in 0..=5usize {
             assert_eq!(iso_live[t], iso_replay[t], "scenario={var} tick={t} iso live vs replay");
             assert_eq!(iso_live[t], acc_live[t], "scenario={var} tick={t} iso vs acc live");
             assert_eq!(iso_live[t], acc_replay[t], "scenario={var} tick={t} iso vs acc replay");
         }
-        mgr.shutdown_all();
     }
 }
 
@@ -3517,4 +3825,1112 @@ fn test_r05_r09_panic_after_capture_failure_and_fatal_lua_healthy_capture() {
     assert!(out.format_log_line().contains("capture=ok"));
     assert!(mgr.has_capture_or_fatal_error());
     mgr.shutdown_all();
+}
+
+#[derive(Clone)]
+struct FixedPongSender(PongOutcome);
+impl PongSender for FixedPongSender {
+    fn send_pong(
+        &self,
+        _socket: &UdpSocket,
+        _room_id: u64,
+        _pending: &mut PendingPong,
+        _out_buf: &mut Vec<u8>,
+    ) -> PongOutcome {
+        self.0
+    }
+}
+
+#[test]
+fn test_r05_p1_2e_telemetry_isolation_and_key_separation() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+        function on_move_intent(id, dx, dy)
+            Loci.Commands.set_velocity(id, { x = dx, y = dy })
+        end
+    "#;
+    let run_once = |tag: &str, pong_outcome: PongOutcome, rtt_us: u32| {
+        let replay_path = dir.path().join(format!("{tag}.loci"));
+        let tel_path = dir.path().join(format!("{tag}.sessions.jsonl"));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (tx, rx) = mpsc::channel();
+        let running = Arc::new(AtomicBool::new(true));
+        let run_cb = Arc::clone(&running);
+        let hashes = Arc::new(Mutex::new(Vec::<(u64, [u8; 32])>::new()));
+        let h_cb = Arc::clone(&hashes);
+        let t0 = Instant::now();
+        let addr: SocketAddr = "127.0.0.1:49201".parse().unwrap();
+        let tick_now = Arc::new(Mutex::new(t0));
+        let tn_cb = Arc::clone(&tick_now);
+        let mut gl = GameLoop::new(60)
+            .with_running_handle(running)
+            .with_stop_reason_handle(Arc::new(std::sync::atomic::AtomicU8::new(
+                loci2d::game_loop::tick::STOP_OPERATOR_DESTROY,
+            )))
+            .with_pong_sender(Arc::new(FixedPongSender(pong_outcome)))
+            .with_after_tick_hash_callback(Arc::new(move |tick, hash| {
+                h_cb.lock().unwrap().push((tick, hash));
+            }))
+            .with_before_tick_callback(Arc::new(move |tick| {
+                *tn_cb.lock().unwrap() = t0 + Duration::from_millis(tick * 33);
+                if tick == 5 {
+                    run_cb.store(false, Ordering::Release);
+                }
+            }));
+        gl.enable_recording(
+            1,
+            42,
+            "iso_tel".into(),
+            2,
+            replay_path.to_str().unwrap().to_string(),
+            Instance::hash_script_payload(script),
+            script.to_string(),
+        );
+        let tracker = SessionTelemetryTracker::new("run_iso".into(), 1, 1);
+        let writer = SessionTelemetryWriter::create_exclusive(&tel_path).unwrap();
+        gl.attach_session_telemetry(tracker, writer, tel_path.to_str().unwrap().to_string());
+
+        let mut inst = Instance::new(1, 60, 60, 42);
+        inst.load_script(script).unwrap();
+        tx.send(make_inbound(addr, 1, 1, 0, t0, join_intent("P1", "", 0, ""))).unwrap();
+        tx.send(make_inbound(addr, 2, 1, 0, t0, move_intent(1.0, 0.0))).unwrap();
+        tx.send(make_inbound(addr, 3, 1, 0, t0, ping_intent(rtt_us))).unwrap();
+        let tn_clk = Arc::clone(&tick_now);
+        let outcome = gl.start_with_outcome_and_clock(inst, rx, sock, move || *tn_clk.lock().unwrap());
+        assert_eq!(outcome.capture.aggregate_status(), loci2d::room::CaptureStatus::Ok);
+
+        let raw_loci = std::fs::read(&replay_path).unwrap();
+        let decoded = ReplayFile::decode(&raw_loci[..]).unwrap();
+        let tel_lines: Vec<SessionEpochSummary> = std::fs::read_to_string(&tel_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let h_out = hashes.lock().unwrap().clone();
+        (h_out, decoded.frames, decoded.checkpoints, tel_lines)
+    };
+
+    let (h1, f1, cp1, t1) = run_once("tel_sent", PongOutcome::Sent, 1200);
+    let (h2, f2, cp2, t2) = run_once("tel_fail", PongOutcome::Failed, 9800);
+
+    // Canonical hashes and replay frames/checkpoints are strictly identical.
+    assert_eq!(h1, h2);
+    assert_eq!(f1, f2);
+    assert_eq!(cp1, cp2);
+
+    // Telemetry genuinely differed.
+    assert_eq!(t1.len(), 1);
+    assert_eq!(t2.len(), 1);
+    assert_eq!(t1[0].pongs_sent, 1);
+    assert_eq!(t1[0].pongs_failed, 0);
+    assert_eq!(t2[0].pongs_sent, 0);
+    assert_eq!(t2[0].pongs_failed, 1);
+    assert_ne!(t1[0].client_reported_rtt_avg_us, t2[0].client_reported_rtt_avg_us);
+
+    // Key separation across repeated room_id=1 on a live RoomManager.
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let r = mgr
+            .create_room(RoomCreateSpec {
+                explicit_room_id: Some(1),
+                map_name: "reuse_key".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+        c.send_to(&encode_game_packet(1, 1, 0, join_intent("U", "", 0, "")), server_addr).unwrap();
+        let _ = wait_for_response(&c, Duration::from_secs(2)).unwrap();
+        let _ = mgr.destroy_room(1).unwrap();
+        let rows: Vec<SessionEpochSummary> = std::fs::read_to_string(r.telemetry_path.unwrap())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        keys.push((rows[0].server_run_id.clone(), rows[0].match_seq, rows[0].room_id));
+    }
+    assert_eq!(keys[0].0, keys[1].0);
+    assert_eq!(keys[0].2, keys[1].2);
+    assert_ne!(keys[0].1, keys[1].1, "reused room_id must have distinct match_seq in JSONL");
+    mgr.shutdown_all();
+}
+
+#[test]
+fn test_r05_p1_2a_d_epoch_close_reasons_pongs_and_rtt() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. All close reasons: ResumeReplace, GraceExpired, Timeout (zero grace), RoomDestroyed, MatchEnded.
+    let run_reason_case = |name: &str, grace_secs: u64, mode: &str| -> Vec<SessionEpochSummary> {
+        let tel_path = dir.path().join(format!("{name}.sessions.jsonl"));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (tx, rx) = mpsc::channel();
+        let a1_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let a1 = a1_sock.local_addr().unwrap();
+        let a2_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let a2 = a2_sock.local_addr().unwrap();
+        let a3: SocketAddr = "127.0.0.1:49303".parse().unwrap();
+        let t0 = Instant::now();
+        let running = Arc::new(AtomicBool::new(true));
+        let run_cb = Arc::clone(&running);
+        let tick_now = Arc::new(Mutex::new(t0));
+        let tn_cb = Arc::clone(&tick_now);
+        let (at_tx, at_rx) = mpsc::channel::<u64>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = Arc::new(Mutex::new(go_rx));
+        let mode_s = mode.to_string();
+
+        let mut gl = GameLoop::new(60)
+            .with_running_handle(running)
+            .with_stop_reason_handle(Arc::new(std::sync::atomic::AtomicU8::new(
+                loci2d::game_loop::tick::STOP_OPERATOR_DESTROY,
+            )))
+            .with_before_tick_callback(Arc::new(move |tick| {
+                let ts = match (mode_s.as_str(), tick) {
+                    ("resume_replace", 1) => t0 + Duration::from_secs(1),  // active re-join refreshes last_seen
+                    ("resume_replace", 2) => t0 + Duration::from_secs(8),  // > 5s timeout -> enters grace
+                    ("resume_replace", 3) => t0 + Duration::from_secs(9),  // resume from grace -> ResumeReplace
+                    ("grace_expired", 1) | ("zero_grace_timeout", 1) => t0 + Duration::from_secs(6),
+                    ("grace_expired", 2) => t0 + Duration::from_secs(20),
+                    _ => t0,
+                };
+                *tn_cb.lock().unwrap() = ts;
+                if matches!(tick, 0 | 1 | 2 | 3 | 4) {
+                    let _ = at_tx.send(tick);
+                    let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let tracker = SessionTelemetryTracker::new("run_reasons".into(), 1, 1);
+        let writer = SessionTelemetryWriter::create_exclusive(&tel_path).unwrap();
+        gl.attach_session_telemetry(tracker, writer, tel_path.to_str().unwrap().to_string());
+
+        let tn_clk = Arc::clone(&tick_now);
+        let is_match_ended = mode == "match_ended";
+        let handle = thread::spawn(move || {
+            let mut inst = Instance::new(1, 60, 5, 42).with_grace_period_secs(grace_secs);
+            if is_match_ended {
+                inst.load_script("function on_tick(t) if t == 1 then Loci.Commands.end_match(\"win\") end end\n").unwrap();
+            }
+            gl.start_with_outcome_and_clock(inst, rx, sock, move || *tn_clk.lock().unwrap())
+        });
+
+        // Tick 0: Join Alice on a1 (and Bob on a2 for true R4-04 occupied-address check in resume_replace).
+        assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+        tx.send(make_inbound(a1, 1, 1, 0, t0, join_intent("Alice", "", 0, ""))).unwrap();
+        if mode == "resume_replace" {
+            tx.send(make_inbound(a2, 1, 1, 0, t0, join_intent("Bob", "", 0, ""))).unwrap();
+        }
+        go_tx.send(()).unwrap();
+
+        assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+        let (tok, _ep1) = match wait_for_response(&a1_sock, Duration::from_secs(2)).unwrap().payload.unwrap() {
+            server_packet::Payload::Response(r) => (r.session_token, r.session_epoch),
+            _ => panic!("expected joined"),
+        };
+        if mode == "resume_replace" {
+            let bob_tok = match wait_for_response(&a2_sock, Duration::from_secs(2)).unwrap().payload.unwrap() {
+                server_packet::Payload::Response(r) => r.session_token,
+                _ => panic!("expected Bob joined"),
+            };
+            // Tick 1: True R4-04 occupied-address rejection (Bob tries to resume onto Alice's a1).
+            tx.send(make_inbound(a1, 2, 1, 0, t0, join_intent("Bob", &bob_tok, 0, ""))).unwrap();
+            go_tx.send(()).unwrap();
+            // Tick 2: idle past timeout -> Alice enters grace.
+            assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+            go_tx.send(()).unwrap();
+            // Tick 3: valid resume from free address a3 replaces Alice's grace epoch -> ResumeReplace.
+            assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 3);
+            tx.send(make_inbound(a3, 3, 1, 0, t0, join_intent("Alice", &tok, 0, ""))).unwrap();
+            go_tx.send(()).unwrap();
+            assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 4);
+            run_cb.store(false, Ordering::Release);
+            go_tx.send(()).unwrap();
+        } else if mode == "grace_expired" {
+            go_tx.send(()).unwrap();
+            assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+            go_tx.send(()).unwrap();
+            assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 3);
+            run_cb.store(false, Ordering::Release);
+            go_tx.send(()).unwrap();
+        } else if mode == "zero_grace_timeout" {
+            go_tx.send(()).unwrap();
+            assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+            run_cb.store(false, Ordering::Release);
+            go_tx.send(()).unwrap();
+        } else {
+            // match_ended: tick 1 ends match automatically.
+            go_tx.send(()).unwrap();
+        }
+
+        let _ = handle.join().unwrap();
+        std::fs::read_to_string(&tel_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+
+    let r_res = run_reason_case("resume_replace", 10, "resume_replace");
+    assert!(r_res.iter().any(|s| s.end_reason == SessionEpochEndReason::ResumeReplace));
+    assert!(r_res.iter().any(|s| s.end_reason == SessionEpochEndReason::RoomDestroyed));
+
+    let r_ge = run_reason_case("grace_expired", 5, "grace_expired");
+    assert_eq!(r_ge[0].end_reason, SessionEpochEndReason::GraceExpired);
+
+    let r_to = run_reason_case("zero_grace_timeout", 0, "zero_grace_timeout");
+    assert_eq!(r_to[0].end_reason, SessionEpochEndReason::Timeout);
+
+    let r_me = run_reason_case("match_ended", 5, "match_ended");
+    assert_eq!(r_me[0].end_reason, SessionEpochEndReason::MatchEnded);
+
+    // 2. Pong attribution invariant on same-tick disconnect + same-address new player join.
+    let tel_pong = dir.path().join("pong_same_tick.sessions.jsonl");
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let (tx, rx) = mpsc::channel();
+    let shared_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let shared_addr = shared_sock.local_addr().unwrap();
+    let t0 = Instant::now();
+    let running = Arc::new(AtomicBool::new(true));
+    let run_cb = Arc::clone(&running);
+    let (at_tx, at_rx) = mpsc::channel::<u64>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let mut gl = GameLoop::new(60)
+        .with_running_handle(running)
+        .with_stop_reason_handle(Arc::new(std::sync::atomic::AtomicU8::new(
+            loci2d::game_loop::tick::STOP_OPERATOR_DESTROY,
+        )))
+        .with_pong_sender(Arc::new(FixedPongSender(PongOutcome::Sent)))
+        .with_before_tick_callback(Arc::new(move |tick| {
+            if matches!(tick, 0 | 1 | 2) {
+                let _ = at_tx.send(tick);
+                let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }));
+    let tracker = SessionTelemetryTracker::new("run_pong".into(), 1, 1);
+    let writer = SessionTelemetryWriter::create_exclusive(&tel_pong).unwrap();
+    gl.attach_session_telemetry(tracker, writer, tel_pong.to_str().unwrap().to_string());
+    let h_pong = thread::spawn(move || {
+        let inst = Instance::new(1, 60, 60, 42);
+        gl.start_with_outcome_and_clock(inst, rx, sock, move || t0)
+    });
+    assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    tx.send(make_inbound(shared_addr, 1, 1, 0, t0, join_intent("Orig", "", 0, ""))).unwrap();
+    go_tx.send(()).unwrap();
+    assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+    let orig_ep = match wait_for_response(&shared_sock, Duration::from_secs(2)).unwrap().payload.unwrap() {
+        server_packet::Payload::Response(r) => r.session_epoch,
+        _ => panic!("expected joined"),
+    };
+    tx.send(make_inbound(shared_addr, 2, 1, orig_ep, t0, ping_intent(500))).unwrap();
+    tx.send(make_inbound(shared_addr, 3, 1, orig_ep, t0, disconnect_intent("bye"))).unwrap();
+    tx.send(make_inbound(shared_addr, 4, 1, 0, t0, join_intent("NewP", "", 0, ""))).unwrap();
+    go_tx.send(()).unwrap();
+    assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+    run_cb.store(false, Ordering::Release);
+    go_tx.send(()).unwrap();
+    let _ = h_pong.join().unwrap();
+    let rows: Vec<SessionEpochSummary> = std::fs::read_to_string(&tel_pong)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for r in &rows {
+        assert_eq!(r.pongs_queued, r.pongs_sent + r.pongs_failed + r.pongs_abandoned);
+    }
+    let orig_row = rows.iter().find(|r| r.session_epoch == orig_ep).unwrap();
+    let new_row = rows.iter().find(|r| r.session_epoch != orig_ep).unwrap();
+    assert_eq!(orig_row.pongs_queued, 1);
+    assert_eq!(orig_row.pongs_sent, 1);
+    assert_eq!(new_row.pongs_queued, 0);
+
+    // 3. RTT: 1 positive report + 30 idle ticks (count=1, delta=None), invalid-epoch ping ignored, resume resets RTT.
+    let tel_rtt = dir.path().join("rtt_rules.sessions.jsonl");
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let (tx, rx) = mpsc::channel();
+    let rtt_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rtt_addr = rtt_sock.local_addr().unwrap();
+    let t0 = Instant::now();
+    let running = Arc::new(AtomicBool::new(true));
+    let run_cb = Arc::clone(&running);
+    let (at_tx, at_rx) = mpsc::channel::<u64>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let mut gl = GameLoop::new(240)
+        .with_running_handle(running)
+        .with_stop_reason_handle(Arc::new(std::sync::atomic::AtomicU8::new(
+            loci2d::game_loop::tick::STOP_OPERATOR_DESTROY,
+        )))
+        .with_before_tick_callback(Arc::new(move |tick| {
+            if matches!(tick, 0 | 1 | 32 | 33) {
+                let _ = at_tx.send(tick);
+                let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }));
+    let tracker = SessionTelemetryTracker::new("run_rtt".into(), 1, 1);
+    let writer = SessionTelemetryWriter::create_exclusive(&tel_rtt).unwrap();
+    gl.attach_session_telemetry(tracker, writer, tel_rtt.to_str().unwrap().to_string());
+    let h_rtt = thread::spawn(move || {
+        let inst = Instance::new(1, 240, 60, 42);
+        gl.start_with_outcome_and_clock(inst, rx, sock, move || t0)
+    });
+    assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    tx.send(make_inbound(rtt_addr, 1, 1, 0, t0, join_intent("RttP", "", 0, ""))).unwrap();
+    go_tx.send(()).unwrap();
+    assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+    let (rtok, rep1) = match wait_for_response(&rtt_sock, Duration::from_secs(2)).unwrap().payload.unwrap() {
+        server_packet::Payload::Response(r) => (r.session_token, r.session_epoch),
+        _ => panic!("expected joined"),
+    };
+    tx.send(make_inbound(rtt_addr, 2, 1, rep1.wrapping_add(55), t0, ping_intent(99999))).unwrap(); // invalid epoch
+    tx.send(make_inbound(rtt_addr, 3, 1, rep1, t0, ping_intent(4200))).unwrap();
+    go_tx.send(()).unwrap();
+    assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 32);
+    // Resume from a new SocketAddr replaces the epoch and resets RTT counters.
+    let rtt_addr2: SocketAddr = "127.0.0.1:49599".parse().unwrap();
+    tx.send(make_inbound(rtt_addr2, 4, 1, 0, t0, join_intent("RttP", &rtok, 0, ""))).unwrap();
+    go_tx.send(()).unwrap();
+    assert_eq!(at_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 33);
+    run_cb.store(false, Ordering::Release);
+    go_tx.send(()).unwrap();
+    let _ = h_rtt.join().unwrap();
+    let rtt_rows: Vec<SessionEpochSummary> = std::fs::read_to_string(&tel_rtt)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rtt_rows.len(), 2);
+    let e1 = rtt_rows.iter().find(|r| r.session_epoch == rep1).unwrap();
+    let e2 = rtt_rows.iter().find(|r| r.session_epoch != rep1).unwrap();
+    assert_eq!(e1.client_reported_rtt_count, 1);
+    assert_eq!(e1.client_reported_rtt_avg_us, Some(4200.0));
+    assert_eq!(e1.client_reported_rtt_mean_abs_delta_us, None);
+    assert_eq!(e2.client_reported_rtt_count, 0);
+}
+
+#[test]
+fn test_r05_matrix_4c_grace_stop_movement_and_negative_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+        function on_move_intent(id, dx, dy)
+            Loci.Commands.set_velocity(id, { x = dx, y = dy })
+        end
+    "#;
+    let replay_path = dir.path().join("grace_4c.loci");
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let (tx, rx) = mpsc::channel();
+    let t0 = Instant::now();
+    let tick_now = Arc::new(Mutex::new(t0));
+    let tn_cb = Arc::clone(&tick_now);
+    let running = Arc::new(AtomicBool::new(true));
+    let run_cb = Arc::clone(&running);
+    let mut gl = GameLoop::new(60)
+        .with_running_handle(running)
+        .with_stop_reason_handle(Arc::new(std::sync::atomic::AtomicU8::new(
+            loci2d::game_loop::tick::STOP_OPERATOR_DESTROY,
+        )))
+        .with_before_tick_callback(Arc::new(move |tick| {
+            let ts = match tick {
+                0 => t0,
+                1 => t0 + Duration::from_secs(6),
+                2 => t0 + Duration::from_secs(7),
+                3 => t0 + Duration::from_secs(12),
+                _ => t0 + Duration::from_secs(12),
+            };
+            *tn_cb.lock().unwrap() = ts;
+            if tick == 4 {
+                run_cb.store(false, Ordering::Release);
+            }
+        }));
+    gl.enable_recording(
+        1,
+        42,
+        "grace4c".into(),
+        1, // periodic every tick -> overlaps with grace entry on tick 1 and terminal tick!
+        replay_path.to_str().unwrap().to_string(),
+        Instance::hash_script_payload(script),
+        script.to_string(),
+    );
+    let mut inst = Instance::new(1, 60, 5, 42).with_grace_period_secs(5);
+    inst.load_script(script).unwrap();
+    let a1: SocketAddr = "127.0.0.1:49401".parse().unwrap();
+    let a2: SocketAddr = "127.0.0.1:49402".parse().unwrap();
+
+    // Tick 0: a1 moves continuously; a2 stays stopped.
+    tx.send(make_inbound(a1, 1, 1, 0, t0, join_intent("Mover", "", 0, ""))).unwrap();
+    tx.send(make_inbound(a1, 2, 1, 0, t0, move_intent(3.0, 0.0))).unwrap();
+    tx.send(make_inbound(a2, 1, 1, 0, t0, join_intent("Idle", "", 0, ""))).unwrap();
+    let tn_clk = Arc::clone(&tick_now);
+    let outcome = gl.start_with_outcome_and_clock(inst, rx, sock, move || *tn_clk.lock().unwrap());
+    assert_eq!(outcome.capture.aggregate_status(), loci2d::room::CaptureStatus::Ok);
+
+    // Verify raw checkpoints have strictly unique tick indices.
+    let raw = std::fs::read(&replay_path).unwrap();
+    let decoded = ReplayFile::decode(&raw[..]).unwrap();
+    let mut cp_ticks: Vec<u64> = decoded.checkpoints.iter().map(|c| c.tick).collect();
+    let raw_len = cp_ticks.len();
+    cp_ticks.sort_unstable();
+    cp_ticks.dedup();
+    assert_eq!(raw_len, cp_ticks.len(), "overlapping checkpoints must be deduplicated");
+    assert!(
+        run_verify_cli(&[
+            "--replay",
+            replay_path.to_str().unwrap(),
+            "--embedded-only",
+            "--verify",
+            "--expect-final-tick",
+            "3",
+        ])
+        .status
+        .success()
+    );
+
+    // Negative control: disposable copy removing ONLY StopMovement must report Desync Tick: 1.
+    let mut stripped = decoded.clone();
+    let mut removed = 0usize;
+    for frame in &mut stripped.frames {
+        let before = frame.entries.len();
+        frame.entries.retain(|e| {
+            !matches!(
+                e.engine_event.as_ref().and_then(|ev| ev.event.as_ref()),
+                Some(loci2d::network::packets::engine_event::Event::StopMovement(_))
+            )
+        });
+        removed += before - frame.entries.len();
+    }
+    assert!(removed >= 1, "expected at least one StopMovement entry");
+    let stripped_path = dir.path().join("grace_4c_stripped.loci");
+    std::fs::write(&stripped_path, stripped.encode_to_vec()).unwrap();
+    let out = run_verify_cli(&[
+        "--replay",
+        stripped_path.to_str().unwrap(),
+        "--embedded-only",
+        "--verify",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let has_desync_tick_1 = combined
+        .lines()
+        .any(|l| l.starts_with("Desync Tick:") && l.split_whitespace().last() == Some("1"));
+    assert!(
+        has_desync_tick_1,
+        "expected Desync Tick: 1 after removing StopMovement, got: {combined}"
+    );
+
+    // Non-periodic grace transition records checkpoint in memory/final replay with ZERO non-final disk autosaves.
+    let np_replay = dir.path().join("grace_non_periodic.loci");
+    let non_final_writes = Arc::new(AtomicUsize::new(0));
+    let nfw_c = Arc::clone(&non_final_writes);
+    let sock_np = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let (tx_np, rx_np) = mpsc::channel();
+    let t0_np = Instant::now();
+    let tick_now_np = Arc::new(Mutex::new(t0_np));
+    let tn_np_cb = Arc::clone(&tick_now_np);
+    let run_np = Arc::new(AtomicBool::new(true));
+    let run_np_cb = Arc::clone(&run_np);
+    let mut gl_np = GameLoop::new(60)
+        .with_running_handle(run_np)
+        .with_stop_reason_handle(Arc::new(std::sync::atomic::AtomicU8::new(
+            loci2d::game_loop::tick::STOP_OPERATOR_DESTROY,
+        )))
+        .with_replay_fault_hook(Arc::new(move |is_final, _tick| {
+            if !is_final {
+                nfw_c.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(())
+        }))
+        .with_before_tick_callback(Arc::new(move |tick| {
+            *tn_np_cb.lock().unwrap() = match tick {
+                0 => t0_np,
+                1 => t0_np + Duration::from_secs(6),
+                _ => t0_np + Duration::from_secs(7),
+            };
+            if tick == 2 {
+                run_np_cb.store(false, Ordering::Release);
+            }
+        }));
+    gl_np.enable_recording(
+        1,
+        42,
+        "grace_np".into(),
+        60, // periodic only at 60 -> tick 1 grace is strictly non-periodic
+        np_replay.to_str().unwrap().to_string(),
+        Instance::hash_script_payload(script),
+        script.to_string(),
+    );
+    let mut inst_np = Instance::new(1, 60, 5, 42).with_grace_period_secs(5);
+    inst_np.load_script(script).unwrap();
+    tx_np
+        .send(make_inbound(a1, 1, 1, 0, t0_np, join_intent("G", "", 0, "")))
+        .unwrap();
+    tx_np
+        .send(make_inbound(a1, 2, 1, 0, t0_np, move_intent(2.0, 0.0)))
+        .unwrap();
+    let tn_np_clk = Arc::clone(&tick_now_np);
+    let out_np = gl_np.start_with_outcome_and_clock(inst_np, rx_np, sock_np, move || {
+        *tn_np_clk.lock().unwrap()
+    });
+    assert_eq!(out_np.capture.aggregate_status(), loci2d::room::CaptureStatus::Ok);
+    assert_eq!(
+        non_final_writes.load(Ordering::Acquire),
+        0,
+        "grace-only tick must not trigger a non-final disk autosave"
+    );
+    let np_player = ReplayPlayer::load_from_file(&np_replay).unwrap();
+    assert!(
+        np_player.checkpoints().iter().any(|cp| cp.tick == 1),
+        "grace transition checkpoint at tick 1 must be persisted in final replay"
+    );
+}
+
+#[test]
+fn test_r05_matrix_6_integrated_fatal_stages_and_lua_rejected_effects() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. SimulationTick fatal at tick 123 with checkpoint_interval = 60 -> final_tick=122, last cp=120, no fabricated cp at 122.
+    let s123 = dir.path().join("fatal_123.lua");
+    std::fs::write(&s123, "function on_tick(t) if t == 123 then error(\"boom123\") end end\n").unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            checkpoint_interval: 60,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            script_path: Some(s123.to_str().unwrap().to_string()),
+            tick_rate: Some(1000),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.room_summary(1).is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let out123 = mgr.finished_history().into_iter().find(|o| o.room_id == 1).unwrap();
+    assert!(matches!(
+        out123.reason,
+        TerminationReason::FatalError {
+            stage: FatalStage::SimulationTick,
+            failed_tick: Some(123),
+            ..
+        }
+    ));
+    assert_eq!(out123.final_tick, Some(122));
+    assert_eq!(out123.capture.last_persisted_checkpoint_tick, Some(120));
+    let rp = r.replay_path.unwrap();
+    assert!(run_verify_cli(&["--replay", &rp, "--embedded-only", "--verify"]).status.success());
+    let exp_fail = run_verify_cli(&[
+        "--replay",
+        &rp,
+        "--embedded-only",
+        "--verify",
+        "--expect-final-tick",
+        "122",
+    ]);
+    assert_eq!(exp_fail.status.code(), Some(1));
+    let exp_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&exp_fail.stdout),
+        String::from_utf8_lossy(&exp_fail.stderr)
+    );
+    assert!(
+        exp_out.contains("Coverage")
+            || exp_out.contains("coverage")
+            || exp_out.contains("122")
+            || exp_out.contains("120"),
+        "unexpected --expect-final-tick failure output: {exp_out}"
+    );
+
+    // 2. Fatal Lua + final write failure combined preserves prior checkpoint and marks final_write=Failed.
+    let r2 = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            script_path: Some(s123.to_str().unwrap().to_string()),
+            tick_rate: Some(1000),
+            test_hooks: Some(RoomTestHooks {
+                replay_fault_hook: Some(Arc::new(|is_final, _| {
+                    if is_final {
+                        Err(ReplayRecordError::Io(io::Error::other("final write boom")))
+                    } else {
+                        Ok(())
+                    }
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.room_summary(2).is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let out2 = mgr.finished_history().into_iter().find(|o| o.room_id == 2).unwrap();
+    assert!(out2.has_error);
+    assert_eq!(out2.capture.replay.final_write, FinalWriteStatus::Failed);
+    assert_eq!(out2.capture.last_persisted_checkpoint_tick, Some(120));
+    assert!(run_verify_cli(&["--replay", r2.replay_path.as_deref().unwrap(), "--embedded-only", "--verify"]).status.success());
+
+    // 3. TimeoutSweep fatal (on_player_leave error on zero-grace timeout).
+    let s_ts = dir.path().join("fatal_leave.lua");
+    std::fs::write(&s_ts, "function on_player_leave(id) error(\"leave_boom\") end\n").unwrap();
+    let sock_ts = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr_ts = RoomManager::start(
+        sock_ts,
+        RoomManagerConfig {
+            multi_room: true,
+            client_timeout_secs: 1,
+            grace_period_secs: 0,
+            checkpoint_interval: 10,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r_ts = mgr_ts
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            script_path: Some(s_ts.to_str().unwrap().to_string()),
+            tick_rate: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+    let c_ts: SocketAddr = "127.0.0.1:49450".parse().unwrap();
+    mgr_ts
+        .send_inbound_for_test(1, make_inbound(c_ts, 1, 1, 0, Instant::now(), join_intent("T", "", 0, "")))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr_ts.room_summary(1).is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let out_ts = mgr_ts.finished_history().into_iter().find(|o| o.room_id == 1).unwrap();
+    assert!(matches!(
+        out_ts.reason,
+        TerminationReason::FatalError {
+            stage: FatalStage::TimeoutSweep,
+            ..
+        }
+    ));
+    assert!(!mgr_ts.is_routed(1));
+    assert!(run_verify_cli(&["--replay", r_ts.replay_path.as_deref().unwrap(), "--embedded-only", "--verify"]).status.success());
+    mgr_ts.shutdown_all();
+
+    // 4. Nonfatal Lua Rejected that mutates state before returning false, "blocked".
+    let s_rej = dir.path().join("lua_rejected.lua");
+    std::fs::write(
+        &s_rej,
+        r#"
+        function on_move_intent(id, dx, dy)
+            Loci.Commands.set_global("rej_mutated", "yes")
+            return false, "blocked"
+        end
+    "#,
+    )
+    .unwrap();
+    let r_rej = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(3),
+            script_path: Some(s_rej.to_str().unwrap().to_string()),
+            tick_rate: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+    let c_rej = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_rej = c_rej.local_addr().unwrap();
+    mgr.send_inbound_for_test(3, make_inbound(addr_rej, 1, 3, 0, Instant::now(), join_intent("R", "", 0, "")))
+        .unwrap();
+    let ep = match wait_for_response(&c_rej, Duration::from_secs(2)).unwrap().payload.unwrap() {
+        server_packet::Payload::Response(r) => r.session_epoch,
+        _ => panic!("expected response"),
+    };
+    mgr.send_inbound_for_test(3, make_inbound(addr_rej, 2, 3, ep, Instant::now(), move_intent(1.0, 0.0)))
+        .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    let out_rej = mgr.destroy_room(3).unwrap();
+    assert!(!out_rej.has_error);
+    let ft = out_rej.final_tick.unwrap();
+    let rp_rej = r_rej.replay_path.unwrap();
+    assert!(
+        run_verify_cli(&[
+            "--replay",
+            &rp_rej,
+            "--embedded-only",
+            "--verify",
+            "--expect-final-tick",
+            &ft.to_string(),
+        ])
+        .status
+        .success()
+    );
+    mgr.shutdown_all();
+}
+
+#[test]
+fn test_r05_matrix_8_additional_terminal_and_override_cases() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. --embedded-only overrides conflicting local SCRIPTS_DIR env (and rejects --scripts-dir flag).
+    let conflict_dir = dir.path().join("conflict_scripts");
+    std::fs::create_dir_all(conflict_dir.join("synthetic_stop")).unwrap();
+    std::fs::write(conflict_dir.join("synthetic_stop/main.lua"), "-- conflicting local script\n").unwrap();
+    let v2_copy = dir.path().join("v2_copy.loci");
+    std::fs::copy("tests/fixtures/synthetic_v2_stop_movement.loci", &v2_copy).unwrap();
+    let emb_out = Command::new(env!("CARGO_BIN_EXE_loci2d"))
+        .args([
+            "--replay",
+            v2_copy.to_str().unwrap(),
+            "--embedded-only",
+            "--verify",
+        ])
+        .env("SCRIPTS_DIR", conflict_dir.to_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(emb_out.status.success(), "{}", String::from_utf8_lossy(&emb_out.stderr));
+    assert_eq!(
+        run_verify_cli(&[
+            "--replay",
+            v2_copy.to_str().unwrap(),
+            "--scripts-dir",
+            conflict_dir.to_str().unwrap(),
+            "--embedded-only",
+            "--verify",
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+
+    // 2. Tick-0-only match passes --expect-final-tick 0 and fails --expect-final-tick 1.
+    let t0_replay = dir.path().join("tick0_only.loci");
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let (_tx, rx) = mpsc::channel();
+    let running = Arc::new(AtomicBool::new(true));
+    let run_cb = Arc::clone(&running);
+    let mut gl = GameLoop::new(60)
+        .with_running_handle(running)
+        .with_stop_reason_handle(Arc::new(std::sync::atomic::AtomicU8::new(
+            loci2d::game_loop::tick::STOP_OPERATOR_DESTROY,
+        )))
+        .with_before_tick_callback(Arc::new(move |tick| {
+            if tick == 1 {
+                run_cb.store(false, Ordering::Release);
+            }
+        }));
+    gl.enable_recording(1, 42, "t0".into(), 60, t0_replay.to_str().unwrap().to_string(), String::new(), String::new());
+    let inst = Instance::new(1, 60, 60, 42);
+    let o0 = gl.start_with_outcome(inst, rx, sock);
+    assert_eq!(o0.final_tick, Some(0));
+    assert!(
+        run_verify_cli(&["--replay", t0_replay.to_str().unwrap(), "--embedded-only", "--verify", "--expect-final-tick", "0"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        run_verify_cli(&["--replay", t0_replay.to_str().unwrap(), "--embedded-only", "--verify", "--expect-final-tick", "1"])
+            .status
+            .code(),
+        Some(1)
+    );
+
+    // 3. Fatal error right after covered tick 1 (replay passes --expect-final-tick 1, RoomOutcome is NOT clean).
+    let s_f1 = dir.path().join("fatal_t2.lua");
+    std::fs::write(&s_f1, "function on_tick(t) if t == 2 then error(\"boom_t2\") end end\n").unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            checkpoint_interval: 1,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r_f1 = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            script_path: Some(s_f1.to_str().unwrap().to_string()),
+            tick_rate: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while mgr.room_summary(1).is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let out_f1 = mgr.finished_history().into_iter().find(|o| o.room_id == 1).unwrap();
+    assert!(out_f1.has_error);
+    assert!(out_f1.reason.is_fatal());
+    assert_eq!(out_f1.final_tick, Some(1));
+    assert!(
+        run_verify_cli(&[
+            "--replay",
+            r_f1.replay_path.as_deref().unwrap(),
+            "--embedded-only",
+            "--verify",
+            "--expect-final-tick",
+            "1",
+        ])
+        .status
+        .success()
+    );
+
+    // 4. Complete replay with failed JSONL companion: replay verifies, RoomOutcome has_error=true & exit nonzero.
+    let r_jf = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            tick_rate: Some(60),
+            test_hooks: Some(RoomTestHooks {
+                telemetry_fault_hook_factory: Some(Arc::new(|| TelemetryFaultHook {
+                    fail_on_write: Some(Arc::new(|_attempt| Err(io::Error::other("jsonl boom")))),
+                    fail_on_flush: None,
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let c_jf: SocketAddr = "127.0.0.1:49501".parse().unwrap();
+    mgr.send_inbound_for_test(2, make_inbound(c_jf, 1, 2, 0, Instant::now(), join_intent("J", "", 0, "")))
+        .unwrap();
+    thread::sleep(Duration::from_millis(60));
+    let out_jf = mgr.destroy_room(2).unwrap();
+    assert!(out_jf.has_error);
+    assert_eq!(out_jf.capture.aggregate_status(), loci2d::room::CaptureStatus::Failed);
+    assert!(mgr.should_exit_nonzero());
+    let ft_jf = out_jf.final_tick.unwrap();
+    assert!(
+        run_verify_cli(&[
+            "--replay",
+            r_jf.replay_path.as_deref().unwrap(),
+            "--embedded-only",
+            "--verify",
+            "--expect-final-tick",
+            &ft_jf.to_string(),
+        ])
+        .status
+        .success()
+    );
+    mgr.shutdown_all();
+}
+
+#[test]
+fn test_r05_r02_r09_lifecycle_and_cli_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+
+    // 1. Starting phase shows capture=unavailable in both console `rooms` and `metrics`.
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = Arc::new(
+        RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let (rel_tx, rel_rx) = mpsc::channel();
+    let rel_rx = Arc::new(Mutex::new(rel_rx));
+    let mgr_c = Arc::clone(&mgr);
+    let creator = thread::spawn(move || {
+        mgr_c.create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            test_hooks: Some(RoomTestHooks {
+                after_init_ack: Some(Arc::new(move |_, _| {
+                    let _ = ack_tx.send(());
+                    let _ = rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    });
+    ack_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut rooms_out = Vec::new();
+    let mut metrics_out = Vec::new();
+    execute_console_line(&mgr, "rooms", true, &mut rooms_out);
+    execute_console_line(&mgr, "metrics", true, &mut metrics_out);
+    assert!(String::from_utf8(rooms_out).unwrap().contains("capture=unavailable"));
+    assert!(String::from_utf8(metrics_out).unwrap().contains("capture=unavailable"));
+    rel_tx.send(()).unwrap();
+    let _ = creator.join().unwrap().unwrap();
+    mgr.shutdown_all();
+
+    // 2. Worker panic AFTER a prior autosave failure reports capture=FAILED.
+    let sock_p = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr_p = RoomManager::start(
+        sock_p,
+        RoomManagerConfig {
+            multi_room: true,
+            checkpoint_interval: 1,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let failed_once = Arc::new(AtomicBool::new(false));
+    let fo1 = Arc::clone(&failed_once);
+    let _rp = mgr_p
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            tick_rate: Some(60),
+            test_hooks: Some(RoomTestHooks {
+                replay_fault_hook: Some(Arc::new(move |is_final, _| {
+                    if !is_final {
+                        fo1.store(true, Ordering::Release);
+                        Err(ReplayRecordError::Io(io::Error::other("autosave fail before panic")))
+                    } else {
+                        Ok(())
+                    }
+                })),
+                before_final_flush: Some(Arc::new(|_, _| panic!("panic after capture failure"))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !failed_once.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let out_p = mgr_p.destroy_room(1).unwrap();
+    assert_eq!(out_p.capture.aggregate_status(), loci2d::room::CaptureStatus::Failed);
+    assert!(out_p.format_log_line().contains("capture=FAILED"));
+    mgr_p.shutdown_all();
+
+    // 3. Publication-wins-before-tick-0: ticks_executed=0, final_tick=None, no_verifiable_ticks=true.
+    let sock_0 = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr_0 = Arc::new(
+        RoomManager::start(
+            sock_0,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (bt_tx, bt_rx) = mpsc::channel();
+    let (r0_tx, r0_rx) = mpsc::channel();
+    let r0_rx = Arc::new(Mutex::new(r0_rx));
+    let _r0 = mgr_0
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            test_hooks: Some(RoomTestHooks {
+                before_tick: Some(Arc::new(move |_, tick| {
+                    if tick == 0 {
+                        let _ = bt_tx.send(());
+                        let _ = r0_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    }
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    bt_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let m0d = Arc::clone(&mgr_0);
+    let d_th = thread::spawn(move || m0d.destroy_room(1));
+    let dl = Instant::now() + Duration::from_secs(2);
+    while mgr_0.is_routed(1) && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    r0_tx.send(()).unwrap();
+    let o0 = d_th.join().unwrap().unwrap();
+    assert_eq!(o0.ticks_executed, Some(0));
+    assert_eq!(o0.final_tick, None);
+    assert_eq!(o0.no_verifiable_ticks, Some(true));
+    mgr_0.shutdown_all();
+
+    // 4. Single-room auto-exit (MatchState::Ended) with blocked stdin and WITHOUT --record exits 0.
+    let end_script = dir.path().join("auto_end.lua");
+    std::fs::write(&end_script, "function on_tick(t) if t == 1 then Loci.Commands.end_match(\"done\") end end\n").unwrap();
+    let mut auto_child = Command::new(bin)
+        .args(["--script-path", end_script.to_str().unwrap()])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "error")
+        .stdin(Stdio::piped()) // kept open!
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = auto_child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    // 5. Real initial-room Lua error exits 1 cleanly.
+    let bad_script = dir.path().join("bad_init.lua");
+    std::fs::write(&bad_script, "function on_init() error(\"init_fail\") end\n").unwrap();
+    let bad_out = Command::new(bin)
+        .args(["--script-path", bad_script.to_str().unwrap()])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(1));
+
+    // 6. request_shutdown() while create_room is blocked at after_init_ack cancels cleanly without stalling.
+    let sock_sc = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr_sc = Arc::new(
+        RoomManager::start(
+            sock_sc,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (sc_ack_tx, sc_ack_rx) = mpsc::channel();
+    let (sc_rel_tx, sc_rel_rx) = mpsc::channel();
+    let sc_rel_rx = Arc::new(Mutex::new(sc_rel_rx));
+    let mgr_sc_c = Arc::clone(&mgr_sc);
+    let sc_creator = thread::spawn(move || {
+        mgr_sc_c.create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            test_hooks: Some(RoomTestHooks {
+                after_init_ack: Some(Arc::new(move |_, _| {
+                    let _ = sc_ack_tx.send(());
+                    let _ = sc_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    });
+    sc_ack_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    mgr_sc.request_shutdown();
+    sc_rel_tx.send(()).unwrap();
+    let sc_res = sc_creator.join().unwrap();
+    assert!(
+        matches!(sc_res, Err(RoomError::Cancelled | RoomError::ShuttingDown)),
+        "expected Cancelled or ShuttingDown, got: {sc_res:?}"
+    );
+    mgr_sc.finish_shutdown();
+    assert!(mgr_sc.list_rooms().is_empty());
 }
