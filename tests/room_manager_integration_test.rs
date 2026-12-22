@@ -6016,6 +6016,306 @@ fn r2_replay_and_inspect(path: &str, tick_rate: u32, final_tick: u64) -> R2Repla
     (hashes, stop_ticks, cp_ticks)
 }
 
+#[derive(Debug, Clone)]
+struct R305HeaderExpect<'a> {
+    instance_id: u64,
+    tick_rate: u32,
+    random_seed: u64,
+    map_name: &'a str,
+    script_hash: &'a str,
+    script_payload: &'a str,
+}
+
+/// R3-05 canonical structural comparator for decoded `.loci` v2 replays.
+/// Compares header policy, frames, entries (order, entity_id, player_name, full intent/event),
+/// and checkpoints (tick, state_sha256, active_entities), plus per-entry ADR-0024/sanitization
+/// invariants, without printing sensitive payloads or tokens in error messages.
+fn compare_decoded_replays_canonical(
+    ctx: &str,
+    expected: &ReplayFile,
+    actual: &ReplayFile,
+    exp_hdr_a: &R305HeaderExpect<'_>,
+    exp_hdr_b: &R305HeaderExpect<'_>,
+) -> Result<(), String> {
+    let check_header = |side: &str, f: &ReplayFile, exp: &R305HeaderExpect<'_>| -> Result<(), String> {
+        let h = f
+            .header
+            .as_ref()
+            .ok_or_else(|| format!("[{ctx}] {side}: missing ReplayHeader"))?;
+        if h.magic != "LOCI_REPLAY" {
+            return Err(format!("[{ctx}] {side}: invalid header.magic"));
+        }
+        if h.version != 2 {
+            return Err(format!("[{ctx}] {side}: expected header.version=2, got {}", h.version));
+        }
+        if h.instance_id != exp.instance_id {
+            return Err(format!(
+                "[{ctx}] {side}: header.instance_id mismatch (expected {}, got {})",
+                exp.instance_id, h.instance_id
+            ));
+        }
+        if h.tick_rate != exp.tick_rate {
+            return Err(format!("[{ctx}] {side}: header.tick_rate mismatch"));
+        }
+        if h.random_seed != exp.random_seed {
+            return Err(format!("[{ctx}] {side}: header.random_seed mismatch"));
+        }
+        if h.map_name != exp.map_name {
+            return Err(format!("[{ctx}] {side}: header.map_name mismatch"));
+        }
+        if h.script_hash != exp.script_hash {
+            return Err(format!("[{ctx}] {side}: header.script_hash mismatch"));
+        }
+        if h.script_payload != exp.script_payload {
+            return Err(format!("[{ctx}] {side}: header.script_payload mismatch"));
+        }
+        Ok(())
+    };
+    check_header("expected", expected, exp_hdr_a)?;
+    check_header("actual", actual, exp_hdr_b)?;
+
+    let check_entry_invariants = |side: &str, fi: usize, ei: usize, e: &loci2d::network::packets::ReplayIntentEntry| -> Result<(), String> {
+        let has_intent = e.intent.is_some();
+        let has_event = e.engine_event.is_some();
+        if has_intent == has_event {
+            return Err(format!(
+                "[{ctx}] {side}: frame[{fi}].entry[{ei}] must have exactly one of intent/engine_event"
+            ));
+        }
+        if let Some(ref ci) = e.intent {
+            match ci.intent.as_ref() {
+                None => {
+                    return Err(format!("[{ctx}] {side}: frame[{fi}].entry[{ei}] empty ClientIntent"));
+                }
+                Some(client_intent::Intent::Ping(_)) => {
+                    return Err(format!("[{ctx}] {side}: frame[{fi}].entry[{ei}] unexpected PingIntent in replay"));
+                }
+                Some(client_intent::Intent::Join(j)) => {
+                    if !j.session_token.is_empty()
+                        || !j.access_token.is_empty()
+                        || j.client_capabilities != 0
+                    {
+                        return Err(format!(
+                            "[{ctx}] {side}: frame[{fi}].entry[{ei}] unsanitized JoinIntent"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref ev) = e.engine_event {
+            match ev.event.as_ref() {
+                None => {
+                    return Err(format!("[{ctx}] {side}: frame[{fi}].entry[{ei}] empty EngineEvent"));
+                }
+                Some(loci2d::network::packets::engine_event::Event::StopMovement(_)) => {
+                    if !e.player_name.is_empty() {
+                        return Err(format!(
+                            "[{ctx}] {side}: frame[{fi}].entry[{ei}] StopMovement must have empty player_name"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for (side, f) in [("expected", expected), ("actual", actual)] {
+        for (fi, frame) in f.frames.iter().enumerate() {
+            for (ei, entry) in frame.entries.iter().enumerate() {
+                check_entry_invariants(side, fi, ei, entry)?;
+            }
+        }
+    }
+
+    if expected.frames.len() != actual.frames.len() {
+        return Err(format!(
+            "[{ctx}] frame count mismatch (expected {}, got {})",
+            expected.frames.len(),
+            actual.frames.len()
+        ));
+    }
+    for (fi, (ef, af)) in expected.frames.iter().zip(actual.frames.iter()).enumerate() {
+        if ef.tick != af.tick {
+            return Err(format!(
+                "[{ctx}] frame[{fi}].tick mismatch (expected {}, got {})",
+                ef.tick, af.tick
+            ));
+        }
+        if ef.entries.len() != af.entries.len() {
+            return Err(format!(
+                "[{ctx}] frame[{fi}] (tick {}) entry count mismatch (expected {}, got {})",
+                ef.tick,
+                ef.entries.len(),
+                af.entries.len()
+            ));
+        }
+        for (ei, (ee, ae)) in ef.entries.iter().zip(af.entries.iter()).enumerate() {
+            if ee.entity_id != ae.entity_id {
+                return Err(format!(
+                    "[{ctx}] frame[{fi}] (tick {}).entry[{ei}].entity_id mismatch (expected {}, got {})",
+                    ef.tick, ee.entity_id, ae.entity_id
+                ));
+            }
+            if ee.player_name != ae.player_name {
+                return Err(format!(
+                    "[{ctx}] frame[{fi}] (tick {}).entry[{ei}].player_name mismatch",
+                    ef.tick
+                ));
+            }
+            if ee.intent != ae.intent {
+                return Err(format!(
+                    "[{ctx}] frame[{fi}] (tick {}).entry[{ei}].intent payload mismatch",
+                    ef.tick
+                ));
+            }
+            if ee.engine_event != ae.engine_event {
+                return Err(format!(
+                    "[{ctx}] frame[{fi}] (tick {}).entry[{ei}].engine_event payload mismatch",
+                    ef.tick
+                ));
+            }
+        }
+    }
+
+    if expected.checkpoints.len() != actual.checkpoints.len() {
+        return Err(format!(
+            "[{ctx}] checkpoint count mismatch (expected {}, got {})",
+            expected.checkpoints.len(),
+            actual.checkpoints.len()
+        ));
+    }
+    for (ci, (ec, ac)) in expected.checkpoints.iter().zip(actual.checkpoints.iter()).enumerate() {
+        if ec.tick != ac.tick {
+            return Err(format!(
+                "[{ctx}] checkpoint[{ci}].tick mismatch (expected {}, got {})",
+                ec.tick, ac.tick
+            ));
+        }
+        if ec.state_sha256 != ac.state_sha256 {
+            return Err(format!(
+                "[{ctx}] checkpoint[{ci}] (tick {}).state_sha256 mismatch",
+                ec.tick
+            ));
+        }
+        if ec.active_entities != ac.active_entities {
+            return Err(format!(
+                "[{ctx}] checkpoint[{ci}] (tick {}).active_entities mismatch (expected {}, got {})",
+                ec.tick, ec.active_entities, ac.active_entities
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_r3_05_replay_comparator_mutation_controls() {
+    let raw = std::fs::read("tests/fixtures/synthetic_v2_stop_movement.loci").unwrap();
+    let base = ReplayFile::decode(&raw[..]).unwrap();
+    let h = base.header.as_ref().unwrap();
+    let exp = R305HeaderExpect {
+        instance_id: h.instance_id,
+        tick_rate: h.tick_rate,
+        random_seed: h.random_seed,
+        map_name: &h.map_name,
+        script_hash: &h.script_hash,
+        script_payload: &h.script_payload,
+    };
+
+    // Baseline self-check passes.
+    assert!(compare_decoded_replays_canonical("self", &base, &base, &exp, &exp).is_ok());
+
+    // 1. start_timestamp-only mutation accepted.
+    let mut ts_mut = base.clone();
+    ts_mut.header.as_mut().unwrap().start_timestamp += 99_999;
+    assert!(compare_decoded_replays_canonical("ts_mut", &base, &ts_mut, &exp, &exp).is_ok());
+
+    // 2. StopMovement.player_name mutation -> identical hashes, comparator MUST reject!
+    let mut sm_name = base.clone();
+    let mut modified_sm = false;
+    for f in &mut sm_name.frames {
+        for e in &mut f.entries {
+            if matches!(
+                e.engine_event.as_ref().and_then(|ev| ev.event.as_ref()),
+                Some(loci2d::network::packets::engine_event::Event::StopMovement(_))
+            ) {
+                e.player_name = "SYN_LEAK_NAME".to_string();
+                modified_sm = true;
+                break;
+            }
+        }
+        if modified_sm {
+            break;
+        }
+    }
+    assert!(modified_sm);
+    let err_sm = compare_decoded_replays_canonical("sm_name", &base, &sm_name, &exp, &exp).unwrap_err();
+    assert!(err_sm.contains("StopMovement") && !err_sm.contains("SYN_LEAK_NAME"));
+
+    // 3. entity_id mutation rejected.
+    let mut ent_mut = base.clone();
+    ent_mut.frames[0].entries[0].entity_id += 1;
+    assert!(
+        compare_decoded_replays_canonical("ent_mut", &base, &ent_mut, &exp, &exp)
+            .unwrap_err()
+            .contains("entity_id")
+    );
+
+    // 4. Intent payload mutation rejected.
+    let mut pay_mut = base.clone();
+    if let Some(ref mut ci) = pay_mut.frames[0].entries[0].intent
+        && let Some(client_intent::Intent::Join(ref mut j)) = ci.intent
+    {
+        j.player_name.push_str("_mod");
+    }
+    assert!(compare_decoded_replays_canonical("pay_mut", &base, &pay_mut, &exp, &exp).is_err());
+
+    // 5. Swap two entries in the same tick rejected.
+    let mut swap_mut = base.clone();
+    if let Some(f) = swap_mut.frames.iter_mut().find(|f| f.entries.len() >= 2) {
+        f.entries.swap(0, 1);
+    } else {
+        // Add a second distinct synthetic entry to both base_2 and swap_mut to exercise ordering.
+        let mut base_2 = base.clone();
+        let e_extra = base_2.frames[0].entries[0].clone();
+        let mut e_extra_diff = e_extra.clone();
+        e_extra_diff.entity_id += 100;
+        base_2.frames[0].entries.push(e_extra_diff.clone());
+        let mut sw = base_2.clone();
+        sw.frames[0].entries.swap(0, 1);
+        assert!(compare_decoded_replays_canonical("swap", &base_2, &sw, &exp, &exp).is_err());
+        swap_mut = base.clone();
+    }
+    if swap_mut != base {
+        assert!(compare_decoded_replays_canonical("swap", &base, &swap_mut, &exp, &exp).is_err());
+    }
+
+    // 6. active_entities-only mutation on a checkpoint rejected.
+    let mut cp_ent = base.clone();
+    cp_ent.checkpoints[0].active_entities += 1;
+    assert!(
+        compare_decoded_replays_canonical("cp_ent", &base, &cp_ent, &exp, &exp)
+            .unwrap_err()
+            .contains("active_entities")
+    );
+
+    // 7. Missing entry and missing last checkpoint rejected separately.
+    let mut miss_entry = base.clone();
+    miss_entry.frames[0].entries.pop();
+    assert!(
+        compare_decoded_replays_canonical("miss_entry", &base, &miss_entry, &exp, &exp)
+            .unwrap_err()
+            .contains("entry count")
+    );
+    let mut miss_cp = base.clone();
+    miss_cp.checkpoints.pop();
+    assert!(
+        compare_decoded_replays_canonical("miss_cp", &base, &miss_cp, &exp, &exp)
+            .unwrap_err()
+            .contains("checkpoint count")
+    );
+}
+
 fn r2_run_room_a_scenario(
     dir: &Path,
     budget: usize,
@@ -6060,6 +6360,12 @@ fn r2_run_room_a_scenario(
     let b_rel_rx = Arc::new(Mutex::new(b_rel_rx));
     let b_barrier_failed = Arc::new(AtomicBool::new(false));
     let b_autosave_fails = Arc::new(AtomicUsize::new(0));
+    let b_first_fail_meta = Arc::new(Mutex::new(None::<(bool, Option<u64>)>));
+    let (b_t10_hit_tx, b_t10_hit_rx) = mpsc::channel::<()>();
+    let (b_t10_rel_tx, b_t10_rel_rx) = mpsc::channel::<()>();
+    let b_t10_rel_rx = Arc::new(Mutex::new(b_t10_rel_rx));
+    let (b_t11_hit_tx, b_t11_hit_rx) = mpsc::channel::<()>();
+    let (b_t12_hit_tx, b_t12_hit_rx) = mpsc::channel::<()>();
     let mut b_created = None;
 
     if let Some(var) = with_sibling {
@@ -6081,25 +6387,52 @@ fn r2_run_room_a_scenario(
             _ => None,
         };
         let b_hooks = RoomTestHooks {
-            before_tick: (var == "saturated_queue_b").then(|| {
-                let tx = b_at_tx.clone();
-                let rx = Arc::clone(&b_rel_rx);
-                let failed = Arc::clone(&b_barrier_failed);
-                let once = Arc::new(AtomicBool::new(false));
-                Arc::new(move |_rid: u64, tick: u64| {
-                    if tick == 0 && !once.swap(true, Ordering::AcqRel) {
-                        let _ = tx.send(());
-                        if rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).is_err() {
-                            failed.store(true, Ordering::Release);
+            before_tick: match var {
+                "saturated_queue_b" => Some({
+                    let tx = b_at_tx.clone();
+                    let rx = Arc::clone(&b_rel_rx);
+                    let failed = Arc::clone(&b_barrier_failed);
+                    let once = Arc::new(AtomicBool::new(false));
+                    Arc::new(move |_rid: u64, tick: u64| {
+                        if tick == 0 && !once.swap(true, Ordering::AcqRel) {
+                            let _ = tx.send(());
+                            if rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).is_err() {
+                                failed.store(true, Ordering::Release);
+                            }
                         }
-                    }
-                }) as loci2d::room::manager::RoomBeforeTickCallback
-            }),
+                    }) as loci2d::room::manager::RoomBeforeTickCallback
+                }),
+                "autosave_fail_b" => Some({
+                    let t10_tx = b_t10_hit_tx.clone();
+                    let t10_rx = Arc::clone(&b_t10_rel_rx);
+                    let t11_tx = b_t11_hit_tx.clone();
+                    let t12_tx = b_t12_hit_tx.clone();
+                    let failed = Arc::clone(&b_barrier_failed);
+                    Arc::new(move |_rid: u64, tick: u64| {
+                        if tick == 10 {
+                            let _ = t10_tx.send(());
+                            if t10_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).is_err() {
+                                failed.store(true, Ordering::Release);
+                            }
+                        } else if tick == 11 {
+                            let _ = t11_tx.send(());
+                        } else if tick == 12 {
+                            let _ = t12_tx.send(());
+                        }
+                    }) as loci2d::room::manager::RoomBeforeTickCallback
+                }),
+                _ => None,
+            },
             replay_fault_hook: (var == "autosave_fail_b").then(|| {
                 let ctr = Arc::clone(&b_autosave_fails);
-                Arc::new(move |is_final: bool, _tick: Option<u64>| {
+                let meta = Arc::clone(&b_first_fail_meta);
+                Arc::new(move |is_final: bool, tick: Option<u64>| {
                     if !is_final {
                         ctr.fetch_add(1, Ordering::AcqRel);
+                        let mut g = meta.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some((is_final, tick));
+                        }
                         Err(ReplayRecordError::Io(io::Error::other("b autosave fail")))
                     } else {
                         Ok(())
@@ -6206,7 +6539,30 @@ fn r2_run_room_a_scenario(
     go_tx.send(()).unwrap();
 
     // Tick 1: Boundary tick crossing timeout=5.000s during drain!
+    // R3-04: For autosave_fail_b, synchronize B's first periodic autosave failure (tick 10)
+    // BETWEEN A's tick 0 and tick 1, and wait for B to publish capture_failed before releasing A!
     assert_eq!(r2_wait_recv(&at_rx, &format!("{scenario}:tick1")), 1);
+    if with_sibling == Some("autosave_fail_b") {
+        assert_eq!(hashes.lock().unwrap().len(), 1, "[{scenario}] A must have completed only tick 0 before B fails");
+        assert_eq!(b_autosave_fails.load(Ordering::Acquire), 0, "[{scenario}] B must not have failed yet");
+        r2_wait_recv(&b_t10_hit_rx, &format!("{scenario}:B_paused_before_tick10"));
+        b_t10_rel_tx.send(()).unwrap();
+        r2_wait_recv(&b_t11_hit_rx, &format!("{scenario}:B_completed_tick10_autosave_fail"));
+        assert!(b_autosave_fails.load(Ordering::Acquire) >= 1, "[{scenario}] expected B autosave failure hook call");
+        assert_eq!(
+            *b_first_fail_meta.lock().unwrap(),
+            Some((false, Some(10))),
+            "[{scenario}] expected first B failure at (is_final=false, tick=Some(10))"
+        );
+        let dl_cf = Instant::now() + Duration::from_secs(2);
+        while !mgr.room_summary(2).is_some_and(|s| s.metrics.capture_failed) && Instant::now() < dl_cf {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            mgr.room_summary(2).unwrap().metrics.capture_failed,
+            "[{scenario}] B capture_failed must be published before A runs tick 1"
+        );
+    }
     let resp0 = wait_for_response(&alice_sock, Duration::from_secs(2))
         .unwrap_or_else(|| panic!("[{scenario}] missing joined response"));
     let (alice_token, epoch_1) = match resp0.payload.unwrap() {
@@ -6391,14 +6747,8 @@ fn r2_run_room_a_scenario(
                 r2_probe_saturated_b(&mgr, server_addr, 9003, &format!("{scenario}:obs3_after_tick4"));
             }
             "autosave_fail_b" => {
-                while Instant::now() < dl {
-                    if b_autosave_fails.load(Ordering::Acquire) >= 1
-                        && mgr.room_summary(2).is_some_and(|s| s.metrics.capture_failed)
-                    {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
+                // R3-04: Confirm B progressed past tick 11 (before_tick(12)) AFTER failing tick 10!
+                r2_wait_recv(&b_t12_hit_rx, &format!("{scenario}:B_progressed_past_tick11"));
                 assert!(b_autosave_fails.load(Ordering::Acquire) >= 1);
                 assert!(mgr.room_summary(2).unwrap().metrics.capture_failed);
             }
@@ -6515,6 +6865,16 @@ fn test_r2_05_full_42_run_fifo_boundary_four_way_parity() {
         for case in cases {
             let iso = r2_run_room_a_scenario(dir.path(), budget, case, None);
             let (iso_rep, iso_stops, iso_cps) = r2_replay_and_inspect(&iso.replay_path, 60, iso.final_tick);
+            let iso_decoded = ReplayFile::decode(&std::fs::read(&iso.replay_path).unwrap()[..]).unwrap();
+            let iso_hdr = iso_decoded.header.as_ref().unwrap();
+            let iso_exp = R305HeaderExpect {
+                instance_id: 1,
+                tick_rate: 60,
+                random_seed: 42,
+                map_name: &iso_hdr.map_name,
+                script_hash: &iso_hdr.script_hash,
+                script_payload: &iso_hdr.script_payload,
+            };
             assert_eq!(
                 iso.hashes, iso_rep,
                 "N={budget} case={} isolated live vs replay mismatch",
@@ -6525,7 +6885,12 @@ fn test_r2_05_full_42_run_fifo_boundary_four_way_parity() {
             for var in variations {
                 let acc = r2_run_room_a_scenario(dir.path(), budget, case, Some(var));
                 let (acc_rep, acc_stops, acc_cps) = r2_replay_and_inspect(&acc.replay_path, 60, acc.final_tick);
+                let acc_decoded = ReplayFile::decode(&std::fs::read(&acc.replay_path).unwrap()[..]).unwrap();
+                let ctx = format!("N={budget}/{}/{var}", case.label());
+                compare_decoded_replays_canonical(&ctx, &iso_decoded, &acc_decoded, &iso_exp, &iso_exp)
+                    .unwrap_or_else(|e| panic!("R3-05 canonical replay mismatch: {e}"));
                 assert_eq!(iso.hashes.len(), acc.hashes.len());
+                assert_eq!(iso.hashes.len(), acc_rep.len());
                 for (t, ((iso_h, acc_h), acc_r)) in iso
                     .hashes
                     .iter()
