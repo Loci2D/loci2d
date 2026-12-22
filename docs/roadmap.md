@@ -108,14 +108,14 @@ This document outlines the development phases, goals, and technical milestones f
 ---
 
 ### Phase 7: Multi-Instance & Room Management
-> **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(10–14 day Multi-Room MVP + WAN playtest readiness plan; [ADR-0022](adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md))*
+> **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(10–14 day Multi-Room MVP + WAN playtest readiness plan)* · [ADR-0022](adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md) · [ADR-0023](adr/en/0023-shared-port-demux-bounded-queues-and-room-manager.md) · [RoomManager implementation plan](roadmap-specs/phase7-step2-room-manager-plan.md)
 
 * [ ] **Dynamic Room Lifecycle**:
   - Allocate, configure (map, scripts, tick rate, max players), and teardown game rooms dynamically.
 * [ ] **Packet Demultiplexing & Room Routing**:
-  - Route incoming client UDP packets to target instances via Room ID headers or port allocation.
+  - Route UDP packets received on a shared port to the target room by room ID.
 * [ ] **Concurrent Room Execution**:
-  - Execute multiple room loops in parallel across a threadpool / async worker tasks with memory isolation.
+  - Run room simulations concurrently with isolated state and bounded input queues per room.
 * [ ] **Per-Room Replay Logging**:
   - Isolate `.loci` match replay recordings per room instance.
 * [ ] **Server Room Administration & Metrics**:

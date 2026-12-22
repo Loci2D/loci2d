@@ -108,14 +108,14 @@ Este documento descreve as fases de desenvolvimento, metas e marcos técnicos pa
 ---
 
 ### Fase 7: Gerenciador de Múltiplas Instâncias e Salas
-> **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(plano de 10–14 dias para MVP multi-salas + prontidão para playtest WAN; [ADR-0022](adr/pt/0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md))*
+> **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(plano de 10–14 dias para MVP multi-salas + prontidão para playtest WAN)* · [ADR-0022](adr/pt/0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md) · [ADR-0023](adr/pt/0023-demultiplexacao-porta-compartilhada-filas-limitadas-e-room-manager.md) · [Plano de implementação do RoomManager](roadmap-specs/phase7-step2-room-manager-plan.md)
 
 * [ ] **Ciclo de Vida Dinâmico de Salas**:
   - Alocar, configurar (mapa, scripts, tick rate, limite de jogadores) e destruir salas de jogo dinamicamente.
 * [ ] **Demultiplexação de Pacotes & Roteamento de Salas**:
-  - Encaminhar pacotes UDP dos clientes para as instâncias corretas via cabeçalho de ID de Sala ou alocação de portas.
+  - Encaminhar os pacotes UDP recebidos em uma porta compartilhada para a sala de destino pelo ID da sala.
 * [ ] **Execução Concorrente de Salas**:
-  - Executar múltiplos loops de salas em paralelo através de um threadpool / workers assíncronos com isolamento de memória.
+  - Executar as simulações das salas em paralelo, com estado isolado e uma fila de entrada limitada por sala.
 * [ ] **Gravação de Replays por Sala**:
   - Isolar gravações de replay de partidas `.loci` por instância de sala.
 * [ ] **Administração & Métricas de Salas do Servidor**:
