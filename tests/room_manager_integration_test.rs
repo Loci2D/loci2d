@@ -4934,3 +4934,227 @@ fn test_r05_r02_r09_lifecycle_and_cli_edge_cases() {
     mgr_sc.finish_shutdown();
     assert!(mgr_sc.list_rooms().is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn test_r2_01_create_and_destroy_saturated_queue_shutdown_priority() {
+    use loci2d::room::console::{ConsolePipeline, DEFAULT_ADMIN_QUEUE_CAPACITY};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Subprocess repro: create-room blocked reading a FIFO script, 32 queued `rooms`, 1 overflow
+    //    carrying a synthetic secret, then `stop`. Creation must be cancelled with NO replay/outcome.
+    let fifo = dir.path().join("blocked_r2_01.lua");
+    let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(st.success());
+    let replays_dir = dir.path().join("replays_r2_01");
+    std::fs::create_dir_all(&replays_dir).unwrap();
+    let log_file = dir.path().join("server_r2_01.log");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_loci2d"))
+        .args([
+            "--multi-room",
+            "--no-default-room",
+            "--replays-dir",
+            replays_dir.to_str().unwrap(),
+            "--log-file",
+            log_file.to_str().unwrap(),
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdin = child.stdin.as_mut().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let out_acc = Arc::new(Mutex::new(String::new()));
+    let oa = Arc::clone(&out_acc);
+    let out_th = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("Started with 0 rooms") {
+                let _ = ready_tx.send(());
+            }
+            oa.lock().unwrap().push_str(&format!("{line}\n"));
+        }
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Send create-room blocked on FIFO first so the executor is genuinely blocked in InitAck.
+    writeln!(
+        stdin,
+        "create-room --map blocked_r2 --script-path {}",
+        fifo.display()
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(80));
+
+    // Now fill all 32 queued commands, 1 overflow with secret, then `stop`.
+    for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
+        writeln!(stdin, "rooms").unwrap();
+    }
+    writeln!(stdin, "create-room --access-token SYN_R201_FIFO_SECRET").unwrap();
+    writeln!(stdin, "stop").unwrap();
+    stdin.flush().unwrap();
+
+    // Give the reader/manager time to process `stop` while FIFO is still blocked.
+    thread::sleep(Duration::from_millis(120));
+    // Unblock FIFO in a background thread in case the worker already rolled back before opening.
+    let fifo_w = fifo.clone();
+    thread::spawn(move || {
+        let _ = std::fs::write(&fifo_w, "function on_init() end\n");
+    });
+
+    let status = child.wait().unwrap();
+    out_th.join().unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let out_txt = out_acc.lock().unwrap().clone();
+    let log_txt = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        out_txt.contains("command rejected") || out_txt.contains("commands rejected"),
+        "expected overflow notice in stdout: {out_txt}"
+    );
+    assert!(!out_txt.contains("SYN_R201_FIFO_SECRET"));
+    assert!(!log_txt.contains("SYN_R201_FIFO_SECRET"));
+    assert!(
+        !log_txt.contains("[RoomOutcome]"),
+        "cancelled unpublished room must NOT emit RoomOutcome: {log_txt}"
+    );
+    let residual_replays: Vec<_> = std::fs::read_dir(&replays_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        residual_replays.is_empty(),
+        "cancelled unpublished room must leave zero replay files: {residual_replays:?}"
+    );
+
+    // 2. destroy-room A blocked in final flush with saturated queue + overflow + stop while B runs.
+    struct ChanReader {
+        rx: mpsc::Receiver<String>,
+        pending: Vec<u8>,
+        pos: usize,
+    }
+    impl std::io::Read for ChanReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            while self.pos >= self.pending.len() {
+                match self.rx.recv() {
+                    Ok(s) => {
+                        self.pending = s.into_bytes();
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = out.len().min(self.pending.len() - self.pos);
+            out[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = Arc::new(
+        RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (flush_hit_tx, flush_hit_rx) = mpsc::channel();
+    let (flush_rel_tx, flush_rel_rx) = mpsc::channel();
+    let flush_rel_rx = Arc::new(Mutex::new(flush_rel_rx));
+    let _ra = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: "a_blocked".into(),
+            set_default: true,
+            test_hooks: Some(RoomTestHooks {
+                before_final_flush: Some(Arc::new(move |_, _| {
+                    let _ = flush_hit_tx.send(());
+                    let _ = flush_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let _rb = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            map_name: "b_sibling".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let (in_tx, in_rx) = mpsc::channel();
+    let flag = Arc::new(AtomicBool::new(false));
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    #[derive(Clone)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let pipeline = ConsolePipeline::spawn(
+        Arc::clone(&mgr),
+        Arc::clone(&flag),
+        BufReader::new(ChanReader {
+            rx: in_rx,
+            pending: Vec::new(),
+            pos: 0,
+        }),
+        SharedBuf(Arc::clone(&out_buf)),
+        || false,
+        DEFAULT_ADMIN_QUEUE_CAPACITY,
+    );
+    pipeline.mark_ready();
+
+    in_tx.send("destroy-room 1\n".to_string()).unwrap();
+    flush_hit_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
+        in_tx.send("rooms\n".to_string()).unwrap();
+    }
+    in_tx
+        .send("create-room --access-token SYN_R201_DESTROY_SECRET\n".to_string())
+        .unwrap();
+    in_tx.send("stop\n".to_string()).unwrap();
+
+    // BEFORE releasing A: routes & alias withdrawn and B signaled to stop!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!mgr.is_shutdown_requested() || mgr.is_routed(1) || mgr.is_routed(2))
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(mgr.is_shutdown_requested());
+    assert!(!mgr.is_routed(1));
+    assert!(!mgr.is_routed(2));
+    assert_eq!(mgr.default_room_id(), None);
+
+    // Release A and verify exactly one outcome per published room.
+    flush_rel_tx.send(()).unwrap();
+    pipeline.finish_executor();
+    mgr.finish_shutdown();
+
+    let hist = mgr.finished_history();
+    assert_eq!(hist.iter().filter(|o| o.room_id == 1).count(), 1);
+    assert_eq!(hist.iter().filter(|o| o.room_id == 2).count(), 1);
+    let txt = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+    assert!(txt.contains("1 command rejected"), "got: {txt}");
+    assert!(!txt.contains("SYN_R201_DESTROY_SECRET"));
+}

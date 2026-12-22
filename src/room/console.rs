@@ -29,10 +29,16 @@ struct AdminQueueInner {
     ready: bool,
     eof: bool,
     closed: bool,
+    pending_rejections: u64,
 }
 
-/// Bounded FIFO queue decoupling the `stdin` reader from serial command execution (R-02).
-/// Shutdown commands (`stop`/`quit`/`exit`/`q`) bypass this queue completely.
+enum AdminPop {
+    Command { line: String, rejected_before: u64 },
+    DrainAndExit { rejected_remaining: u64 },
+}
+
+/// Bounded FIFO queue decoupling the `stdin` reader from serial command execution (R-02 / R2-01).
+/// Shutdown commands (`stop`/`quit`/`exit`/`q`) bypass this queue completely and never touch I/O.
 pub struct AdminCommandQueue {
     inner: Mutex<AdminQueueInner>,
     cv: Condvar,
@@ -48,6 +54,7 @@ impl AdminCommandQueue {
                 ready: false,
                 eof: false,
                 closed: false,
+                pending_rejections: 0,
             }),
             cv: Condvar::new(),
         }
@@ -59,6 +66,7 @@ impl AdminCommandQueue {
             return Err(AdminEnqueueError::Closed);
         }
         if guard.items.len() >= guard.capacity {
+            guard.pending_rejections = guard.pending_rejections.saturating_add(1);
             return Err(AdminEnqueueError::Full);
         }
         guard.items.push_back(line);
@@ -84,18 +92,39 @@ impl AdminCommandQueue {
         self.cv.notify_all();
     }
 
-    fn pop_next(&self) -> Option<String> {
+    #[cfg(test)]
+    pub(crate) fn pending_rejections(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_rejections
+    }
+
+    fn pop_next(&self) -> AdminPop {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if guard.closed {
-                return None;
+                let rejected_remaining = std::mem::take(&mut guard.pending_rejections);
+                return AdminPop::DrainAndExit { rejected_remaining };
             }
             if guard.ready {
-                if let Some(cmd) = guard.items.pop_front() {
-                    return Some(cmd);
+                if let Some(line) = guard.items.pop_front() {
+                    let rejected_before = std::mem::take(&mut guard.pending_rejections);
+                    return AdminPop::Command {
+                        line,
+                        rejected_before,
+                    };
+                }
+                if guard.pending_rejections > 0 {
+                    let rejected_remaining = std::mem::take(&mut guard.pending_rejections);
+                    return AdminPop::Command {
+                        line: String::new(),
+                        rejected_before: rejected_remaining,
+                    };
                 }
                 if guard.eof {
-                    return None;
+                    let rejected_remaining = std::mem::take(&mut guard.pending_rejections);
+                    return AdminPop::DrainAndExit { rejected_remaining };
                 }
             }
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -103,12 +132,38 @@ impl AdminCommandQueue {
     }
 }
 
-/// Decoupled operator console pipeline: one reader thread + one serial executor thread (R-02).
+fn emit_queue_overflow_notice(out: &mut dyn Write, count: u64) {
+    if count == 0 {
+        return;
+    }
+    let noun = if count == 1 { "command" } else { "commands" };
+    let _ = writeln!(
+        out,
+        "[Error] Operator command queue is full; {count} {noun} rejected."
+    );
+    let _ = out.flush();
+}
+
+/// Requests shutdown immediately without performing any output, logging, queue wait, or join
+/// (R2-01 Option B). Safe to call concurrently from the console reader, executor, and `SIGINT`.
+pub fn trigger_immediate_shutdown(
+    shutdown_flag: &AtomicBool,
+    queue: &AdminCommandQueue,
+    manager: &RoomManager,
+) {
+    shutdown_flag.store(true, Ordering::Release);
+    queue.close();
+    manager.request_shutdown();
+}
+
+/// Decoupled operator console pipeline: one reader thread + one serial executor thread (R-02 / R2-01).
 ///
-/// - Shutdown commands (`stop`, `quit`, `exit`, `q`) call `manager.request_shutdown()` directly
+/// - The serial executor thread is the SOLE owner of `writer`.
+/// - The reader thread NEVER writes, flushes, logs, or waits for the executor.
+/// - Shutdown commands (`stop`, `quit`, `exit`, `q`) call `trigger_immediate_shutdown()` directly
 ///   from the reader thread, bypassing both the admin command queue and UDP data queues.
-/// - Regular commands are buffered in a bounded [`AdminCommandQueue`] and never spawn a thread
-///   per command. On overflow, a safe error is emitted without echoing the command line or tokens.
+/// - On queue overflow, a saturating counter records rejected commands without retaining raw lines
+///   or credentials; the executor emits an aggregated notice when next able and once on close.
 /// - `finish_executor()` closes the queue and joins ONLY the executor thread so a blocked `stdin`
 ///   reader can never delay shutdown completion.
 pub struct ConsolePipeline {
@@ -131,14 +186,13 @@ impl ConsolePipeline {
         T: Fn() -> bool + Send + Sync + 'static,
     {
         let queue = Arc::new(AdminCommandQueue::new(queue_capacity));
-        let shared_out = Arc::new(Mutex::new(Box::new(writer) as Box<dyn Write + Send>));
 
         // Reader thread: handles stop aliases immediately; enqueues regular commands non-blockingly.
+        // Strictly isolated from output writer and logger (R2-01).
         {
             let mgr_r = Arc::clone(&manager);
             let flag_r = Arc::clone(&shutdown_flag);
             let q_r = Arc::clone(&queue);
-            let out_r = Arc::clone(&shared_out);
             thread::Builder::new()
                 .name("loci-console-reader".to_string())
                 .spawn(move || {
@@ -167,26 +221,11 @@ impl ConsolePipeline {
                                     .map(str::to_ascii_lowercase)
                                     .unwrap_or_default();
                                 if matches!(cmd.as_str(), "stop" | "quit" | "exit" | "q") {
-                                    crate::log_info!(
-                                        "Server",
-                                        "Shutdown command received; stopping gracefully..."
-                                    );
-                                    flag_r.store(true, Ordering::Release);
-                                    q_r.close();
-                                    mgr_r.request_shutdown();
+                                    trigger_immediate_shutdown(&flag_r, &q_r, &mgr_r);
                                     break;
                                 }
                                 match q_r.try_push(line.clone()) {
-                                    Ok(()) => {}
-                                    Err(AdminEnqueueError::Full) => {
-                                        let mut out =
-                                            out_r.lock().unwrap_or_else(|e| e.into_inner());
-                                        let _ = writeln!(
-                                            out,
-                                            "[Error] Operator command queue is full; command rejected."
-                                        );
-                                        let _ = out.flush();
-                                    }
+                                    Ok(()) | Err(AdminEnqueueError::Full) => {}
                                     Err(AdminEnqueueError::Closed) => break,
                                 }
                             }
@@ -196,28 +235,47 @@ impl ConsolePipeline {
                 .expect("spawn console reader thread");
         }
 
-        // Single serial executor thread: runs queued commands only after server startup is ready.
+        // Single serial executor thread: SOLE owner of `writer`.
         let executor_handle = {
             let mgr_e = Arc::clone(&manager);
             let flag_e = Arc::clone(&shutdown_flag);
             let q_e = Arc::clone(&queue);
-            let out_e = Arc::clone(&shared_out);
             thread::Builder::new()
                 .name("loci-console-exec".to_string())
                 .spawn(move || {
-                    while let Some(line) = q_e.pop_next() {
-                        if flag_e.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let mut out = out_e.lock().unwrap_or_else(|e| e.into_inner());
-                        let action =
-                            execute_console_line(&mgr_e, &line, stdout_is_tty(), &mut *out);
-                        drop(out);
-                        if action == ConsoleAction::Shutdown {
-                            flag_e.store(true, Ordering::Release);
-                            q_e.close();
-                            mgr_e.request_shutdown();
-                            break;
+                    let mut writer = writer;
+                    loop {
+                        match q_e.pop_next() {
+                            AdminPop::Command {
+                                line,
+                                rejected_before,
+                            } => {
+                                if rejected_before > 0 {
+                                    emit_queue_overflow_notice(&mut writer, rejected_before);
+                                }
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                if flag_e.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let action = execute_console_line(
+                                    &mgr_e,
+                                    &line,
+                                    stdout_is_tty(),
+                                    &mut writer,
+                                );
+                                if action == ConsoleAction::Shutdown {
+                                    trigger_immediate_shutdown(&flag_e, &q_e, &mgr_e);
+                                    break;
+                                }
+                            }
+                            AdminPop::DrainAndExit { rejected_remaining } => {
+                                if rejected_remaining > 0 {
+                                    emit_queue_overflow_notice(&mut writer, rejected_remaining);
+                                }
+                                break;
+                            }
                         }
                     }
                 })
@@ -236,6 +294,11 @@ impl ConsolePipeline {
 
     pub fn close(&self) {
         self.queue.close();
+    }
+
+    /// Returns a handle to the bounded queue for lock-free/non-logging shutdown signalling.
+    pub fn queue(&self) -> Arc<AdminCommandQueue> {
+        Arc::clone(&self.queue)
     }
 
     /// Closes the admin queue and joins only the serial executor thread (never the stdin reader).
@@ -902,5 +965,191 @@ mod tests {
         }
 
         let _ = (mgr, flag, shared_buf);
+    }
+
+    #[test]
+    fn test_r2_01_blocked_writer_and_rejection_bursts_do_not_block_shutdown() {
+        use std::sync::mpsc;
+
+        struct BlockingWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+            first_write_hit: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            release_rx: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+        }
+        impl Write for BlockingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.first_write_hit.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Dynamic line reader driven by channel so we can sequence exact events.
+        struct ChanReader {
+            rx: mpsc::Receiver<String>,
+            pending: Vec<u8>,
+            pos: usize,
+        }
+        impl std::io::Read for ChanReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                while self.pos >= self.pending.len() {
+                    match self.rx.recv() {
+                        Ok(s) => {
+                            self.pending = s.into_bytes();
+                            self.pos = 0;
+                        }
+                        Err(_) => return Ok(0),
+                    }
+                }
+                let n = out.len().min(self.pending.len() - self.pos);
+                out[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        for alias in ["stop", "quit", "exit", "q"] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let mgr = Arc::new(
+                RoomManager::start(
+                    sock,
+                    RoomManagerConfig {
+                        multi_room: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let (hit_tx, hit_rx) = mpsc::channel();
+            let (rel_tx, rel_rx) = mpsc::channel();
+            let (in_tx, in_rx) = mpsc::channel();
+
+            let pipeline = ConsolePipeline::spawn(
+                Arc::clone(&mgr),
+                Arc::clone(&flag),
+                std::io::BufReader::new(ChanReader {
+                    rx: in_rx,
+                    pending: Vec::new(),
+                    pos: 0,
+                }),
+                BlockingWriter {
+                    buf: Arc::clone(&out_buf),
+                    first_write_hit: Arc::new(Mutex::new(Some(hit_tx))),
+                    release_rx: Arc::new(Mutex::new(Some(rel_rx))),
+                },
+                || false,
+                DEFAULT_ADMIN_QUEUE_CAPACITY,
+            );
+            pipeline.mark_ready();
+
+            // First command blocks the executor INSIDE writer.write().
+            in_tx.send("rooms\n".to_string()).unwrap();
+            hit_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+
+            // Fill all 32 slots + overflow 5 commands containing synthetic credentials.
+            for idx in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
+                in_tx.send(format!("rooms #admitted_{idx}\n")).unwrap();
+            }
+            for idx in 0..5 {
+                in_tx
+                    .send(format!(
+                        "create-room --access-token SYN_R2_01_SECRET_{idx}\n"
+                    ))
+                    .unwrap();
+            }
+            // Send stop alias while writer is STILL blocked and queue is saturated.
+            in_tx.send(format!("{alias}\n")).unwrap();
+
+            // Assert shutdown was requested BEFORE releasing the blocked writer!
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !mgr.is_shutdown_requested() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(
+                mgr.is_shutdown_requested(),
+                "alias '{alias}': shutdown must be requested while writer is still blocked"
+            );
+            assert!(flag.load(Ordering::Acquire));
+
+            // Release writer now and finish cleanly.
+            rel_tx.send(()).unwrap();
+            pipeline.finish_executor();
+            mgr.finish_shutdown();
+
+            let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+            assert!(
+                text.contains("5 commands rejected"),
+                "alias '{alias}': expected '5 commands rejected' in: {text}"
+            );
+            assert!(!text.contains("SYN_R2_01_SECRET_"));
+            assert!(mgr.list_rooms().is_empty());
+        }
+
+        // Verify exact FIFO ordering with interleaved rejections and clean drain on EOF.
+        let flag = Arc::new(AtomicBool::new(false));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mgr = Arc::new(
+            RoomManager::start(
+                sock,
+                RoomManagerConfig {
+                    multi_room: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (in_tx, in_rx) = mpsc::channel();
+        let (hit_tx, hit_rx) = mpsc::channel();
+        let (rel_tx, rel_rx) = mpsc::channel();
+        let pipeline = ConsolePipeline::spawn(
+            Arc::clone(&mgr),
+            Arc::clone(&flag),
+            std::io::BufReader::new(ChanReader {
+                rx: in_rx,
+                pending: Vec::new(),
+                pos: 0,
+            }),
+            BlockingWriter {
+                buf: Arc::clone(&out_buf),
+                first_write_hit: Arc::new(Mutex::new(Some(hit_tx))),
+                release_rx: Arc::new(Mutex::new(Some(rel_rx))),
+            },
+            || false,
+            2,
+        );
+        pipeline.mark_ready();
+        in_tx.send("help\n".to_string()).unwrap();
+        hit_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        in_tx.send("rooms\n".to_string()).unwrap();
+        in_tx.send("metrics\n".to_string()).unwrap();
+        in_tx
+            .send("destroy-room SYN_OVERFLOW_1\n".to_string())
+            .unwrap();
+        in_tx
+            .send("destroy-room SYN_OVERFLOW_2\n".to_string())
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while pipeline.queue().pending_rejections() < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(pipeline.queue().pending_rejections(), 2);
+        drop(in_tx); // EOF without shutdown
+        rel_tx.send(()).unwrap();
+        pipeline.finish_executor();
+        mgr.finish_shutdown();
+        let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("2 commands rejected"), "got: {text}");
+        assert!(!text.contains("SYN_OVERFLOW_"));
     }
 }

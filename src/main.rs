@@ -958,21 +958,16 @@ fn main() {
         DEFAULT_ADMIN_QUEUE_CAPACITY,
     ));
 
-    // R-02: Install and verify SIGINT handler BEFORE creating the initial room.
+    // R-02 / R2-01: Install and verify SIGINT handler BEFORE creating the initial room.
+    // The handler never logs, writes, flushes, or waits for output/queues/joins.
     {
         let flag = Arc::clone(&shutdown_flag);
         let mgr = Arc::clone(&manager);
-        let con = Arc::clone(&console);
+        let q = console.queue();
         if let Err(e) = install_sigint_handler_with(
             |handler| ctrlc::set_handler(handler).map_err(|err| err.to_string()),
             move || {
-                log_info!(
-                    "Server",
-                    "Shutdown signal received (Ctrl+C); stopping gracefully..."
-                );
-                flag.store(true, Ordering::Release);
-                con.close();
-                mgr.request_shutdown();
+                loci2d::room::console::trigger_immediate_shutdown(&flag, &q, &mgr);
             },
         ) {
             eprintln!("Error: Failed to install SIGINT handler: {e}");
