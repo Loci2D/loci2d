@@ -1,13 +1,255 @@
 use crate::room::manager::{RoomCreateSpec, RoomManager};
 use crate::room::outcome::RoomOutcome;
-use std::io::Write;
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+/// Bounded capacity of the serial operator console command queue (R-02 Option B).
+pub const DEFAULT_ADMIN_QUEUE_CAPACITY: usize = 32;
 
 /// Action requested after executing one operator `stdin` console line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleAction {
     Continue,
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminEnqueueError {
+    Full,
+    Closed,
+}
+
+struct AdminQueueInner {
+    items: VecDeque<String>,
+    capacity: usize,
+    ready: bool,
+    eof: bool,
+    closed: bool,
+}
+
+/// Bounded FIFO queue decoupling the `stdin` reader from serial command execution (R-02).
+/// Shutdown commands (`stop`/`quit`/`exit`/`q`) bypass this queue completely.
+pub struct AdminCommandQueue {
+    inner: Mutex<AdminQueueInner>,
+    cv: Condvar,
+}
+
+impl AdminCommandQueue {
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity >= 1, "admin queue capacity must be at least 1");
+        Self {
+            inner: Mutex::new(AdminQueueInner {
+                items: VecDeque::with_capacity(capacity.min(64)),
+                capacity,
+                ready: false,
+                eof: false,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn try_push(&self, line: String) -> Result<(), AdminEnqueueError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(AdminEnqueueError::Closed);
+        }
+        if guard.items.len() >= guard.capacity {
+            return Err(AdminEnqueueError::Full);
+        }
+        guard.items.push_back(line);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    pub fn mark_ready(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ready = true;
+        self.cv.notify_all();
+    }
+
+    pub fn mark_eof(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.eof = true;
+        self.cv.notify_all();
+    }
+
+    pub fn close(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn pop_next(&self) -> Option<String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.closed {
+                return None;
+            }
+            if guard.ready {
+                if let Some(cmd) = guard.items.pop_front() {
+                    return Some(cmd);
+                }
+                if guard.eof {
+                    return None;
+                }
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Decoupled operator console pipeline: one reader thread + one serial executor thread (R-02).
+///
+/// - Shutdown commands (`stop`, `quit`, `exit`, `q`) call `manager.request_shutdown()` directly
+///   from the reader thread, bypassing both the admin command queue and UDP data queues.
+/// - Regular commands are buffered in a bounded [`AdminCommandQueue`] and never spawn a thread
+///   per command. On overflow, a safe error is emitted without echoing the command line or tokens.
+/// - `finish_executor()` closes the queue and joins ONLY the executor thread so a blocked `stdin`
+///   reader can never delay shutdown completion.
+pub struct ConsolePipeline {
+    queue: Arc<AdminCommandQueue>,
+    executor_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ConsolePipeline {
+    pub fn spawn<R, W, T>(
+        manager: Arc<RoomManager>,
+        shutdown_flag: Arc<AtomicBool>,
+        reader: R,
+        writer: W,
+        stdout_is_tty: T,
+        queue_capacity: usize,
+    ) -> Self
+    where
+        R: BufRead + Send + 'static,
+        W: Write + Send + 'static,
+        T: Fn() -> bool + Send + Sync + 'static,
+    {
+        let queue = Arc::new(AdminCommandQueue::new(queue_capacity));
+        let shared_out = Arc::new(Mutex::new(Box::new(writer) as Box<dyn Write + Send>));
+
+        // Reader thread: handles stop aliases immediately; enqueues regular commands non-blockingly.
+        {
+            let mgr_r = Arc::clone(&manager);
+            let flag_r = Arc::clone(&shutdown_flag);
+            let q_r = Arc::clone(&queue);
+            let out_r = Arc::clone(&shared_out);
+            thread::Builder::new()
+                .name("loci-console-reader".to_string())
+                .spawn(move || {
+                    let mut reader = reader;
+                    let mut line = String::new();
+                    loop {
+                        if flag_r.load(Ordering::Acquire) {
+                            q_r.close();
+                            break;
+                        }
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => {
+                                // EOF or closed stdin (background mode): stop reading without shutting down.
+                                q_r.mark_eof();
+                                break;
+                            }
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let cmd = trimmed
+                                    .split_whitespace()
+                                    .next()
+                                    .map(str::to_ascii_lowercase)
+                                    .unwrap_or_default();
+                                if matches!(cmd.as_str(), "stop" | "quit" | "exit" | "q") {
+                                    crate::log_info!(
+                                        "Server",
+                                        "Shutdown command received; stopping gracefully..."
+                                    );
+                                    flag_r.store(true, Ordering::Release);
+                                    q_r.close();
+                                    mgr_r.request_shutdown();
+                                    break;
+                                }
+                                match q_r.try_push(line.clone()) {
+                                    Ok(()) => {}
+                                    Err(AdminEnqueueError::Full) => {
+                                        let mut out =
+                                            out_r.lock().unwrap_or_else(|e| e.into_inner());
+                                        let _ = writeln!(
+                                            out,
+                                            "[Error] Operator command queue is full; command rejected."
+                                        );
+                                        let _ = out.flush();
+                                    }
+                                    Err(AdminEnqueueError::Closed) => break,
+                                }
+                            }
+                        }
+                    }
+                })
+                .expect("spawn console reader thread");
+        }
+
+        // Single serial executor thread: runs queued commands only after server startup is ready.
+        let executor_handle = {
+            let mgr_e = Arc::clone(&manager);
+            let flag_e = Arc::clone(&shutdown_flag);
+            let q_e = Arc::clone(&queue);
+            let out_e = Arc::clone(&shared_out);
+            thread::Builder::new()
+                .name("loci-console-exec".to_string())
+                .spawn(move || {
+                    while let Some(line) = q_e.pop_next() {
+                        if flag_e.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut out = out_e.lock().unwrap_or_else(|e| e.into_inner());
+                        let action =
+                            execute_console_line(&mgr_e, &line, stdout_is_tty(), &mut *out);
+                        drop(out);
+                        if action == ConsoleAction::Shutdown {
+                            flag_e.store(true, Ordering::Release);
+                            q_e.close();
+                            mgr_e.request_shutdown();
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn console executor thread")
+        };
+
+        Self {
+            queue,
+            executor_handle: Mutex::new(Some(executor_handle)),
+        }
+    }
+
+    pub fn mark_ready(&self) {
+        self.queue.mark_ready();
+    }
+
+    pub fn close(&self) {
+        self.queue.close();
+    }
+
+    /// Closes the admin queue and joins only the serial executor thread (never the stdin reader).
+    pub fn finish_executor(&self) {
+        self.queue.close();
+        if let Some(handle) = self
+            .executor_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn format_opt_u64(val: Option<u64>) -> String {
@@ -420,5 +662,80 @@ mod tests {
         assert_eq!(action, ConsoleAction::Shutdown);
 
         mgr.shutdown_all();
+    }
+
+    #[test]
+    fn test_r02_console_pipeline_bounded_queue_and_stop_bypass() {
+        use std::io::Cursor;
+
+        // Fill an admin queue of capacity 1 while NOT ready; verify safe overflow message
+        // and that `stop` bypasses the full queue immediately without echoing secrets.
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mgr = Arc::new(
+            RoomManager::start(
+                sock,
+                RoomManagerConfig {
+                    multi_room: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+
+        let shared_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for alias in ["stop", "quit", "exit", "q"] {
+            let local_flag = Arc::new(AtomicBool::new(false));
+            let local_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let local_mgr = Arc::new(
+                RoomManager::start(
+                    local_sock,
+                    RoomManagerConfig {
+                        multi_room: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let script_input = format!(
+                "create-room --access-token SECRET_CMD_1\ncreate-room --access-token SECRET_CMD_2\n{alias}\n"
+            );
+            let pipeline = ConsolePipeline::spawn(
+                Arc::clone(&local_mgr),
+                Arc::clone(&local_flag),
+                Cursor::new(script_input.into_bytes()),
+                SharedWriter(Arc::clone(&out_buf)),
+                || false,
+                1,
+            );
+            // Wait until reader processes the stop alias while executor is still not ready.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !local_flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(local_flag.load(Ordering::Acquire), "alias '{alias}' must trigger shutdown");
+            assert!(local_mgr.is_shutdown_requested());
+            pipeline.finish_executor();
+            local_mgr.finish_shutdown();
+            let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+            assert!(text.contains("command queue is full"));
+            assert!(!text.contains("SECRET_CMD_1"));
+            assert!(!text.contains("SECRET_CMD_2"));
+            assert!(local_mgr.list_rooms().is_empty());
+        }
+
+        let _ = (mgr, flag, shared_buf);
     }
 }

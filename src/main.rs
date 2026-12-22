@@ -2,11 +2,11 @@ use loci2d::config::{DEFAULT_REPLAYS_DIR, ServerConfig};
 use loci2d::logging::{self, LogLevel};
 use loci2d::network::server::run_server;
 use loci2d::replay::player::{ReplayError, ReplayPlayer, ReplayScriptSelection};
-use loci2d::room::console::{ConsoleAction, execute_console_line};
-use loci2d::room::manager::{RoomCreateSpec, RoomManager, RoomManagerConfig};
+use loci2d::room::console::{ConsolePipeline, DEFAULT_ADMIN_QUEUE_CAPACITY};
+use loci2d::room::manager::{RoomCreateSpec, RoomError, RoomManager, RoomManagerConfig};
 use loci2d::world::instance::Instance;
 use loci2d::{log_error, log_info};
-use std::io::IsTerminal;
+use std::io::{BufReader, IsTerminal};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -273,31 +273,12 @@ fn spawn_spectator_console_listener(running: Arc<AtomicBool>) {
     });
 }
 
-fn spawn_room_console_listener(manager: Arc<RoomManager>, shutdown_flag: Arc<AtomicBool>) {
-    thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let mut line = String::new();
-        while !shutdown_flag.load(Ordering::Acquire) {
-            line.clear();
-            match stdin.read_line(&mut line) {
-                Ok(0) | Err(_) => {
-                    // EOF or closed stdin (background mode): stop polling without killing server.
-                    break;
-                }
-                Ok(_) => {
-                    let is_tty = std::io::stdout().is_terminal();
-                    let mut stdout = std::io::stdout();
-                    if execute_console_line(&manager, &line, is_tty, &mut stdout)
-                        == ConsoleAction::Shutdown
-                    {
-                        shutdown_flag.store(true, Ordering::Release);
-                        manager.notify_shutdown_signal();
-                        break;
-                    }
-                }
-            }
-        }
-    });
+fn install_sigint_handler_with<F, H>(installer: F, on_sigint: H) -> Result<(), String>
+where
+    F: FnOnce(Box<dyn Fn() + Send + Sync + 'static>) -> Result<(), String>,
+    H: Fn() + Send + Sync + 'static,
+{
+    installer(Box::new(on_sigint))
 }
 
 fn main() {
@@ -929,6 +910,43 @@ fn main() {
         }
     };
 
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let console = Arc::new(ConsolePipeline::spawn(
+        Arc::clone(&manager),
+        Arc::clone(&shutdown_flag),
+        BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+        || std::io::stdout().is_terminal(),
+        DEFAULT_ADMIN_QUEUE_CAPACITY,
+    ));
+
+    // R-02: Install and verify SIGINT handler BEFORE creating the initial room.
+    {
+        let flag = Arc::clone(&shutdown_flag);
+        let mgr = Arc::clone(&manager);
+        let con = Arc::clone(&console);
+        if let Err(e) = install_sigint_handler_with(
+            |handler| ctrlc::set_handler(handler).map_err(|err| err.to_string()),
+            move || {
+                log_info!(
+                    "Server",
+                    "Shutdown signal received (Ctrl+C); stopping gracefully..."
+                );
+                flag.store(true, Ordering::Release);
+                con.close();
+                mgr.request_shutdown();
+            },
+        ) {
+            eprintln!("Error: Failed to install SIGINT handler: {e}");
+            log_error!("Server", "Failed to install SIGINT handler: {}", e);
+            console.finish_executor();
+            manager.finish_shutdown();
+            logging::flush();
+            process::exit(1);
+        }
+    }
+
+    let mut startup_failed = false;
     let initial_room = if no_default_room {
         log_info!(
             "Server",
@@ -982,48 +1000,44 @@ fn main() {
                 }
                 Some((created.room_id, created.match_seq))
             }
+            Err(RoomError::Cancelled | RoomError::ShuttingDown)
+                if shutdown_flag.load(Ordering::Acquire) =>
+            {
+                log_info!(
+                    "Server",
+                    "Initial room creation cancelled by shutdown request; finishing cleanly..."
+                );
+                None
+            }
             Err(e) => {
                 log_error!("Server", "Failed to create initial room: {}", e);
-                manager.shutdown_all();
-                logging::flush();
-                process::exit(1);
+                startup_failed = true;
+                None
             }
         }
     };
 
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    if !startup_failed && !shutdown_flag.load(Ordering::Acquire) {
+        console.mark_ready();
+        log_info!(
+            "Server",
+            "Server running; type 'help' or 'stop'/'quit' (or press Ctrl+C) to shut down cleanly"
+        );
 
-    // Ctrl+C / SIGINT handler wakes coordinator independently of stdin or queue saturation.
-    {
-        let flag = Arc::clone(&shutdown_flag);
-        let mgr = Arc::clone(&manager);
-        let _ = ctrlc::set_handler(move || {
-            log_info!(
-                "Server",
-                "Shutdown signal received (Ctrl+C); stopping gracefully..."
-            );
-            flag.store(true, Ordering::Release);
-            mgr.notify_shutdown_signal();
-        });
+        if cfg.multi_room {
+            manager.wait_until_shutdown(&shutdown_flag);
+        } else if let Some((room_id, match_seq)) = initial_room {
+            manager.wait_until_shutdown_or_room_finished(room_id, match_seq, &shutdown_flag);
+        } else {
+            manager.wait_until_shutdown(&shutdown_flag);
+        }
     }
 
-    spawn_room_console_listener(Arc::clone(&manager), Arc::clone(&shutdown_flag));
-    log_info!(
-        "Server",
-        "Server running; type 'help' or 'stop'/'quit' (or press Ctrl+C) to shut down cleanly"
-    );
+    console.close();
+    manager.finish_shutdown();
+    console.finish_executor();
 
-    if cfg.multi_room {
-        manager.wait_until_shutdown(&shutdown_flag);
-    } else if let Some((room_id, match_seq)) = initial_room {
-        manager.wait_until_shutdown_or_room_finished(room_id, match_seq, &shutdown_flag);
-    } else {
-        manager.wait_until_shutdown(&shutdown_flag);
-    }
-
-    manager.shutdown_all();
-
-    let has_error = manager.has_capture_or_fatal_error();
+    let has_error = startup_failed || manager.has_capture_or_fatal_error();
     let exit_code = if has_error { 1 } else { 0 };
     if has_error {
         log_error!(
@@ -1125,5 +1139,27 @@ mod tests {
         assert!(validate_expect_final_tick_args(Some(2), false, true).is_err());
         assert!(validate_expect_final_tick_args(Some(2), true, false).is_err());
         assert!(validate_expect_final_tick_args(Some(2), false, false).is_err());
+    }
+
+    #[test]
+    fn test_r02_install_sigint_handler_failure_propagates() {
+        let res = super::install_sigint_handler_with(
+            |_handler| Err("simulated handler registration failure".to_string()),
+            || {},
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("simulated"));
+
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_c = std::sync::Arc::clone(&called);
+        let ok = super::install_sigint_handler_with(
+            |handler| {
+                handler();
+                Ok(())
+            },
+            move || called_c.store(true, std::sync::atomic::Ordering::Release),
+        );
+        assert!(ok.is_ok());
+        assert!(called.load(std::sync::atomic::Ordering::Acquire));
     }
 }

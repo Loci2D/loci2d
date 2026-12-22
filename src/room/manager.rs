@@ -249,6 +249,7 @@ enum StartGateDecision {
 #[derive(Debug)]
 enum InitAck {
     Ok,
+    Cancelled,
     Err(String),
 }
 
@@ -292,6 +293,8 @@ struct RoomEntry {
 
 struct ManagerState {
     admission_open: bool,
+    shutdown_in_progress: bool,
+    shutdown_completed: bool,
     next_room_id: u64,
     next_match_seq: u64,
     in_flight_spawns: usize,
@@ -609,7 +612,7 @@ pub struct RoomManager {
     demux_running: Arc<AtomicBool>,
     demux_handle: Mutex<Option<JoinHandle<()>>>,
     reaper_handle: Mutex<Option<JoinHandle<()>>>,
-    shutdown_done: AtomicBool,
+    shutdown_requested: AtomicBool,
 }
 
 impl RoomManager {
@@ -633,6 +636,8 @@ impl RoomManager {
             has_capture_or_fatal_error: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(ManagerState {
                 admission_open: true,
+                shutdown_in_progress: false,
+                shutdown_completed: false,
                 next_room_id: 1,
                 next_match_seq: 1,
                 in_flight_spawns: 0,
@@ -668,7 +673,7 @@ impl RoomManager {
             demux_running,
             demux_handle: Mutex::new(Some(demux_handle)),
             reaper_handle: Mutex::new(Some(reaper_handle)),
-            shutdown_done: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
         })
     }
 
@@ -862,6 +867,12 @@ impl RoomManager {
                 .spawn(move || {
                     // Wait until reaper owns this worker's JoinHandle before running initialization.
                     if init_release_rx.recv().is_err() {
+                        return;
+                    }
+                    // R-02: If shutdown was already requested before init began, cancel cleanly
+                    // without reserving files or executing Lua.
+                    if !running_worker.load(Ordering::Acquire) {
+                        let _ = init_ack_tx.send((InitAck::Cancelled, None, None, None));
                         return;
                     }
 
@@ -1159,10 +1170,18 @@ impl RoomManager {
             }
         };
 
-        if let InitAck::Err(err_msg) = ack {
-            let _ = start_gate_tx.send(StartGateDecision::Cancel);
-            let _ = rollback_wait_rx.recv();
-            return Err(RoomError::InitFailed(err_msg));
+        match ack {
+            InitAck::Ok => {}
+            InitAck::Cancelled => {
+                let _ = start_gate_tx.send(StartGateDecision::Cancel);
+                let _ = rollback_wait_rx.recv();
+                return Err(RoomError::Cancelled);
+            }
+            InitAck::Err(err_msg) => {
+                let _ = start_gate_tx.send(StartGateDecision::Cancel);
+                let _ = rollback_wait_rx.recv();
+                return Err(RoomError::InitFailed(err_msg));
+            }
         }
 
         // Optional barrier hook after InitAck::Ok before publication (P1.5a race tests).
@@ -1353,7 +1372,7 @@ impl RoomManager {
         shutdown_flag: &AtomicBool,
     ) {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !shutdown_flag.load(Ordering::Acquire) {
+        while !shutdown_flag.load(Ordering::Acquire) && st.admission_open {
             let still_active = st
                 .active_rooms
                 .get(&room_id)
@@ -1388,19 +1407,34 @@ impl RoomManager {
         self.shared.state_cv.notify_all();
     }
 
-    /// Executes idempotent global route-first shutdown (R4-03 §4.1):
-    /// 1. Close admission & clear ALL routes + default alias BEFORE signalling workers.
-    /// 2. Signal all active/starting rooms (including cancelling start gates).
-    /// 3. Wait for any in-flight spawns to register with the reaper.
-    /// 4. Stop and join the demux thread.
-    /// 5. Ask reaper to shut down and join it (guaranteeing all workers joined outside locks).
-    pub fn shutdown_all(&self) {
-        if self.shutdown_done.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    /// Returns whether a global shutdown request has been issued.
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
 
-        // 1. Close admission and clear all routes FIRST.
-        let targets: Vec<(u64, u64)> = {
+    /// Returns whether `room_id` currently has an active route in the shared routing table.
+    #[doc(hidden)]
+    pub fn is_routed(&self, room_id: u64) -> bool {
+        self.shared
+            .routing_table
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_route(room_id)
+            .is_some()
+    }
+
+    /// Non-blocking, idempotent global shutdown initiation (R-02 Option B, ADR-0023 §4.1).
+    ///
+    /// Under the same lock hierarchy as publication (`state -> routing_table`):
+    /// 1. Closes admissions permanently.
+    /// 2. Withdraws ALL routes and clears the default alias BEFORE signalling workers.
+    /// 3. Transitions every `Starting | Running` room to `Stopping`, cancels pending
+    ///    start gates, sets `STOP_SERVER_SHUTDOWN`, and clears `running`.
+    ///
+    /// Never waits for I/O, `InitAck`, command results, or thread joins.
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.admission_open = false;
             {
@@ -1411,20 +1445,61 @@ impl RoomManager {
                     .unwrap_or_else(|e| e.into_inner());
                 rt.clear_all();
             }
-            st.active_rooms
-                .values()
-                .map(|e| (e.room_id, e.match_seq))
-                .collect()
-        };
-
-        // 2. Signal all rooms & wake any blocked start gates.
-        for (room_id, match_seq) in targets {
-            self.shared
-                .transition_stopping(room_id, match_seq, STOP_SERVER_SHUTDOWN);
+            for entry in st.active_rooms.values_mut() {
+                if matches!(
+                    entry.state,
+                    RoomLifecycleState::Starting | RoomLifecycleState::Running
+                ) {
+                    entry.state = RoomLifecycleState::Stopping;
+                    entry.metrics.set_lifecycle_state(RoomLifecycleState::Stopping);
+                    if let Some(gate_tx) = entry.start_gate_tx.take() {
+                        let _ = gate_tx.send(StartGateDecision::Cancel);
+                    }
+                    entry
+                        .stop_reason
+                        .compare_exchange(
+                            0,
+                            STOP_SERVER_SHUTDOWN,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .ok();
+                    entry.running.store(false, Ordering::Release);
+                }
+            }
+            self.shared.state_cv.notify_all();
         }
-        self.shared.state_cv.notify_all();
+        self.demux_running.store(false, Ordering::Release);
+    }
 
-        // 3. Wait for any in-flight spawn threads to hand their handles to the reaper.
+    /// Idempotent shutdown completion (R-02 Option B).
+    ///
+    /// Calls `request_shutdown()`, then waits outside locks for in-flight spawns to register,
+    /// joins the demux thread, and joins the dedicated reaper (which owns all worker joins).
+    /// Concurrent callers wait until completion finishes rather than returning early.
+    pub fn finish_shutdown(&self) {
+        self.request_shutdown();
+
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.shutdown_completed {
+                return;
+            }
+            if st.shutdown_in_progress {
+                while !st.shutdown_completed {
+                    let (guard, _) = self
+                        .shared
+                        .state_cv
+                        .wait_timeout(st, Duration::from_millis(20))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                }
+                return;
+            }
+            st.shutdown_in_progress = true;
+        }
+
+        // Wait for any in-flight spawn threads to hand their handles to the reaper.
         {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             while st.in_flight_spawns > 0 {
@@ -1437,7 +1512,7 @@ impl RoomManager {
             }
         }
 
-        // 4. Stop & join demux thread outside locks.
+        // Stop & join demux thread outside locks.
         self.demux_running.store(false, Ordering::Release);
         if let Some(handle) = self
             .demux_handle
@@ -1448,7 +1523,7 @@ impl RoomManager {
             let _ = handle.join();
         }
 
-        // 5. Tell reaper to finish collecting every worker and join reaper outside locks.
+        // Tell reaper to finish collecting every worker and join reaper outside locks.
         let _ = self.shared.reaper_tx.send(ReaperMsg::Shutdown);
         if let Some(handle) = self
             .reaper_handle
@@ -1458,7 +1533,18 @@ impl RoomManager {
         {
             let _ = handle.join();
         }
-        self.shared.state_cv.notify_all();
+
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown_completed = true;
+            self.shared.state_cv.notify_all();
+        }
+    }
+
+    /// Executes idempotent global route-first shutdown (R4-03 §4.1, R-02 Option B).
+    pub fn shutdown_all(&self) {
+        self.request_shutdown();
+        self.finish_shutdown();
     }
 
     /// Injects a delayed stale generation notice into the reaper (for R4-03 P1.5b testing).

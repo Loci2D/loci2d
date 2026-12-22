@@ -1658,3 +1658,210 @@ fn test_cli_startup_guards_and_zero_rate_rejection() {
     let bad_no_default_rec = run_verify_cli(&["--no-default-room", "--record", "x.loci"]);
     assert_eq!(bad_no_default_rec.status.code(), Some(1));
 }
+
+// ============================================================================
+// R-02 — Decoupled shutdown during initialization & blocking commands
+// ============================================================================
+#[cfg(unix)]
+#[test]
+fn test_r02_sigint_before_init_ack_via_blocked_fifo_script_exits_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("blocked.lua");
+    let mkfifo = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo.success());
+
+    let replay_path = dir.path().join("should_not_exist.loci");
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+    let mut child = Command::new(bin)
+        .args([
+            "--script-path",
+            fifo.to_str().unwrap(),
+            "--record",
+            replay_path.to_str().unwrap(),
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let stdout = child.stdout.take().unwrap();
+    let (bound_tx, bound_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("Bound to ") {
+                let _ = bound_tx.send(());
+            }
+        }
+    });
+    bound_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(Duration::from_millis(80));
+
+    let pid = child.id().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-s", "INT", &pid])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+
+    let fifo_writer = fifo.clone();
+    let writer_thread = thread::spawn(move || {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_writer)
+            .and_then(|mut f| f.write_all(b"-- empty\n"));
+    });
+
+    let status = child.wait().unwrap();
+    let _ = writer_thread.join();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "clean SIGINT cancellation during initial room init must exit 0 (not killed by signal -2)"
+    );
+    assert!(!replay_path.exists(), "cancelled initial room must not leave reserved replay file");
+}
+
+#[test]
+fn test_r02_stop_during_blocked_destroy_withdraws_sibling_before_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = Arc::new(
+        RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let entered_flush = Arc::new(Barrier::new(2));
+    let release_flush = Arc::new(Barrier::new(2));
+    let ef = Arc::clone(&entered_flush);
+    let rf = Arc::clone(&release_flush);
+    let joins_a = Arc::new(AtomicUsize::new(0));
+    let joins_b = Arc::new(AtomicUsize::new(0));
+
+    let r_a = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: "a_blocked".into(),
+            test_hooks: Some(RoomTestHooks {
+                before_final_flush: Some(Arc::new(move |_, _| {
+                    ef.wait();
+                    rf.wait();
+                })),
+                join_counter: Some(Arc::clone(&joins_a)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let r_b = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            map_name: "b_sibling".into(),
+            test_hooks: Some(RoomTestHooks {
+                join_counter: Some(Arc::clone(&joins_b)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mgr_destroy = Arc::clone(&mgr);
+    let destroy_thread = thread::spawn(move || mgr_destroy.destroy_room(r_a.room_id).unwrap());
+    entered_flush.wait();
+
+    // Non-blocking idempotent request_shutdown must NOT wait for A's flush.
+    mgr.request_shutdown();
+    mgr.request_shutdown();
+    assert!(!mgr.is_routed(r_a.room_id));
+    assert!(!mgr.is_routed(r_b.room_id));
+    assert_eq!(mgr.default_room_id(), None);
+    assert!(matches!(
+        mgr.create_room(RoomCreateSpec {
+            no_record: true,
+            ..Default::default()
+        }),
+        Err(RoomError::ShuttingDown)
+    ));
+
+    release_flush.wait();
+    let out_a = destroy_thread.join().unwrap();
+    assert_eq!(out_a.room_id, r_a.room_id);
+    assert_eq!(out_a.match_seq, r_a.match_seq);
+
+    let m1 = Arc::clone(&mgr);
+    let m2 = Arc::clone(&mgr);
+    let f1 = thread::spawn(move || m1.finish_shutdown());
+    let f2 = thread::spawn(move || m2.finish_shutdown());
+    f1.join().unwrap();
+    f2.join().unwrap();
+
+    assert_eq!(joins_a.load(Ordering::Relaxed), 1);
+    assert_eq!(joins_b.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        mgr.finished_history()
+            .iter()
+            .filter(|o| o.room_id == r_a.room_id)
+            .count(),
+        1
+    );
+    assert_eq!(
+        mgr.finished_history()
+            .iter()
+            .filter(|o| o.room_id == r_b.room_id)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn test_r02_capture_failure_then_shutdown_stays_nonzero() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            checkpoint_interval: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let failed_once = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&failed_once);
+    let _r = mgr
+        .create_room(RoomCreateSpec {
+            tick_rate: Some(60),
+            test_hooks: Some(RoomTestHooks {
+                replay_fault_hook: Some(Arc::new(move |is_final, _| {
+                    if !is_final && !f.swap(true, Ordering::AcqRel) {
+                        return Err(ReplayRecordError::Io(io::Error::other("injected")));
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !failed_once.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(failed_once.load(Ordering::Acquire));
+    mgr.request_shutdown();
+    mgr.finish_shutdown();
+    assert!(mgr.has_capture_or_fatal_error());
+}
