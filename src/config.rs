@@ -69,12 +69,20 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Normalizes coupled profile flags so CLI and env vars are strictly equivalent (R-04):
+    /// `--playtest` / `PLAYTEST_MODE=1` always implies multi-room mode.
+    pub fn normalize_modes(&mut self) {
+        if self.playtest_mode {
+            self.multi_room = true;
+        }
+    }
+
     pub fn from_env() -> Self {
         // dotenvy::dotenv() is a no-op if .env does not exist — safe in production
         let _ = dotenvy::dotenv();
         let d = Self::default();
 
-        Self {
+        let mut cfg = Self {
             bind_addr: std::env::var("BIND_ADDR").unwrap_or(d.bind_addr),
             tick_rate: std::env::var("TICK_RATE")
                 .ok()
@@ -129,7 +137,9 @@ impl ServerConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(d.max_tracked_ips),
-        }
+        };
+        cfg.normalize_modes();
+        cfg
     }
 
     /// Validates all positive server limits before socket bind or room reservation (shared #83 rule).

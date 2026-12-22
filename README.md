@@ -294,6 +294,10 @@ You can also export the generated `.loci` file to verify bit-exact determinism o
 loci2d [OPTIONS]
 
 OPTIONS:
+  --multi-room                 Enable concurrent multi-room mode (e.g. --multi-room --no-default-room to start empty; --multi-room --max-rooms 1 for sequential matches)
+  --no-default-room            Start with zero rooms (requires --multi-room, MULTI_ROOM=1, or --playtest)
+  --playtest                   Hardened online playtest profile (implies --multi-room --no-default-room, mandatory capture & token, private TTY invites)
+  --max-rooms <N>              Administrative maximum concurrent rooms (default: 16; does not enable multi-room by itself)
   --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)
   --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)
   --embedded-only              Use only the script embedded in the --replay file (ignores SCRIPT_PATH/SCRIPTS_DIR)

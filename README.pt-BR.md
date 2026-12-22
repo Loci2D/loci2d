@@ -294,6 +294,10 @@ O `loci2d` pode ser configurado através de variáveis de ambiente (ou arquivo `
 loci2d [OPÇÕES]
 
 OPÇÕES:
+  --multi-room                 Ativa o modo multi-sala (ex.: --multi-room --no-default-room para iniciar vazio; --multi-room --max-rooms 1 para partidas sucessivas)
+  --no-default-room            Inicia com zero salas (exige --multi-room, MULTI_ROOM=1 ou --playtest)
+  --playtest                   Perfil endurecido de playtest online (implica --multi-room --no-default-room, captura e token obrigatórios, convites em TTY privado)
+  --max-rooms <N>              Limite administrativo de salas simultâneas (padrão: 16; não ativa multi-sala sozinho)
   --scripts-dir <DIR>          Diretório base contendo os scripts de mapas (padrão: scripts)
   --script-path <ARQUIVO>      Caminho explícito para o script Lua (sobrescreve --scripts-dir e --map)
   --embedded-only              Usa somente o script embarcado no arquivo --replay (ignora SCRIPT_PATH/SCRIPTS_DIR)

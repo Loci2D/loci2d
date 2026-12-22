@@ -25,8 +25,8 @@ fn print_help() {
     println!("USAGE:");
     println!("  loci2d [OPTIONS]\n");
     println!("OPTIONS:");
-    println!("  --multi-room                 Enable concurrent multi-room server mode (defaults --replays-dir ./replays)");
-    println!("  --no-default-room            Start with zero rooms (default_room_id = None)");
+    println!("  --multi-room                 Enable concurrent multi-room server mode (defaults --replays-dir ./replays; --multi-room --max-rooms 1 allows sequential matches)");
+    println!("  --no-default-room            Start with zero rooms (requires --multi-room, MULTI_ROOM=1, or --playtest)");
     println!("  --playtest                   Hardened online playtest profile (implies --multi-room --no-default-room, mandatory capture & token, private TTY invites)");
     println!("  --max-rooms <N>              Administrative maximum concurrent rooms (default: 16)");
     println!("  --max-players <N>            Maximum players per room (default: 16)");
@@ -179,6 +179,12 @@ fn validate_startup_cli(
     }
     if playtest && no_record {
         return Err("--no-record is forbidden in --playtest mode".to_string());
+    }
+    // R-04 Option A: --no-default-room requires effective multi-room mode (before bind/dir/spawn).
+    if no_default_room && !cfg.multi_room {
+        return Err(
+            "--no-default-room requires --multi-room (or MULTI_ROOM=1 / --playtest)".to_string(),
+        );
     }
 
     if no_default_room || playtest {
@@ -826,8 +832,8 @@ fn main() {
     }
     if playtest_flag {
         cfg.playtest_mode = true;
-        cfg.multi_room = true;
     }
+    cfg.normalize_modes();
     let no_default_room = no_default_room_flag || cfg.playtest_mode;
 
     if let Err(e) = validate_startup_cli(
@@ -847,8 +853,10 @@ fn main() {
 
     // R-03 Option B: Validate private TTY invite delivery policy BEFORE socket bind,
     // capture directory creation, or worker spawn.
+    // Note: `--playtest` starts with 0 rooms and emits no invite on startup; its TTY refusal
+    // applies at interactive `create-room` time (per R-03 "Escopo preservado").
     if let Err(e) = validate_invite_delivery_policy(
-        cfg.playtest_mode,
+        false,
         generate_access_token,
         std::io::stdout().is_terminal(),
     ) {
@@ -1127,8 +1135,21 @@ mod tests {
     fn test_startup_cli_rejects_ambiguous_combinations_and_existing_record() {
         let cfg = ServerConfig::default();
         assert!(validate_startup_cli(&cfg, false, false, false, None, None, None, false).is_ok());
+        // R-04: isolated --no-default-room rejected when multi_room is false.
+        assert!(validate_startup_cli(&cfg, true, false, false, None, None, None, false).is_err());
         assert!(
             validate_startup_cli(&cfg, true, false, false, Some("a.loci"), None, None, false)
+                .is_err()
+        );
+        let multi_cfg = ServerConfig {
+            multi_room: true,
+            ..Default::default()
+        };
+        assert!(
+            validate_startup_cli(&multi_cfg, true, false, false, None, None, None, false).is_ok()
+        );
+        assert!(
+            validate_startup_cli(&multi_cfg, true, false, false, Some("a.loci"), None, None, false)
                 .is_err()
         );
         assert!(

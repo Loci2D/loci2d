@@ -2624,3 +2624,228 @@ fn test_r03_cli_refuses_generated_invite_on_pipe_and_sanitizes_errors() {
     assert!(!stderr.contains("SYN_PIPE_EXPLICIT"));
     assert!(!log_txt.contains("SYN_PIPE_EXPLICIT"));
 }
+
+// ============================================================================
+// R-04 — Single-room admission, CLI/env mode normalization, --no-default-room
+// ============================================================================
+#[test]
+fn test_r04_single_room_admission_concurrent_creates_and_multi_room_max1() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Single-room mode with max_rooms = 16 still refuses second creation (API + console),
+    //    even during Stopping and after reaping!
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: false,
+            max_rooms: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Failed init before publication must NOT consume the single-room slot.
+    let bad = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            script_path: Some(dir.path().join("missing.lua").to_str().unwrap().to_string()),
+            no_record: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(bad, RoomError::InitFailed(_)));
+
+    let r1 = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            no_record: true,
+            set_default: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r1.room_id, 1);
+
+    // Console create-room refused cleanly without disturbing room 1.
+    let mut con_out = Vec::new();
+    execute_console_line(&mgr, "create-room --map second", true, &mut con_out);
+    let con_txt = String::from_utf8(con_out).unwrap();
+    assert!(con_txt.contains("--multi-room"));
+    assert_eq!(mgr.list_rooms().len(), 1);
+    assert_eq!(mgr.default_room_id(), Some(1));
+
+    // Direct API create_room refused with SingleRoomModeLimit even with max_rooms = 16.
+    assert_eq!(
+        mgr.create_room(RoomCreateSpec {
+            no_record: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        RoomError::SingleRoomModeLimit
+    );
+
+    // Destroy room 1 -> even after reaping, single-room server refuses another match.
+    let o1 = mgr.destroy_room(1).unwrap();
+    assert_eq!(o1.room_id, 1);
+    assert_eq!(
+        mgr.create_room(RoomCreateSpec {
+            no_record: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        RoomError::SingleRoomModeLimit
+    );
+    mgr.shutdown_all();
+
+    // 2. Concurrent creates in single-room mode allow AT MOST one publication.
+    let sock_c = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr_c = Arc::new(
+        RoomManager::start(
+            sock_c,
+            RoomManagerConfig {
+                multi_room: false,
+                max_rooms: 16,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let b = Arc::new(Barrier::new(2));
+    let m1 = Arc::clone(&mgr_c);
+    let m2 = Arc::clone(&mgr_c);
+    let b1 = Arc::clone(&b);
+    let b2 = Arc::clone(&b);
+    let t1 = thread::spawn(move || {
+        b1.wait();
+        m1.create_room(RoomCreateSpec {
+            no_record: true,
+            ..Default::default()
+        })
+    });
+    let t2 = thread::spawn(move || {
+        b2.wait();
+        m2.create_room(RoomCreateSpec {
+            no_record: true,
+            ..Default::default()
+        })
+    });
+    let results = [t1.join().unwrap(), t2.join().unwrap()];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(RoomError::SingleRoomModeLimit)))
+            .count(),
+        1
+    );
+    mgr_c.shutdown_all();
+
+    // 3. --multi-room --max-rooms 1 limits concurrency to 1 and allows sequential matches.
+    let sock_m = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr_m = RoomManager::start(
+        sock_m,
+        RoomManagerConfig {
+            multi_room: true,
+            max_rooms: 1,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let s1 = mgr_m
+        .create_room(RoomCreateSpec {
+            map_name: "seq1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        mgr_m.create_room(RoomCreateSpec {
+            map_name: "seq2".into(),
+            ..Default::default()
+        }),
+        Err(RoomError::MaxRoomsReached { max_rooms: 1 })
+    ));
+    let _ = mgr_m.destroy_room(s1.room_id).unwrap();
+    let s2 = mgr_m
+        .create_room(RoomCreateSpec {
+            map_name: "seq2".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(s1.match_seq, s2.match_seq);
+    assert_ne!(s1.replay_path, s2.replay_path);
+    mgr_m.shutdown_all();
+}
+
+#[test]
+fn test_r04_cli_no_default_room_and_env_profile_equivalence() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+
+    // 1. Isolated --no-default-room fails with exit 1 BEFORE binding socket or creating capture dir.
+    let uncreated_dir = dir.path().join("must_not_exist");
+    let iso = Command::new(bin)
+        .args([
+            "--no-default-room",
+            "--replays-dir",
+            uncreated_dir.to_str().unwrap(),
+        ])
+        .env_remove("MULTI_ROOM")
+        .env_remove("PLAYTEST_MODE")
+        .output()
+        .unwrap();
+    assert_eq!(iso.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&iso.stderr).contains("--multi-room"));
+    assert!(!uncreated_dir.exists());
+
+    // 2. MULTI_ROOM=1 + --no-default-room starts with 0 rooms and logs multi_room=true.
+    let mut mr_env = Command::new(bin)
+        .args(["--no-default-room", "--no-record"])
+        .env("MULTI_ROOM", "1")
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "info")
+        .env_remove("PLAYTEST_MODE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mr_env.stdin.as_mut().unwrap();
+        writeln!(stdin, "stop").unwrap();
+        stdin.flush().unwrap();
+    }
+    let mr_out = mr_env.wait_with_output().unwrap();
+    assert_eq!(mr_out.status.code(), Some(0));
+    let mr_stdout = String::from_utf8_lossy(&mr_out.stdout);
+    assert!(mr_stdout.contains("multi_room=true"));
+    assert!(mr_stdout.contains("Started with 0 rooms"));
+
+    // 3. PLAYTEST_MODE=1 alone equals --playtest (multi_room=true, playtest=true, 0 rooms).
+    for (args, use_env) in [(vec!["--playtest"], false), (vec![], true)] {
+        let mut cmd = Command::new(bin);
+        cmd.args(&args)
+            .args(["--replays-dir", dir.path().to_str().unwrap()])
+            .env("BIND_ADDR", "127.0.0.1:0")
+            .env("LOCI_LOG", "info")
+            .env_remove("MULTI_ROOM")
+            .env_remove("PLAYTEST_MODE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if use_env {
+            cmd.env("PLAYTEST_MODE", "1");
+        }
+        let mut child = cmd.spawn().unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, "stop").unwrap();
+            stdin.flush().unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("multi_room=true playtest=true"), "args={args:?} env={use_env}: {stdout}");
+        assert!(stdout.contains("Started with 0 rooms"), "args={args:?} env={use_env}: {stdout}");
+    }
+}

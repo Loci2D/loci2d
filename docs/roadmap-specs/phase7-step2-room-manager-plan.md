@@ -93,6 +93,7 @@ Implement sequentially in this order to keep each change cohesive and testable:
 **Replay-only option (R4-06).** `--expect-final-tick N` requires both `--replay <FILE>` and `--verify`. Parse one nonnegative decimal `u64` including zero. Reject a missing, invalid, overflowing or repeated value and any use without both flags with exit 1. Preserve existing script-source conflicts and mode checks. See §5.3.
 
 **Ambiguous Startup Combinations (Rejected with Exit Code `1`):**
+- `--no-default-room` without effective multi-room mode (`--multi-room`, `MULTI_ROOM=1`, `--playtest`, or `PLAYTEST_MODE=1`). Use `--multi-room --no-default-room` to start empty with dynamic creation, or `--multi-room --max-rooms 1` for sequential single-concurrency matches (R-04).
 - `--no-default-room` or `--playtest` combined with initial-room-only flags: `--record`, `--record-csv`, `--access-token`, or `--generate-access-token`.
 - `--playtest` combined with `--no-record`, or simultaneous `--record` and `--no-record`. Keep replay-only `--embedded-only` and its existing CLI conflicts unchanged.
 - Empty/whitespace `--access-token` or `--access-token` + `--generate-access-token` together (existing Step 1 rule).

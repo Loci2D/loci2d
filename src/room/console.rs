@@ -438,7 +438,7 @@ pub fn execute_console_line(
             let _ = writeln!(out, "Operator commands:");
             let _ = writeln!(
                 out,
-                "  create-room [--map <NAME>] [--script-path <FILE>] [--tick-rate <HZ>] [--seed <N>] [--max-players <N>] [--access-token <CODE> | --generate-access-token] [--record <FILE> | --no-record] [--default]"
+                "  create-room [--map <NAME>] [--script-path <FILE>] [--tick-rate <HZ>] [--seed <N>] [--max-players <N>] [--access-token <CODE> | --generate-access-token] [--record <FILE> | --no-record] [--default]  (--multi-room/--playtest only)"
             );
             let _ = writeln!(out, "  rooms [--history] (alias: list [--history])");
             let _ = writeln!(out, "  metrics [room_id] (alias: stats [room_id])");
@@ -448,6 +448,13 @@ pub fn execute_console_line(
             let _ = writeln!(out, "  stop | quit | exit | q");
         }
         "create-room" => {
+            if !manager.config().multi_room {
+                let _ = writeln!(
+                    out,
+                    "[Error] Dynamic room creation is disabled in single-room mode; restart with --multi-room to host multiple rooms."
+                );
+                return ConsoleAction::Continue;
+            }
             let spec = match parse_create_room_args(args) {
                 Ok(s) => s,
                 Err(e) => {

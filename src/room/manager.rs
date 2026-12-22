@@ -174,6 +174,7 @@ impl Default for RoomCreateSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomError {
     ShuttingDown,
+    SingleRoomModeLimit,
     MaxRoomsReached { max_rooms: usize },
     RoomIdInUse { room_id: u64 },
     InvalidConfig(String),
@@ -189,6 +190,10 @@ impl fmt::Display for RoomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RoomError::ShuttingDown => write!(f, "Server is shutting down; room admission closed"),
+            RoomError::SingleRoomModeLimit => write!(
+                f,
+                "Dynamic room creation is disabled in single-room mode; restart with --multi-room to host multiple rooms"
+            ),
             RoomError::MaxRoomsReached { max_rooms } => {
                 write!(f, "Maximum room limit reached (max_rooms={max_rooms})")
             }
@@ -315,6 +320,7 @@ struct RoomEntry {
 
 struct ManagerState {
     admission_open: bool,
+    single_room_published: bool,
     shutdown_in_progress: bool,
     shutdown_completed: bool,
     next_room_id: u64,
@@ -668,9 +674,12 @@ impl RoomManager {
     #[doc(hidden)]
     pub fn start_with_audit_sink(
         socket: Arc<UdpSocket>,
-        config: RoomManagerConfig,
+        mut config: RoomManagerConfig,
         audit_sink: AuditSink,
     ) -> Result<Self, String> {
+        if config.playtest {
+            config.multi_room = true;
+        }
         config.validate()?;
         let rate_limiter = IpRateLimiter::new(
             config.rate_limit_pps,
@@ -692,6 +701,7 @@ impl RoomManager {
             audit_sink,
             state: Mutex::new(ManagerState {
                 admission_open: true,
+                single_room_published: false,
                 shutdown_in_progress: false,
                 shutdown_completed: false,
                 next_room_id: 1,
@@ -833,6 +843,9 @@ impl RoomManager {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.admission_open {
                 return Err(RoomError::ShuttingDown);
+            }
+            if !cfg.multi_room && (st.single_room_published || !st.active_rooms.is_empty()) {
+                return Err(RoomError::SingleRoomModeLimit);
             }
             if st.active_rooms.len() >= cfg.max_rooms {
                 return Err(RoomError::MaxRoomsReached {
@@ -1280,6 +1293,9 @@ impl RoomManager {
                 // Remove initial rollback waiter so it isn't held for the whole match.
                 entry.waiters.clear();
                 entry.start_gate_tx.take();
+                if !cfg.multi_room {
+                    st.single_room_published = true;
+                }
 
                 // Insert route & optional alias under ONE O(1) routing write lock.
                 {
