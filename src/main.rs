@@ -1,11 +1,14 @@
-use loci2d::config::ServerConfig;
-use loci2d::game_loop::tick::GameLoop;
+use loci2d::config::{DEFAULT_REPLAYS_DIR, ServerConfig};
 use loci2d::logging::{self, LogLevel};
 use loci2d::network::server::run_server;
 use loci2d::replay::player::{ReplayError, ReplayPlayer, ReplayScriptSelection};
+use loci2d::room::console::{ConsoleAction, execute_console_line};
+use loci2d::room::manager::{RoomCreateSpec, RoomManager, RoomManagerConfig};
 use loci2d::world::instance::Instance;
-use loci2d::{log_error, log_info, log_warn};
+use loci2d::{log_error, log_info};
+use std::io::IsTerminal;
 use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +22,18 @@ fn print_help() {
     println!("USAGE:");
     println!("  loci2d [OPTIONS]\n");
     println!("OPTIONS:");
+    println!("  --multi-room                 Enable concurrent multi-room server mode (defaults --replays-dir ./replays)");
+    println!("  --no-default-room            Start with zero rooms (default_room_id = None)");
+    println!("  --playtest                   Hardened online playtest profile (implies --multi-room --no-default-room, mandatory capture & token, private TTY invites)");
+    println!("  --max-rooms <N>              Administrative maximum concurrent rooms (default: 16)");
+    println!("  --max-players <N>            Maximum players per room (default: 16)");
+    println!("  --room-queue-capacity <N>    Bounded per-room UDP ingress queue capacity (default: 1024)");
+    println!("  --max-packets-per-tick <N>   Per-tick FIFO ingress drain budget (default: 256)");
+    println!("  --replays-dir <DIR>          Directory for automatic per-room captures (multi-room default: ./replays)");
+    println!("  --no-record                  Disable automatic capture in --multi-room mode (forbidden in --playtest)");
+    println!("  --rate-limit-pps <N>         Provisional per-IP UDP packet rate limit (default: 300)");
+    println!("  --rate-limit-burst <N>       Provisional per-IP UDP burst allowance (default: 120)");
+    println!("  --tick-rate <HZ>             Authoritative server tick rate in Hz (default: 30, must be >= 1)");
     println!("  --record <FILE>              Enable live match recording to a .loci file");
     println!("  --record-csv <FILE>          Capture per-tick/per-entity CSV telemetry during live match");
     println!("  --replay <FILE>              Load and execute a .loci replay file");
@@ -72,6 +87,26 @@ fn next_arg<'a>(args: &'a [String], index: usize, flag: &str) -> &'a str {
     }
 }
 
+fn parse_positive_usize(raw: &str, flag: &str) -> usize {
+    match raw.parse::<usize>() {
+        Ok(v) if v >= 1 => v,
+        _ => {
+            eprintln!("Error: {flag} requires a positive integer (>= 1)");
+            process::exit(1);
+        }
+    }
+}
+
+fn parse_positive_u32(raw: &str, flag: &str) -> u32 {
+    match raw.parse::<u32>() {
+        Ok(v) if v >= 1 => v,
+        _ => {
+            eprintln!("Error: {flag} requires a positive integer (>= 1)");
+            process::exit(1);
+        }
+    }
+}
+
 fn validate_replay_script_args(
     has_replay: bool,
     embedded_only: bool,
@@ -82,10 +117,14 @@ fn validate_replay_script_args(
         return Ok(());
     }
     if !has_replay {
-        return Err("--embedded-only requires a replay file specified via --replay <FILE>".to_string());
+        return Err(
+            "--embedded-only requires a replay file specified via --replay <FILE>".to_string(),
+        );
     }
     if has_script_path_flag && has_scripts_dir_flag {
-        return Err("--embedded-only cannot be combined with --script-path or --scripts-dir".to_string());
+        return Err(
+            "--embedded-only cannot be combined with --script-path or --scripts-dir".to_string(),
+        );
     }
     if has_script_path_flag {
         return Err("--embedded-only cannot be combined with --script-path".to_string());
@@ -93,6 +132,65 @@ fn validate_replay_script_args(
     if has_scripts_dir_flag {
         return Err("--embedded-only cannot be combined with --scripts-dir".to_string());
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_startup_cli(
+    cfg: &ServerConfig,
+    no_default_room: bool,
+    playtest: bool,
+    no_record: bool,
+    record_file: Option<&str>,
+    record_csv_file: Option<&str>,
+    access_token_opt: Option<&str>,
+    generate_access_token: bool,
+) -> Result<(), String> {
+    cfg.validate_live()?;
+
+    if record_file.is_some() && no_record {
+        return Err("Cannot specify both --record and --no-record".to_string());
+    }
+    if playtest && no_record {
+        return Err("--no-record is forbidden in --playtest mode".to_string());
+    }
+
+    if no_default_room || playtest {
+        let mode_label = if playtest {
+            "--playtest"
+        } else {
+            "--no-default-room"
+        };
+        if record_file.is_some() {
+            return Err(format!(
+                "{mode_label} cannot be combined with initial-room flag --record"
+            ));
+        }
+        if record_csv_file.is_some() {
+            return Err(format!(
+                "{mode_label} cannot be combined with initial-room flag --record-csv"
+            ));
+        }
+        if access_token_opt.is_some() {
+            return Err(format!(
+                "{mode_label} cannot be combined with initial-room flag --access-token"
+            ));
+        }
+        if generate_access_token {
+            return Err(format!(
+                "{mode_label} cannot be combined with initial-room flag --generate-access-token"
+            ));
+        }
+    }
+
+    if let Some(path) = record_file
+        && Path::new(path).exists()
+    {
+        return Err(format!(
+            "Replay path '{path}' already exists; refusing to overwrite prior match"
+        ));
+    }
+
     Ok(())
 }
 
@@ -115,26 +213,22 @@ fn build_replay_instance(
     }
 
     let selection = if let Some(ref explicit) = cfg.script_path {
-        ReplayScriptSelection::ExplicitPath(std::path::Path::new(explicit))
+        ReplayScriptSelection::ExplicitPath(Path::new(explicit))
     } else {
-        ReplayScriptSelection::LocalDirOrEmbedded(std::path::Path::new(&cfg.scripts_dir))
+        ReplayScriptSelection::LocalDirOrEmbedded(Path::new(&cfg.scripts_dir))
     };
 
     player.prepare_instance(selection, true)
 }
 
-fn spawn_console_listener(running: Arc<AtomicBool>) {
+fn spawn_spectator_console_listener(running: Arc<AtomicBool>) {
     thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut line = String::new();
         while running.load(Ordering::Relaxed) {
             line.clear();
             match stdin.read_line(&mut line) {
-                Ok(0) | Err(_) => {
-                    // EOF or closed stdin (e.g. /dev/null in background mode): stop polling
-                    // without busy-spinning and without terminating the running server.
-                    break;
-                }
+                Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let trimmed = line.trim();
                     if trimmed.eq_ignore_ascii_case("quit")
@@ -156,10 +250,50 @@ fn spawn_console_listener(running: Arc<AtomicBool>) {
     });
 }
 
+fn spawn_room_console_listener(manager: Arc<RoomManager>, shutdown_flag: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        while !shutdown_flag.load(Ordering::Acquire) {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    // EOF or closed stdin (background mode): stop polling without killing server.
+                    break;
+                }
+                Ok(_) => {
+                    let is_tty = std::io::stdout().is_terminal();
+                    let mut stdout = std::io::stdout();
+                    if execute_console_line(&manager, &line, is_tty, &mut stdout)
+                        == ConsoleAction::Shutdown
+                    {
+                        shutdown_flag.store(true, Ordering::Release);
+                        manager.notify_shutdown_signal();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn main() {
     logging::init_from_env();
 
     let args: Vec<String> = std::env::args().collect();
+
+    let mut multi_room_flag = false;
+    let mut no_default_room_flag = false;
+    let mut playtest_flag = false;
+    let mut no_record_flag = false;
+    let mut max_rooms_override: Option<usize> = None;
+    let mut max_players_override: Option<usize> = None;
+    let mut room_queue_capacity_override: Option<usize> = None;
+    let mut max_packets_per_tick_override: Option<usize> = None;
+    let mut replays_dir_override: Option<String> = None;
+    let mut rate_limit_pps_override: Option<u32> = None;
+    let mut rate_limit_burst_override: Option<u32> = None;
+    let mut tick_rate_override: Option<u32> = None;
 
     let mut record_file: Option<String> = None;
     let mut record_csv_file: Option<String> = None;
@@ -181,6 +315,75 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--multi-room" => {
+                multi_room_flag = true;
+                i += 1;
+            }
+            "--no-default-room" => {
+                no_default_room_flag = true;
+                i += 1;
+            }
+            "--playtest" => {
+                playtest_flag = true;
+                i += 1;
+            }
+            "--no-record" => {
+                no_record_flag = true;
+                i += 1;
+            }
+            "--max-rooms" => {
+                max_rooms_override = Some(parse_positive_usize(
+                    next_arg(&args, i, "--max-rooms"),
+                    "--max-rooms",
+                ));
+                i += 2;
+            }
+            "--max-players" => {
+                max_players_override = Some(parse_positive_usize(
+                    next_arg(&args, i, "--max-players"),
+                    "--max-players",
+                ));
+                i += 2;
+            }
+            "--room-queue-capacity" => {
+                room_queue_capacity_override = Some(parse_positive_usize(
+                    next_arg(&args, i, "--room-queue-capacity"),
+                    "--room-queue-capacity",
+                ));
+                i += 2;
+            }
+            "--max-packets-per-tick" => {
+                max_packets_per_tick_override = Some(parse_positive_usize(
+                    next_arg(&args, i, "--max-packets-per-tick"),
+                    "--max-packets-per-tick",
+                ));
+                i += 2;
+            }
+            "--replays-dir" => {
+                replays_dir_override = Some(next_arg(&args, i, "--replays-dir").to_string());
+                i += 2;
+            }
+            "--rate-limit-pps" => {
+                rate_limit_pps_override = Some(parse_positive_u32(
+                    next_arg(&args, i, "--rate-limit-pps"),
+                    "--rate-limit-pps",
+                ));
+                i += 2;
+            }
+            "--rate-limit-burst" => {
+                rate_limit_burst_override = Some(parse_positive_u32(
+                    next_arg(&args, i, "--rate-limit-burst"),
+                    "--rate-limit-burst",
+                ));
+                i += 2;
+            }
+            "--tick-rate" => {
+                tick_rate_override = Some(parse_positive_u32(
+                    next_arg(&args, i, "--tick-rate"),
+                    "--tick-rate",
+                ));
+                i += 2;
+            }
             "--record" => {
                 record_file = Some(next_arg(&args, i, "--record").to_string());
                 i += 2;
@@ -307,18 +510,22 @@ fn main() {
         process::exit(1);
     }
 
-    let resolved_access_token = match resolve_access_token(access_token_opt, generate_access_token) {
-        Ok(val) => val,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            logging::flush();
-            process::exit(1);
-        }
-    };
+    let resolved_access_token =
+        match resolve_access_token(access_token_opt.clone(), generate_access_token) {
+            Ok(val) => val,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                logging::flush();
+                process::exit(1);
+            }
+        };
 
     // 1. Validation for --verify / --export-csv
     if verify_mode && replay_file.is_none() {
-        log_error!("CLI", "--verify requires a replay file specified via --replay <FILE>");
+        log_error!(
+            "CLI",
+            "--verify requires a replay file specified via --replay <FILE>"
+        );
         logging::flush();
         process::exit(1);
     }
@@ -373,13 +580,13 @@ fn main() {
                     &custom_script_path,
                     embedded_only,
                 ) {
-                        Ok(inst) => inst,
-                        Err(e) => {
-                            log_error!("Verify", "{}", e);
-                            logging::flush();
-                            process::exit(1);
-                        }
-                    };
+                    Ok(inst) => inst,
+                    Err(e) => {
+                        log_error!("Verify", "{}", e);
+                        logging::flush();
+                        process::exit(1);
+                    }
+                };
                 match player.verify_determinism_with_instance(&mut instance) {
                     Ok(report) => {
                         log_info!("Verify", "✅ {}", report);
@@ -399,13 +606,13 @@ fn main() {
                     &custom_script_path,
                     embedded_only,
                 ) {
-                        Ok(inst) => inst,
-                        Err(e) => {
-                            log_error!("CSV", "{}", e);
-                            logging::flush();
-                            process::exit(1);
-                        }
-                    };
+                    Ok(inst) => inst,
+                    Err(e) => {
+                        log_error!("CSV", "{}", e);
+                        logging::flush();
+                        process::exit(1);
+                    }
+                };
                 match player.export_csv_with_instance(&mut instance, csv_path) {
                     Ok(report) => {
                         log_info!("CSV", "✅ {}", report);
@@ -457,13 +664,13 @@ fn main() {
                 &custom_script_path,
                 embedded_only,
             ) {
-                    Ok(inst) => inst,
-                    Err(e) => {
-                        log_error!("Spectator", "{}", e);
-                        logging::flush();
-                        process::exit(1);
-                    }
-                };
+                Ok(inst) => inst,
+                Err(e) => {
+                    log_error!("Spectator", "{}", e);
+                    logging::flush();
+                    process::exit(1);
+                }
+            };
 
             let socket = match UdpSocket::bind(&bind_target) {
                 Ok(s) => Arc::new(s),
@@ -495,7 +702,7 @@ fn main() {
                 );
                 r_ctrlc.store(false, Ordering::Relaxed);
             });
-            spawn_console_listener(Arc::clone(&running));
+            spawn_spectator_console_listener(Arc::clone(&running));
 
             log_info!(
                 "Spectator",
@@ -519,7 +726,7 @@ fn main() {
         }
     }
 
-    // 3. Standard Authoritative Server Mode (with optional live match recording / CSV capture)
+    // 3. Authoritative Server Mode via RoomManager (single-room default, --multi-room, --playtest)
     let mut cfg = ServerConfig::from_env();
     if let Some(dir) = custom_scripts_dir {
         cfg.scripts_dir = dir;
@@ -527,165 +734,249 @@ fn main() {
     if let Some(path) = custom_script_path {
         cfg.script_path = Some(path);
     }
+    if let Some(v) = max_rooms_override {
+        cfg.max_rooms = v;
+    }
+    if let Some(v) = max_players_override {
+        cfg.max_players_per_room = v;
+    }
+    if let Some(v) = room_queue_capacity_override {
+        cfg.room_queue_capacity = v;
+    }
+    if let Some(v) = max_packets_per_tick_override {
+        cfg.max_packets_per_tick = v;
+    }
+    if let Some(dir) = replays_dir_override {
+        cfg.replays_dir = Some(dir);
+    }
+    if let Some(v) = rate_limit_pps_override {
+        cfg.rate_limit_pps = v;
+    }
+    if let Some(v) = rate_limit_burst_override {
+        cfg.rate_limit_burst = v;
+    }
+    if let Some(v) = tick_rate_override {
+        cfg.tick_rate = v;
+    }
+    if multi_room_flag {
+        cfg.multi_room = true;
+    }
+    if playtest_flag {
+        cfg.playtest_mode = true;
+        cfg.multi_room = true;
+    }
+    let no_default_room = no_default_room_flag || cfg.playtest_mode;
+
+    if let Err(e) = validate_startup_cli(
+        &cfg,
+        no_default_room,
+        cfg.playtest_mode,
+        no_record_flag,
+        record_file.as_deref(),
+        record_csv_file.as_deref(),
+        access_token_opt.as_deref(),
+        generate_access_token,
+    ) {
+        eprintln!("Error: {e}");
+        logging::flush();
+        process::exit(1);
+    }
+
+    let replays_dir = if no_record_flag {
+        None
+    } else if cfg.multi_room || cfg.playtest_mode {
+        let dir = cfg
+            .replays_dir
+            .clone()
+            .unwrap_or_else(|| DEFAULT_REPLAYS_DIR.to_string());
+        let p = PathBuf::from(&dir);
+        if let Err(e) = std::fs::create_dir_all(&p) {
+            log_error!(
+                "Capture",
+                "Failed to prepare replays directory '{}': {}",
+                dir,
+                e
+            );
+            logging::flush();
+            process::exit(1);
+        }
+        Some(p)
+    } else {
+        cfg.replays_dir.as_ref().map(PathBuf::from)
+    };
+
     log_info!(
         "Config",
-        "bind_addr={} tick_rate={} Hz client_timeout={}s grace_period={}s scripts_dir='{}' log_level={}",
+        "bind_addr={} tick_rate={} Hz client_timeout={}s grace_period={}s multi_room={} playtest={} max_rooms={} max_players={} queue_cap={} drain_budget={} scripts_dir='{}' log_level={}",
         cfg.bind_addr,
         cfg.tick_rate,
         cfg.client_timeout_secs,
         cfg.grace_period_secs,
+        cfg.multi_room,
+        cfg.playtest_mode,
+        cfg.max_rooms,
+        cfg.max_players_per_room,
+        cfg.room_queue_capacity,
+        cfg.max_packets_per_tick,
         cfg.scripts_dir,
         logging::level().as_str().trim()
     );
 
-    let socket = UdpSocket::bind(&cfg.bind_addr).expect("Failed to bind UDP socket");
-    let socket = Arc::new(socket);
+    let socket = match UdpSocket::bind(&cfg.bind_addr) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            log_error!(
+                "Server",
+                "Failed to bind UDP socket to '{}': {}",
+                cfg.bind_addr,
+                e
+            );
+            logging::flush();
+            process::exit(1);
+        }
+    };
     log_info!("Server", "Bound to {}", socket.local_addr().unwrap());
 
-    let (intent_tx, intent_rx) = mpsc::channel();
-    let tick_rate = cfg.tick_rate;
-    let client_timeout_secs = cfg.client_timeout_secs;
-    let grace_period_secs = cfg.grace_period_secs;
+    let rm_cfg = RoomManagerConfig {
+        max_rooms: cfg.max_rooms,
+        default_max_players: cfg.max_players_per_room,
+        room_queue_capacity: cfg.room_queue_capacity,
+        max_packets_per_tick: cfg.max_packets_per_tick,
+        default_tick_rate: cfg.tick_rate,
+        client_timeout_secs: cfg.client_timeout_secs,
+        grace_period_secs: cfg.grace_period_secs,
+        checkpoint_interval,
+        replays_dir,
+        multi_room: cfg.multi_room,
+        playtest: cfg.playtest_mode,
+        scripts_dir: cfg.scripts_dir.clone(),
+        script_path: cfg.script_path.clone(),
+        rate_limit_pps: cfg.rate_limit_pps,
+        rate_limit_burst: cfg.rate_limit_burst,
+        max_tracked_ips: cfg.max_tracked_ips,
+    };
 
-    let net_socket = Arc::clone(&socket);
-    let _net_thread = thread::spawn(move || {
-        run_server(net_socket, intent_tx);
-    });
-
-    let (script_hash, script_payload) = {
-        let mut temp_instance = Instance::new(1, tick_rate, client_timeout_secs, seed);
-        let script_path = cfg.resolve_script_path(&map_name);
-        if std::path::Path::new(&script_path).exists() {
-            log_info!(
-                "Script",
-                "Loading script from '{}' (and bundling directory)",
-                script_path
-            );
-            if let Err(e) = temp_instance.load_script_from_file(&script_path) {
-                log_error!("Script", "Failed to load script bundle: {}", e);
-                logging::flush();
-                process::exit(1);
-            }
-            log_info!(
-                "Script",
-                "Script loaded successfully (hash: {})",
-                temp_instance.script_hash
-            );
-            (temp_instance.script_hash.clone(), temp_instance.script_payload.clone())
-        } else {
-            log_warn!(
-                "Script",
-                "No script found at '{}', running without game logic",
-                script_path
-            );
-            ("".to_string(), "".to_string())
+    let manager = match RoomManager::start(socket, rm_cfg) {
+        Ok(m) => Arc::new(m),
+        Err(e) => {
+            log_error!("Server", "Failed to start RoomManager: {}", e);
+            logging::flush();
+            process::exit(1);
         }
     };
 
-    let mut game_loop = GameLoop::new(tick_rate);
-    let running = game_loop.running_handle();
-
-    if let Some(record_path) = record_file {
-        log_info!(
-            "Replay",
-            "Live match recording enabled -> '{}' (checkpoint interval: {} ticks)",
-            record_path,
-            checkpoint_interval
-        );
-        game_loop.enable_recording(
-            1,
-            seed,
-            map_name.clone(),
-            checkpoint_interval,
-            record_path,
-            script_hash,
-            script_payload.clone(),
-        );
-    }
-
-    if let Some(csv_path) = record_csv_file {
-        if let Err(e) = game_loop.enable_csv_recording(&csv_path) {
-            log_error!("CSV", "Failed to initialize CSV capture '{}': {}", csv_path, e);
-            logging::flush();
-            process::exit(1);
-        }
-        log_info!("CSV", "Live CSV telemetry enabled -> '{}'", csv_path);
-    }
-
-    // Ctrl+C handler for graceful match saving
-    let r_ctrlc = Arc::clone(&running);
-    let _ = ctrlc::set_handler(move || {
+    let initial_room = if no_default_room {
         log_info!(
             "Server",
-            "Shutdown signal received (Ctrl+C); saving recording and stopping..."
+            "Started with 0 rooms (default_room_id=none). Use 'create-room' on stdin."
         );
-        r_ctrlc.store(false, Ordering::Relaxed);
-    });
+        None
+    } else {
+        let initial_token_str = resolved_access_token.as_ref().map(|(t, _)| t.clone());
+        let was_generated = resolved_access_token.as_ref().is_some_and(|(_, g)| *g);
+        let spec = RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: map_name.clone(),
+            script_path: None,
+            tick_rate: Some(cfg.tick_rate),
+            seed,
+            max_players: Some(cfg.max_players_per_room),
+            access_token: initial_token_str,
+            generate_access_token: false,
+            record_path: record_file.map(PathBuf::from),
+            no_record: no_record_flag || (cfg.multi_room && no_record_flag),
+            csv_path: record_csv_file.map(PathBuf::from),
+            set_default: true,
+            test_hooks: None,
+        };
+        match manager.create_room(spec) {
+            Ok(created) => {
+                if let Some(ref p) = created.replay_path {
+                    log_info!(
+                        "Replay",
+                        "Live match recording enabled -> '{}' (checkpoint interval: {} ticks)",
+                        p,
+                        checkpoint_interval
+                    );
+                }
+                if let Some(ref p) = created.csv_path {
+                    log_info!("CSV", "Live CSV telemetry enabled -> '{}'", p);
+                }
+                if let Some((ref token, _)) = resolved_access_token {
+                    if was_generated {
+                        println!(
+                            "[Auth] Generated room 1 access token (operator console only, not written to log files): {}",
+                            token
+                        );
+                        log_info!(
+                            "Auth",
+                            "Room 1 protected by generated server-side access token"
+                        );
+                    } else {
+                        log_info!("Auth", "Room 1 protected by server-side access token");
+                    }
+                }
+                Some((created.room_id, created.match_seq))
+            }
+            Err(e) => {
+                log_error!("Server", "Failed to create initial room: {}", e);
+                manager.shutdown_all();
+                logging::flush();
+                process::exit(1);
+            }
+        }
+    };
 
-    // Console stdin listener for 'stop' / 'quit' command
-    spawn_console_listener(Arc::clone(&running));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+
+    // Ctrl+C / SIGINT handler wakes coordinator independently of stdin or queue saturation.
+    {
+        let flag = Arc::clone(&shutdown_flag);
+        let mgr = Arc::clone(&manager);
+        let _ = ctrlc::set_handler(move || {
+            log_info!(
+                "Server",
+                "Shutdown signal received (Ctrl+C); stopping gracefully..."
+            );
+            flag.store(true, Ordering::Release);
+            mgr.notify_shutdown_signal();
+        });
+    }
+
+    spawn_room_console_listener(Arc::clone(&manager), Arc::clone(&shutdown_flag));
     log_info!(
         "Server",
-        "Server running; type 'stop' or 'quit' (or press Ctrl+C) to shut down cleanly"
+        "Server running; type 'help' or 'stop'/'quit' (or press Ctrl+C) to shut down cleanly"
     );
 
-    if let Some((ref token, was_generated)) = resolved_access_token {
-        if was_generated {
-            println!(
-                "[Auth] Generated room 1 access token (operator console only, not written to log files): {}",
-                token
-            );
-            log_info!(
-                "Auth",
-                "Room 1 protected by generated server-side access token"
-            );
-        } else {
-            log_info!("Auth", "Room 1 protected by server-side access token");
-        }
+    if cfg.multi_room {
+        manager.wait_until_shutdown(&shutdown_flag);
+    } else if let Some((room_id, match_seq)) = initial_room {
+        manager.wait_until_shutdown_or_room_finished(room_id, match_seq, &shutdown_flag);
+    } else {
+        manager.wait_until_shutdown(&shutdown_flag);
     }
 
-    let loop_socket = Arc::clone(&socket);
-    let loop_payload = script_payload.clone();
-    let loop_access_token = resolved_access_token.map(|(token, _)| token);
-    let loop_thread = thread::spawn(move || {
-        let mut instance = Instance::new(1, tick_rate, client_timeout_secs, seed);
-        instance.set_grace_period_secs(grace_period_secs);
-        if let Some(token) = loop_access_token {
-            instance = instance
-                .try_with_access_token(token)
-                .expect("validated access token");
-        }
-        instance.logging_enabled = true;
-        if !loop_payload.is_empty()
-            && let Err(e) = instance.load_script(&loop_payload)
-        {
-            log_error!("Script", "Failed to load script payload in game loop: {}", e);
-        }
-        game_loop.start(instance, intent_rx, loop_socket);
-        game_loop.take_record_error()
-    });
+    manager.shutdown_all();
 
-    match loop_thread.join() {
-        Ok(Some(err)) => {
-            log_error!("Replay", "Replay recording failed: {}", err);
-            logging::flush();
-            process::exit(1);
-        }
-        Err(_) => {
-            log_error!("Server", "Game loop thread panicked");
-            logging::flush();
-            process::exit(1);
-        }
-        Ok(None) => {}
+    let has_error = manager.has_capture_or_fatal_error();
+    let exit_code = if has_error { 1 } else { 0 };
+    if has_error {
+        log_error!(
+            "Server",
+            "Shutdown complete with capture or fatal error(s). Exit code: 1"
+        );
+    } else {
+        log_info!("Server", "Shutdown complete (0 errors). Exit code: 0");
     }
-    log_info!("Server", "Shutdown complete");
     logging::flush();
-    process::exit(0);
+    process::exit(exit_code);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_access_token, validate_replay_script_args};
+    use super::{resolve_access_token, validate_replay_script_args, validate_startup_cli};
+    use loci2d::config::ServerConfig;
 
     #[test]
     fn test_p23_resolve_access_token_validation_and_conflicts() {
@@ -710,5 +1001,45 @@ mod tests {
         assert!(validate_replay_script_args(true, true, true, false).is_err());
         assert!(validate_replay_script_args(true, true, false, true).is_err());
         assert!(validate_replay_script_args(true, true, true, true).is_err());
+    }
+
+    #[test]
+    fn test_startup_cli_rejects_ambiguous_combinations_and_existing_record() {
+        let cfg = ServerConfig::default();
+        assert!(validate_startup_cli(&cfg, false, false, false, None, None, None, false).is_ok());
+        assert!(
+            validate_startup_cli(&cfg, true, false, false, Some("a.loci"), None, None, false)
+                .is_err()
+        );
+        assert!(
+            validate_startup_cli(&cfg, false, true, false, None, Some("a.csv"), None, false)
+                .is_err()
+        );
+        assert!(
+            validate_startup_cli(&cfg, false, true, false, None, None, Some("tok"), false).is_err()
+        );
+        assert!(validate_startup_cli(&cfg, false, true, false, None, None, None, true).is_err());
+        assert!(validate_startup_cli(&cfg, false, true, true, None, None, None, false).is_err());
+        assert!(
+            validate_startup_cli(&cfg, false, false, true, Some("a.loci"), None, None, false)
+                .is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("exists.loci");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert!(
+            validate_startup_cli(
+                &cfg,
+                false,
+                false,
+                false,
+                Some(existing.to_str().unwrap()),
+                None,
+                None,
+                false
+            )
+            .is_err()
+        );
     }
 }

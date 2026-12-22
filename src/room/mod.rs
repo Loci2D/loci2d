@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod console;
 pub mod manager;
 pub mod metrics;
 pub mod outcome;
@@ -9,6 +10,7 @@ pub use capture::{
     derive_companion_telemetry_path, generate_server_run_id, reserve_exclusive_file,
     sanitize_map_name_for_filename, write_replay_atomic,
 };
+pub use console::{ConsoleAction, execute_console_line};
 pub use manager::{
     ActiveRoomSummary, CreatedRoom, MAX_FINISHED_HISTORY, RoomCreateSpec, RoomError,
     RoomManager, RoomManagerConfig, RoomTestHooks,
