@@ -5,6 +5,8 @@
 Aceito — **Temporário (Fase 1–3)**  
 Previsto para revisão na **Fase 5**, quando a concorrência multi-instância for introduzida.
 
+> **2026-12-22** — A [ADR-0023](0023-demultiplexacao-porta-compartilhada-filas-limitadas-e-room-manager.md) estende a separação entre rede e simulação para a Fase 7 com demultiplexador UDP compartilhado, filas limitadas por sala e uma thread dedicada por sala ativa. A decisão original para sala única permanece registrada abaixo.
+
 ## Contexto
 
 Na Fase 1, duas responsabilidades que estavam acopladas em uma única thread precisam ser desacopladas:
