@@ -82,12 +82,107 @@ impl JoinResult {
     }
 }
 
+fn current_utc_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinError {
+    AddressOccupied,
+    RoomFull { max_players: usize },
+}
+
+impl std::fmt::Display for JoinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JoinError::AddressOccupied => {
+                write!(f, "Target address is already bound to another active session")
+            }
+            JoinError::RoomFull { max_players } => {
+                write!(f, "Room is full (max_players={max_players})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for JoinError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionScope {
+    Unbound,
+    SessionBound { room_id: u64, session_epoch: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEpochEndReason {
+    Rebind,
+    ResumeReplace,
+    Disconnect,
+    Timeout,
+    GraceExpired,
+    MatchEnded,
+    RoomDestroyed,
+    FatalError,
+    ServerShutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTelemetryEvent {
+    EpochOpened {
+        session_id: u64,
+        session_epoch: u32,
+        entity_id: u64,
+        at_utc_ms: u64,
+    },
+    EpochClosed {
+        session_id: u64,
+        session_epoch: u32,
+        reason: SessionEpochEndReason,
+        at_utc_ms: u64,
+    },
+    MovementReceived {
+        session_id: u64,
+        session_epoch: u32,
+    },
+    StaleMovementDropped {
+        session_id: u64,
+        session_epoch: u32,
+    },
+    DuplicateMovementDropped {
+        session_id: u64,
+        session_epoch: u32,
+    },
+    RttReported {
+        session_id: u64,
+        session_epoch: u32,
+        rtt_us: u32,
+    },
+    PongQueued {
+        session_id: u64,
+        session_epoch: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingPong {
+    pub addr: SocketAddr,
+    pub session_id: u64,
+    pub session_epoch: u32,
+    pub pong: Pong,
+    pub received_at: Instant,
+}
+
 #[derive(Debug, Clone)]
 pub enum ApplyIntentResult {
     Ok(Option<ReplayIntentEntry>),
     Rejected {
         reason: String,
         replay_entry: Option<ReplayIntentEntry>,
+        scope: RejectionScope,
     },
     FatalError(String),
 }
@@ -195,11 +290,13 @@ pub struct Instance {
     // Phase 7 (ADR-0022): Non-canonical obstacle sync versioning, delta tracking, epoch & access control
     pub obstacles_version: u32,
     pending_obstacle_chunks: Vec<(SocketAddr, u32, ObstacleSyncChunk)>,
-    pending_pongs: Vec<(SocketAddr, u32, Pong, Instant)>,
+    pending_pongs: Vec<PendingPong>,
+    pending_session_events: Vec<SessionTelemetryEvent>,
     pub(crate) active_tick: u64,
     last_simulated_tick: Option<u64>,
     global_changed_tick: BTreeMap<String, u64>,
     access_token: Option<String>,
+    max_players: Option<usize>,
     network_diagnostics: std::sync::Arc<NetworkDiagnostics>,
     // NOTE: Cell<u64> is intentionally not PartialEq-comparable. Instance equality
     // must be established via canonical_hash(), not structural comparison.
@@ -275,10 +372,12 @@ impl Instance {
             obstacles_version: 0,
             pending_obstacle_chunks: Vec::new(),
             pending_pongs: Vec::new(),
+            pending_session_events: Vec::new(),
             active_tick: 0,
             last_simulated_tick: None,
             global_changed_tick: BTreeMap::new(),
             access_token: None,
+            max_players: None,
             network_diagnostics: std::sync::Arc::new(NetworkDiagnostics::default()),
             next_entity_id: std::cell::Cell::new(1),
             next_obstacle_id: std::cell::Cell::new(1),
@@ -312,6 +411,47 @@ impl Instance {
 
     pub fn access_token(&self) -> Option<&str> {
         self.access_token.as_deref()
+    }
+
+    pub fn try_with_max_players(mut self, max_players: usize) -> Result<Self, String> {
+        if max_players == 0 {
+            return Err("Room max_players must be at least 1".to_string());
+        }
+        self.max_players = Some(max_players);
+        Ok(self)
+    }
+
+    pub fn set_max_players(&mut self, max_players: Option<usize>) -> Result<(), String> {
+        if max_players == Some(0) {
+            return Err("Room max_players must be at least 1".to_string());
+        }
+        self.max_players = max_players;
+        Ok(())
+    }
+
+    pub fn max_players(&self) -> Option<usize> {
+        self.max_players
+    }
+
+    /// Returns total occupied player slots (active sessions plus sessions in grace period).
+    pub fn occupied_player_slots(&self) -> usize {
+        self.sessions.len() + self.disconnected_sessions.len()
+    }
+
+    /// Returns `(session_id, session_epoch)` pairs for all active and grace-period sessions.
+    pub fn active_and_grace_epochs(&self) -> Vec<(u64, u32)> {
+        self.sessions
+            .values()
+            .chain(self.disconnected_sessions.values())
+            .map(|s| (s.session_id, s.session_epoch))
+            .collect()
+    }
+
+    pub fn set_network_diagnostics_handle(
+        &mut self,
+        handle: std::sync::Arc<NetworkDiagnostics>,
+    ) {
+        self.network_diagnostics = handle;
     }
 
     /// Generates an unpredictable 16-hex-character invite code for server-controlled playtests.
@@ -367,21 +507,26 @@ impl Instance {
         std::mem::take(&mut self.pending_obstacle_chunks)
     }
 
-    pub fn drain_pending_pongs(&mut self) -> Vec<(SocketAddr, u32, Pong, Instant)> {
+    pub fn drain_pending_pongs(&mut self) -> Vec<PendingPong> {
         std::mem::take(&mut self.pending_pongs)
+    }
+
+    pub fn drain_pending_session_events(&mut self) -> Vec<SessionTelemetryEvent> {
+        std::mem::take(&mut self.pending_session_events)
     }
 
     fn room_matches(&self, pkt_room_id: u64) -> bool {
         pkt_room_id == 0 || pkt_room_id == self.id
     }
 
-    fn validate_and_touch_session(
+    fn validate_and_touch_session_at(
         session: &mut ClientSession,
         pkt_epoch: u32,
         ack_snapshot_tick: u64,
         request_keyframe: bool,
         active_tick: u64,
         max_valid_ack: u64,
+        now: Instant,
     ) -> bool {
         if pkt_epoch == 0 && (session.client_capabilities != 0 || session.seen_nonzero_epoch) {
             return false;
@@ -392,7 +537,7 @@ impl Instance {
         if pkt_epoch != 0 {
             session.seen_nonzero_epoch = true;
         }
-        session.refresh_activity();
+        session.refresh_activity_at(now);
         if session.supports_delta_state() {
             if request_keyframe {
                 session.last_acked_snapshot_tick = 0;
@@ -589,11 +734,21 @@ impl Instance {
         })
     }
 
+    /// Handles a full `InboundClientPacket` using the current monotonic instant.
+    pub fn apply_inbound_packet(&mut self, pkt: InboundClientPacket) -> ApplyIntentResult {
+        self.apply_inbound_packet_at(pkt, Instant::now())
+    }
+
     /// Handles a full `InboundClientPacket` including envelope `timestamp`, `room_id`,
     /// `session_epoch`, `ack_snapshot_tick`, `request_keyframe`, and `received_at` for
     /// R1 delta tracking, R2/P1.1 room & epoch isolation, R3 access control, P1.2 replay
-    /// sanitization, P1.3 keyframe recovery, R6 sync semantics, and R8/P2.2 `Pong` RTT (ADR-0022).
-    pub fn apply_inbound_packet(&mut self, pkt: InboundClientPacket) -> ApplyIntentResult {
+    /// sanitization, P1.3 keyframe recovery, R6 sync semantics, R8/P2.2 `Pong` RTT (ADR-0022),
+    /// R4-04 occupied-address rejection, and R4-05 epoch telemetry events (ADR-0023).
+    pub fn apply_inbound_packet_at(
+        &mut self,
+        pkt: InboundClientPacket,
+        now: Instant,
+    ) -> ApplyIntentResult {
         let InboundClientPacket {
             addr,
             sequence_id,
@@ -625,192 +780,278 @@ impl Instance {
 
         let active_tick = self.active_tick;
         let max_valid_ack = self.last_simulated_tick.unwrap_or(0);
+        let now_utc_ms = current_utc_ms();
 
-        let (entity_id, player_name, join_result, join_capabilities) = match inner_intent {
-            Intent::Join(join_intent) => {
-                if join_intent.schema_version != SCHEMA_VERSION {
-                    return ApplyIntentResult::Rejected {
-                        reason: format!(
-                            "Version mismatch. Server expects schema_version {}",
-                            SCHEMA_VERSION
-                        ),
-                        replay_entry: None,
-                    };
-                }
-                let token_opt = if join_intent.session_token.trim().is_empty() {
-                    None
-                } else {
-                    Some(join_intent.session_token.trim())
-                };
-                if let Some(ref expected_access) = self.access_token {
-                    let valid_access = constant_time_eq(
-                        join_intent.access_token.trim().as_bytes(),
-                        expected_access.as_bytes(),
-                    );
-                    let valid_resume = token_opt.is_some_and(|tok| {
-                        self.tokens
-                            .get(tok)
-                            .is_some_and(|eid| self.entities.contains_key(eid))
-                    });
-                    if !valid_access && !valid_resume {
+        let (entity_id, player_name, join_result, join_capabilities, reject_scope) =
+            match inner_intent {
+                Intent::Join(join_intent) => {
+                    if join_intent.schema_version != SCHEMA_VERSION {
                         return ApplyIntentResult::Rejected {
-                            reason: "Invalid or missing room access token".to_string(),
+                            reason: format!(
+                                "Version mismatch. Server expects schema_version {}",
+                                SCHEMA_VERSION
+                            ),
                             replay_entry: None,
+                            scope: RejectionScope::Unbound,
                         };
                     }
-                }
-                let player_name = if join_intent.player_name.trim().is_empty() {
-                    format!("Player_{}", self.next_entity_id.get())
-                } else {
-                    join_intent.player_name.clone()
-                };
-                let res = self.handle_join_with_token(addr, player_name.clone(), token_opt);
-                let eid = res.entity_id();
-                (eid, player_name, Some(res), Some(join_intent.client_capabilities))
-            }
-            Intent::Disconnect(disconnect_intent) => {
-                let (entity_id, player_name) = {
-                    let Some(session) = self.sessions.get_mut(&addr) else {
-                        return ApplyIntentResult::Ok(None);
-                    };
-                    if !Self::validate_and_touch_session(
-                        session,
-                        pkt_epoch,
-                        ack_snapshot_tick,
-                        request_keyframe,
-                        active_tick,
-                        max_valid_ack,
-                    ) {
-                        return ApplyIntentResult::Ok(None);
-                    }
-                    (session.entity_id, session.player_name.clone())
-                };
-                self.handle_disconnect(addr, &disconnect_intent.reason);
-                (entity_id, player_name, None, None)
-            }
-            Intent::Ping(ping_intent) => {
-                if let Some(session) = self.sessions.get_mut(&addr) {
-                    if !Self::validate_and_touch_session(
-                        session,
-                        pkt_epoch,
-                        ack_snapshot_tick,
-                        request_keyframe,
-                        active_tick,
-                        max_valid_ack,
-                    ) {
-                        return ApplyIntentResult::Ok(None);
-                    }
-                    if ping_intent.client_rtt_us > 0 {
-                        session.last_reported_rtt_us = Some(ping_intent.client_rtt_us);
-                    }
-                    let server_tick = self.last_simulated_tick.unwrap_or(self.active_tick);
-                    self.pending_pongs.push((
-                        addr,
-                        session.session_epoch,
-                        Pong {
-                            client_sequence_id: sequence_id,
-                            client_timestamp: timestamp,
-                            server_tick,
-                            server_hold_us: 0,
-                        },
-                        received_at,
-                    ));
-                }
-                return ApplyIntentResult::Ok(None);
-            }
-            Intent::ObstacleSync(req) => {
-                let sync_target = if let Some(session) = self.sessions.get_mut(&addr) {
-                    if !Self::validate_and_touch_session(
-                        session,
-                        pkt_epoch,
-                        ack_snapshot_tick,
-                        request_keyframe,
-                        active_tick,
-                        max_valid_ack,
-                    ) {
-                        return ApplyIntentResult::Ok(None);
-                    }
-                    if !session.supports_versioned_obstacles() {
+                    let token_opt = if join_intent.session_token.trim().is_empty() {
                         None
                     } else {
-                        Some(session.session_epoch)
+                        Some(join_intent.session_token.trim())
+                    };
+                    if let Some(ref expected_access) = self.access_token {
+                        let valid_access = constant_time_eq(
+                            join_intent.access_token.trim().as_bytes(),
+                            expected_access.as_bytes(),
+                        );
+                        let valid_resume = token_opt.is_some_and(|tok| {
+                            self.tokens
+                                .get(tok)
+                                .is_some_and(|eid| self.entities.contains_key(eid))
+                        });
+                        if !valid_access && !valid_resume {
+                            return ApplyIntentResult::Rejected {
+                                reason: "Invalid or missing room access token".to_string(),
+                                replay_entry: None,
+                                scope: RejectionScope::Unbound,
+                            };
+                        }
                     }
-                } else {
-                    None
-                };
-
-                if let Some(epoch) = sync_target {
-                    let chunks = self.build_obstacle_sync_chunks();
-                    let send_all = req.missing_chunks.is_empty()
-                        || req.expected_version != self.obstacles_version;
-                    if send_all {
-                        if let Some(session) = self.sessions.get_mut(&addr) {
-                            session.last_pushed_obstacles_version = self.obstacles_version;
-                        }
-                        for chunk in chunks {
-                            self.pending_obstacle_chunks.push((addr, epoch, chunk));
-                        }
+                    let player_name = if join_intent.player_name.trim().is_empty() {
+                        format!("Player_{}", self.next_entity_id.get())
                     } else {
-                        let unique_indices: BTreeSet<u32> =
-                            req.missing_chunks.iter().copied().collect();
-                        for idx in unique_indices {
-                            if let Some(chunk) = chunks.get(idx as usize) {
-                                self.pending_obstacle_chunks
-                                    .push((addr, epoch, chunk.clone()));
-                            }
+                        join_intent.player_name.clone()
+                    };
+                    let res = match self.handle_join_with_token_internal(
+                        addr,
+                        player_name.clone(),
+                        token_opt,
+                        now,
+                        false,
+                    ) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return ApplyIntentResult::Rejected {
+                                reason: err.to_string(),
+                                replay_entry: None,
+                                scope: RejectionScope::Unbound,
+                            };
                         }
-                    }
+                    };
+                    let eid = res.entity_id();
+                    (
+                        eid,
+                        player_name,
+                        Some(res),
+                        Some(join_intent.client_capabilities),
+                        RejectionScope::Unbound,
+                    )
                 }
-                return ApplyIntentResult::Ok(None);
-            }
-            _ => {
-                let session = match self.sessions.get_mut(&addr) {
-                    Some(s) => s,
-                    None => return ApplyIntentResult::Ok(None),
-                };
-                if !Self::validate_and_touch_session(
-                    session,
-                    pkt_epoch,
-                    ack_snapshot_tick,
-                    request_keyframe,
-                    active_tick,
-                    max_valid_ack,
-                ) {
-                    return ApplyIntentResult::Ok(None);
-                }
-                let is_movement = matches!(inner_intent, Intent::Move(_) | Intent::MoveToPos(_));
-                if is_movement {
-                    self.network_diagnostics
-                        .movement_intents_received
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if sequence_id > 0 {
-                        if let Some(last_seq) = session.last_movement_sequence_id
-                            && sequence_id <= last_seq
-                        {
-                            if sequence_id < last_seq {
-                                self.network_diagnostics
-                                    .stale_movement_dropped
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            } else {
-                                self.network_diagnostics
-                                    .duplicate_movement_dropped
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            crate::log_debug!(
-                                "Network",
-                                "Dropping stale/duplicate movement intent for EntityId {} (seq {} <= last {})",
-                                session.entity_id,
-                                sequence_id,
-                                last_seq
-                            );
+                Intent::Disconnect(disconnect_intent) => {
+                    let (entity_id, player_name, session_epoch) = {
+                        let Some(session) = self.sessions.get_mut(&addr) else {
+                            return ApplyIntentResult::Ok(None);
+                        };
+                        if !Self::validate_and_touch_session_at(
+                            session,
+                            pkt_epoch,
+                            ack_snapshot_tick,
+                            request_keyframe,
+                            active_tick,
+                            max_valid_ack,
+                            now,
+                        ) {
                             return ApplyIntentResult::Ok(None);
                         }
-                        session.last_movement_sequence_id = Some(sequence_id);
-                    }
+                        (
+                            session.entity_id,
+                            session.player_name.clone(),
+                            session.session_epoch,
+                        )
+                    };
+                    self.handle_disconnect_at(addr, &disconnect_intent.reason, now_utc_ms);
+                    (
+                        entity_id,
+                        player_name,
+                        None,
+                        None,
+                        RejectionScope::SessionBound {
+                            room_id: self.id,
+                            session_epoch,
+                        },
+                    )
                 }
-                (session.entity_id, String::new(), None, None)
-            }
-        };
+                Intent::Ping(ping_intent) => {
+                    if let Some(session) = self.sessions.get_mut(&addr) {
+                        if !Self::validate_and_touch_session_at(
+                            session,
+                            pkt_epoch,
+                            ack_snapshot_tick,
+                            request_keyframe,
+                            active_tick,
+                            max_valid_ack,
+                            now,
+                        ) {
+                            return ApplyIntentResult::Ok(None);
+                        }
+                        let session_id = session.session_id;
+                        let session_epoch = session.session_epoch;
+                        if ping_intent.client_rtt_us > 0 {
+                            session.last_reported_rtt_us = Some(ping_intent.client_rtt_us);
+                            self.pending_session_events.push(
+                                SessionTelemetryEvent::RttReported {
+                                    session_id,
+                                    session_epoch,
+                                    rtt_us: ping_intent.client_rtt_us,
+                                },
+                            );
+                        }
+                        let server_tick = self.last_simulated_tick.unwrap_or(self.active_tick);
+                        self.pending_pongs.push(PendingPong {
+                            addr,
+                            session_id,
+                            session_epoch,
+                            pong: Pong {
+                                client_sequence_id: sequence_id,
+                                client_timestamp: timestamp,
+                                server_tick,
+                                server_hold_us: 0,
+                            },
+                            received_at,
+                        });
+                        self.pending_session_events.push(SessionTelemetryEvent::PongQueued {
+                            session_id,
+                            session_epoch,
+                        });
+                    }
+                    return ApplyIntentResult::Ok(None);
+                }
+                Intent::ObstacleSync(req) => {
+                    let sync_target = if let Some(session) = self.sessions.get_mut(&addr) {
+                        if !Self::validate_and_touch_session_at(
+                            session,
+                            pkt_epoch,
+                            ack_snapshot_tick,
+                            request_keyframe,
+                            active_tick,
+                            max_valid_ack,
+                            now,
+                        ) {
+                            return ApplyIntentResult::Ok(None);
+                        }
+                        if !session.supports_versioned_obstacles() {
+                            None
+                        } else {
+                            Some(session.session_epoch)
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(epoch) = sync_target {
+                        let chunks = self.build_obstacle_sync_chunks();
+                        let send_all = req.missing_chunks.is_empty()
+                            || req.expected_version != self.obstacles_version;
+                        if send_all {
+                            if let Some(session) = self.sessions.get_mut(&addr) {
+                                session.last_pushed_obstacles_version = self.obstacles_version;
+                            }
+                            for chunk in chunks {
+                                self.pending_obstacle_chunks.push((addr, epoch, chunk));
+                            }
+                        } else {
+                            let unique_indices: BTreeSet<u32> =
+                                req.missing_chunks.iter().copied().collect();
+                            for idx in unique_indices {
+                                if let Some(chunk) = chunks.get(idx as usize) {
+                                    self.pending_obstacle_chunks
+                                        .push((addr, epoch, chunk.clone()));
+                                }
+                            }
+                        }
+                    }
+                    return ApplyIntentResult::Ok(None);
+                }
+                _ => {
+                    let session = match self.sessions.get_mut(&addr) {
+                        Some(s) => s,
+                        None => return ApplyIntentResult::Ok(None),
+                    };
+                    if !Self::validate_and_touch_session_at(
+                        session,
+                        pkt_epoch,
+                        ack_snapshot_tick,
+                        request_keyframe,
+                        active_tick,
+                        max_valid_ack,
+                        now,
+                    ) {
+                        return ApplyIntentResult::Ok(None);
+                    }
+                    let session_id = session.session_id;
+                    let session_epoch = session.session_epoch;
+                    let is_movement =
+                        matches!(inner_intent, Intent::Move(_) | Intent::MoveToPos(_));
+                    if is_movement {
+                        self.network_diagnostics
+                            .movement_intents_received
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.pending_session_events.push(
+                            SessionTelemetryEvent::MovementReceived {
+                                session_id,
+                                session_epoch,
+                            },
+                        );
+                        if sequence_id > 0 {
+                            if let Some(last_seq) = session.last_movement_sequence_id
+                                && sequence_id <= last_seq
+                            {
+                                if sequence_id < last_seq {
+                                    self.network_diagnostics
+                                        .stale_movement_dropped
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    self.pending_session_events.push(
+                                        SessionTelemetryEvent::StaleMovementDropped {
+                                            session_id,
+                                            session_epoch,
+                                        },
+                                    );
+                                } else {
+                                    self.network_diagnostics
+                                        .duplicate_movement_dropped
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    self.pending_session_events.push(
+                                        SessionTelemetryEvent::DuplicateMovementDropped {
+                                            session_id,
+                                            session_epoch,
+                                        },
+                                    );
+                                }
+                                crate::log_debug!(
+                                    "Network",
+                                    "Dropping stale/duplicate movement intent for EntityId {} (seq {} <= last {})",
+                                    session.entity_id,
+                                    sequence_id,
+                                    last_seq
+                                );
+                                return ApplyIntentResult::Ok(None);
+                            }
+                            session.last_movement_sequence_id = Some(sequence_id);
+                        }
+                    }
+                    (
+                        session.entity_id,
+                        String::new(),
+                        None,
+                        None,
+                        RejectionScope::SessionBound {
+                            room_id: self.id,
+                            session_epoch,
+                        },
+                    )
+                }
+            };
 
         let is_resume = join_result.as_ref().is_some_and(JoinResult::is_resume);
 
@@ -823,10 +1064,19 @@ impl Instance {
         ) {
             crate::world::intent_handler::IntentResult::Ok => {
                 if let Some(ref res) = join_result {
-                    let epoch = self
+                    let (session_id, epoch) = self
                         .sessions
                         .get(&addr)
-                        .map_or(0, |s| s.session_epoch);
+                        .map_or((0, 0), |s| (s.session_id, s.session_epoch));
+                    if !res.is_resume() && session_id != 0 {
+                        self.pending_session_events
+                            .push(SessionTelemetryEvent::EpochOpened {
+                                session_id,
+                                session_epoch: epoch,
+                                entity_id,
+                                at_utc_ms: now_utc_ms,
+                            });
+                    }
                     self.pending_responses.push((
                         addr,
                         epoch,
@@ -889,6 +1139,7 @@ impl Instance {
                 return ApplyIntentResult::Rejected {
                     reason,
                     replay_entry,
+                    scope: reject_scope,
                 };
             }
             crate::world::intent_handler::IntentResult::FatalError(e) => {
@@ -925,33 +1176,87 @@ impl Instance {
     /// Explicit client join without a resume token (preserved for direct Rust callers/tests).
     pub fn handle_join(&mut self, addr: SocketAddr, player_name: String) -> u64 {
         self.handle_join_with_token(addr, player_name, None)
+            .expect("handle_join failed; use handle_join_with_token for fallible admission")
             .entity_id()
     }
 
     /// Client join supporting `session_token`-based Session Resume across IP/port or socket changes.
+    /// Enforces `max_players` and R4-04 occupied-address rejection before mutating state.
     pub fn handle_join_with_token(
         &mut self,
         addr: SocketAddr,
         player_name: String,
         token: Option<&str>,
-    ) -> JoinResult {
-        if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty())
+    ) -> Result<JoinResult, JoinError> {
+        self.handle_join_with_token_at(addr, player_name, token, Instant::now())
+    }
+
+    /// Controlled-clock variant of [`Instance::handle_join_with_token`].
+    pub fn handle_join_with_token_at(
+        &mut self,
+        addr: SocketAddr,
+        player_name: String,
+        token: Option<&str>,
+        now: Instant,
+    ) -> Result<JoinResult, JoinError> {
+        self.handle_join_with_token_internal(addr, player_name, token, now, true)
+    }
+
+    fn handle_join_with_token_internal(
+        &mut self,
+        addr: SocketAddr,
+        player_name: String,
+        token: Option<&str>,
+        now: Instant,
+        emit_fresh_open: bool,
+    ) -> Result<JoinResult, JoinError> {
+        let now_utc_ms = current_utc_ms();
+        let trimmed_token = token.map(str::trim).filter(|t| !t.is_empty());
+
+        let mut stale_token_to_remove: Option<(String, u64)> = None;
+
+        if let Some(tok) = trimmed_token
             && let Some(&entity_id) = self.tokens.get(tok)
         {
             if self.entities.contains_key(&entity_id) {
-                if let Some(mut session) = self.disconnected_sessions.remove(&entity_id) {
+                // Grace-period resume: slot is reserved, address is free unless occupied by another active session.
+                if self.disconnected_sessions.contains_key(&entity_id) {
+                    if self.sessions.contains_key(&addr) {
+                        return Err(JoinError::AddressOccupied);
+                    }
+                    let mut session = self
+                        .disconnected_sessions
+                        .remove(&entity_id)
+                        .expect("grace session verified present");
+                    let old_session_id = session.session_id;
+                    let old_epoch = session.session_epoch;
+                    let new_epoch = allocate_session_epoch();
                     session.addr = addr;
                     session.state = SessionState::Active;
-                    session.session_epoch = allocate_session_epoch();
+                    session.session_epoch = new_epoch;
                     session.seen_nonzero_epoch = false;
                     session.last_movement_sequence_id = None;
                     session.last_acked_snapshot_tick = 0;
                     session.keyframe_floor_tick = self.active_tick;
                     session.last_pushed_obstacles_version = 0;
-                    session.refresh_activity();
+                    session.refresh_activity_at(now);
                     let session_token = session.session_token.clone();
                     self.sessions.insert(addr, session);
                     self.entity_to_addr.insert(entity_id, addr);
+                    self.pending_session_events
+                        .push(SessionTelemetryEvent::EpochClosed {
+                            session_id: old_session_id,
+                            session_epoch: old_epoch,
+                            reason: SessionEpochEndReason::ResumeReplace,
+                            at_utc_ms: now_utc_ms,
+                        });
+                    self.pending_session_events
+                        .push(SessionTelemetryEvent::EpochOpened {
+                            session_id: old_session_id,
+                            session_epoch: new_epoch,
+                            entity_id,
+                            at_utc_ms: now_utc_ms,
+                        });
                     crate::log_info!(
                         "Session",
                         "Resumed grace-period session for '{}' (EntityId {}) at {}",
@@ -959,72 +1264,139 @@ impl Instance {
                         entity_id,
                         addr
                     );
-                    return JoinResult::Resumed {
+                    return Ok(JoinResult::Resumed {
                         entity_id,
                         session_token,
-                    };
+                    });
                 }
 
+                // Active session identified by valid token.
                 if let Some(&old_addr) = self.entity_to_addr.get(&entity_id)
-                    && let Some(mut session) = self.sessions.remove(&old_addr)
+                    && self.sessions.contains_key(&old_addr)
                 {
                     let rebind_socket = old_addr != addr;
-                    session.addr = addr;
-                    session.state = SessionState::Active;
                     if rebind_socket {
-                        session.session_epoch = allocate_session_epoch();
+                        // R4-04: Reject BEFORE removing old_addr if destination belongs to another active session.
+                        if self.sessions.contains_key(&addr) {
+                            return Err(JoinError::AddressOccupied);
+                        }
+                        let mut session = self
+                            .sessions
+                            .remove(&old_addr)
+                            .expect("active session verified present");
+                        let old_session_id = session.session_id;
+                        let old_epoch = session.session_epoch;
+                        let new_epoch = allocate_session_epoch();
+                        session.addr = addr;
+                        session.state = SessionState::Active;
+                        session.session_epoch = new_epoch;
                         session.seen_nonzero_epoch = false;
                         session.last_movement_sequence_id = None;
                         session.last_pushed_obstacles_version = 0;
+                        session.last_acked_snapshot_tick = 0;
+                        session.keyframe_floor_tick = self.active_tick;
+                        session.refresh_activity_at(now);
+                        let session_token = session.session_token.clone();
+                        self.sessions.insert(addr, session);
+                        self.entity_to_addr.insert(entity_id, addr);
+                        self.pending_session_events
+                            .push(SessionTelemetryEvent::EpochClosed {
+                                session_id: old_session_id,
+                                session_epoch: old_epoch,
+                                reason: SessionEpochEndReason::Rebind,
+                                at_utc_ms: now_utc_ms,
+                            });
+                        self.pending_session_events
+                            .push(SessionTelemetryEvent::EpochOpened {
+                                session_id: old_session_id,
+                                session_epoch: new_epoch,
+                                entity_id,
+                                at_utc_ms: now_utc_ms,
+                            });
+                        crate::log_info!(
+                            "Session",
+                            "Rebound active session for '{}' (EntityId {}) from {} to {}",
+                            player_name,
+                            entity_id,
+                            old_addr,
+                            addr
+                        );
+                        return Ok(JoinResult::Resumed {
+                            entity_id,
+                            session_token,
+                        });
+                    } else {
+                        // Same-address active rejoin: preserve epoch, movement seq, and telemetry epoch.
+                        let session = self
+                            .sessions
+                            .get_mut(&old_addr)
+                            .expect("active session verified present");
+                        session.state = SessionState::Active;
+                        session.last_acked_snapshot_tick = 0;
+                        session.keyframe_floor_tick = self.active_tick;
+                        session.refresh_activity_at(now);
+                        let session_token = session.session_token.clone();
+                        crate::log_info!(
+                            "Session",
+                            "Re-joined active session for '{}' (EntityId {}) at {}",
+                            player_name,
+                            entity_id,
+                            addr
+                        );
+                        return Ok(JoinResult::Resumed {
+                            entity_id,
+                            session_token,
+                        });
                     }
-                    session.last_acked_snapshot_tick = 0;
-                    session.keyframe_floor_tick = self.active_tick;
-                    session.refresh_activity();
-                    let session_token = session.session_token.clone();
-                    self.sessions.insert(addr, session);
-                    self.entity_to_addr.insert(entity_id, addr);
-                    crate::log_info!(
-                        "Session",
-                        "Rebound active session for '{}' (EntityId {}) from {} to {}",
-                        player_name,
-                        entity_id,
-                        old_addr,
-                        addr
-                    );
-                    return JoinResult::Resumed {
-                        entity_id,
-                        session_token,
-                    };
                 }
             } else {
-                // Stale token whose entity no longer exists; clean up before fresh join
-                self.tokens.remove(tok);
-                self.disconnected_sessions.remove(&entity_id);
+                // Defer stale token cleanup until after capacity check so a rejected fresh join mutates nothing.
+                stale_token_to_remove = Some((tok.to_string(), entity_id));
             }
         }
 
+        // Same-address active rejoin (no valid foreign token). Allowed at capacity.
         if let Some(session) = self.sessions.get_mut(&addr) {
             session.player_name = player_name.clone();
             session.last_acked_snapshot_tick = 0;
             session.keyframe_floor_tick = self.active_tick;
-            session.refresh_activity();
-            if let Some(entity) = self.entities.get_mut(&session.entity_id)
+            session.refresh_activity_at(now);
+            let session_entity_id = session.entity_id;
+            let session_player_name = session.player_name.clone();
+            let session_token = session.session_token.clone();
+            if let Some(entity) = self.entities.get_mut(&session_entity_id)
                 && entity.name != player_name
             {
                 entity.name = player_name;
                 entity.name_changed_tick = self.active_tick;
             }
+            if let Some((stale_tok, stale_eid)) = stale_token_to_remove {
+                self.tokens.remove(&stale_tok);
+                self.disconnected_sessions.remove(&stale_eid);
+            }
             crate::log_info!(
                 "Session",
                 "Client {} re-joined as '{}' (EntityId {})",
                 addr,
-                session.player_name,
-                session.entity_id
+                session_player_name,
+                session_entity_id
             );
-            return JoinResult::Resumed {
-                entity_id: session.entity_id,
-                session_token: session.session_token.clone(),
-            };
+            return Ok(JoinResult::Resumed {
+                entity_id: session_entity_id,
+                session_token,
+            });
+        }
+
+        // Fresh admission (including expired/stale token treated as fresh join): check capacity first.
+        if let Some(cap) = self.max_players
+            && self.occupied_player_slots() >= cap
+        {
+            return Err(JoinError::RoomFull { max_players: cap });
+        }
+
+        if let Some((stale_tok, stale_eid)) = stale_token_to_remove {
+            self.tokens.remove(&stale_tok);
+            self.disconnected_sessions.remove(&stale_eid);
         }
 
         let entity_id = self.allocate_entity_id();
@@ -1034,13 +1406,14 @@ impl Instance {
 
         let session_epoch = allocate_session_epoch();
         let session_token = self.generate_session_token(session_id, entity_id);
-        let session = ClientSession::new(
+        let session = ClientSession::new_at(
             session_id,
             addr,
             entity_id,
             player_name.clone(),
             session_token.clone(),
             session_epoch,
+            now,
         );
         let mut entity = Entity::new(entity_id, player_name.clone(), EntityType::Player)
             .with_default_navigation(I16F16::from_num(1), I16F16::from_num(1))
@@ -1052,6 +1425,16 @@ impl Instance {
         self.entity_to_addr.insert(entity_id, addr);
         self.tokens.insert(session_token.clone(), entity_id);
 
+        if emit_fresh_open {
+            self.pending_session_events
+                .push(SessionTelemetryEvent::EpochOpened {
+                    session_id,
+                    session_epoch,
+                    entity_id,
+                    at_utc_ms: now_utc_ms,
+                });
+        }
+
         crate::log_info!(
             "Session",
             "Client {} joined as '{}' (SessionId {}, EntityId {})",
@@ -1060,19 +1443,30 @@ impl Instance {
             session_id,
             entity_id
         );
-        JoinResult::Joined {
+        Ok(JoinResult::Joined {
             entity_id,
             session_token,
-        }
+        })
     }
 
     /// Explicit client disconnect
     pub fn handle_disconnect(&mut self, addr: SocketAddr, reason: &str) {
+        self.handle_disconnect_at(addr, reason, current_utc_ms());
+    }
+
+    fn handle_disconnect_at(&mut self, addr: SocketAddr, reason: &str, at_utc_ms: u64) {
         if let Some(mut session) = self.sessions.remove(&addr) {
             session.state = SessionState::Disconnected;
             self.entity_to_addr.remove(&session.entity_id);
             self.tokens.remove(&session.session_token);
             self.disconnected_sessions.remove(&session.entity_id);
+            self.pending_session_events
+                .push(SessionTelemetryEvent::EpochClosed {
+                    session_id: session.session_id,
+                    session_epoch: session.session_epoch,
+                    reason: SessionEpochEndReason::Disconnect,
+                    at_utc_ms,
+                });
             // We do not remove the entity from self.entities here, to allow on_player_leave
             // to access its properties. The intent handler will issue a DestroyEntity command.
             let display_reason = if reason.trim().is_empty() {
@@ -1213,11 +1607,19 @@ impl Instance {
         let mut stopped_entity_ids = Vec::new();
         let mut grace_state_changed = false;
         let mut expired_entities = Vec::new();
+        let now_utc_ms = current_utc_ms();
         for (addr, entity_id, player_name) in timed_out_addrs {
             if let Some(mut session) = self.sessions.remove(&addr) {
                 self.entity_to_addr.remove(&entity_id);
                 if grace_secs == 0 {
                     self.tokens.remove(&session.session_token);
+                    self.pending_session_events
+                        .push(SessionTelemetryEvent::EpochClosed {
+                            session_id: session.session_id,
+                            session_epoch: session.session_epoch,
+                            reason: SessionEpochEndReason::Timeout,
+                            at_utc_ms: now_utc_ms,
+                        });
                     expired_entities.push((entity_id, player_name.clone()));
                     crate::log_info!(
                         "Session",
@@ -1228,6 +1630,7 @@ impl Instance {
                         timeout_secs
                     );
                 } else {
+                    // R4-05: Entering grace period leaves the epoch pending until resume, expiry, or shutdown.
                     session.state = SessionState::GracePeriod { entered_at: now };
                     if self.apply_stop_movement(entity_id).unwrap_or(false) {
                         grace_state_changed = true;
@@ -1259,6 +1662,13 @@ impl Instance {
         for entity_id in expired_grace_ids {
             if let Some(session) = self.disconnected_sessions.remove(&entity_id) {
                 self.tokens.remove(&session.session_token);
+                self.pending_session_events
+                    .push(SessionTelemetryEvent::EpochClosed {
+                        session_id: session.session_id,
+                        session_epoch: session.session_epoch,
+                        reason: SessionEpochEndReason::GraceExpired,
+                        at_utc_ms: now_utc_ms,
+                    });
                 if self.entities.contains_key(&entity_id) {
                     expired_entities.push((entity_id, session.player_name.clone()));
                 }
@@ -2364,5 +2774,241 @@ mod tests {
         assert_eq!(resume_responses[0].0, addr2);
         assert_eq!(resume_responses[0].2.sequence_id, 99);
         assert_eq!(resume_responses[0].2.status, "resumed");
+    }
+
+    fn make_join_pkt(
+        addr: SocketAddr,
+        seq: u64,
+        name: &str,
+        schema_version: u32,
+        session_token: &str,
+        access_token: &str,
+        caps: u32,
+    ) -> InboundClientPacket {
+        InboundClientPacket {
+            addr,
+            sequence_id: seq,
+            timestamp: 0,
+            room_id: 1,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: Instant::now(),
+            intent: ClientIntent {
+                intent: Some(client_intent::Intent::Join(JoinIntent {
+                    player_name: name.to_string(),
+                    schema_version,
+                    session_token: session_token.to_string(),
+                    client_capabilities: caps,
+                    access_token: access_token.to_string(),
+                })),
+            },
+        }
+    }
+
+    #[test]
+    fn test_max_players_validation_and_admission_matrix() {
+        assert!(Instance::new(1, 30, 10, 42).try_with_max_players(0).is_err());
+
+        let mut inst = Instance::new(1, 30, 10, 42)
+            .with_grace_period_secs(30)
+            .try_with_max_players(2)
+            .unwrap();
+        let a1: SocketAddr = "127.0.0.1:44001".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:44002".parse().unwrap();
+        let a3: SocketAddr = "127.0.0.1:44003".parse().unwrap();
+        let a4: SocketAddr = "127.0.0.1:44004".parse().unwrap();
+
+        let r1 = inst.handle_join_with_token(a1, "A".into(), None).unwrap();
+        let tok_a = r1.session_token().to_string();
+        let epoch_a = inst.get_session(&a1).unwrap().session_epoch;
+        inst.sessions.get_mut(&a1).unwrap().last_movement_sequence_id = Some(77);
+        inst.sessions.get_mut(&a1).unwrap().last_acked_snapshot_tick = 12;
+
+        let _r2 = inst.handle_join_with_token(a2, "B".into(), None).unwrap();
+        assert_eq!(inst.occupied_player_slots(), 2);
+
+        // Fresh join at capacity rejected without mutating IDs or entities.
+        let before_next_entity = inst.next_entity_id.get();
+        let err = inst
+            .handle_join_with_token(a3, "C".into(), None)
+            .unwrap_err();
+        assert_eq!(err, JoinError::RoomFull { max_players: 2 });
+        assert_eq!(inst.next_entity_id.get(), before_next_entity);
+        assert_eq!(inst.entities.len(), 2);
+
+        // Inbound fresh join at capacity returns Unbound rejection with no replay entry.
+        let res = inst.apply_inbound_packet(make_join_pkt(a3, 1, "C", SCHEMA_VERSION, "", "", 0));
+        assert!(matches!(
+            res,
+            ApplyIntentResult::Rejected {
+                replay_entry: None,
+                scope: RejectionScope::Unbound,
+                ..
+            }
+        ));
+
+        // Same-address active rejoin allowed at capacity; preserves epoch & movement seq, resets snapshot baseline.
+        let rejoin = inst
+            .handle_join_with_token(a1, "A".into(), Some(&tok_a))
+            .unwrap();
+        assert!(rejoin.is_resume());
+        let sess_a = inst.get_session(&a1).unwrap();
+        assert_eq!(sess_a.session_epoch, epoch_a);
+        assert_eq!(sess_a.last_movement_sequence_id, Some(77));
+        assert_eq!(sess_a.last_acked_snapshot_tick, 0);
+
+        // Active rebind to free address allowed at capacity; allocates new epoch.
+        let rebind = inst
+            .handle_join_with_token(a3, "A".into(), Some(&tok_a))
+            .unwrap();
+        assert!(rebind.is_resume());
+        assert_ne!(inst.get_session(&a3).unwrap().session_epoch, epoch_a);
+        assert_eq!(inst.occupied_player_slots(), 2);
+
+        // Grace period reserves slot; fresh join at capacity is still rejected.
+        let t0 = inst.get_session(&a3).unwrap().last_seen;
+        let _ = inst
+            .sweep_timeouts_for_loop_outcome_at(t0 + std::time::Duration::from_secs(11))
+            .unwrap();
+        assert_eq!(inst.sessions.len(), 0);
+        assert_eq!(inst.disconnected_sessions.len(), 2);
+        assert_eq!(inst.occupied_player_slots(), 2);
+        assert_eq!(
+            inst.handle_join_with_token(a4, "D".into(), None)
+                .unwrap_err(),
+            JoinError::RoomFull { max_players: 2 }
+        );
+
+        // Grace resume to free address allowed at capacity.
+        let resumed = inst
+            .handle_join_with_token(a4, "A".into(), Some(&tok_a))
+            .unwrap();
+        assert!(resumed.is_resume());
+        assert_eq!(inst.occupied_player_slots(), 2);
+    }
+
+    #[test]
+    fn test_r404_occupied_address_rejection_and_recovery() {
+        for max_players in [Some(2), Some(8)] {
+            let mut inst = Instance::new(1, 30, 10, 42)
+                .with_grace_period_secs(30)
+                .with_access_token("secret_invite");
+            inst.set_max_players(max_players).unwrap();
+
+            let script = r#"
+                JOIN_CALLS = 0
+                function on_player_join(id)
+                    JOIN_CALLS = JOIN_CALLS + 1
+                end
+            "#;
+            inst.load_script(script).unwrap();
+
+            let addr_a: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+            let addr_b: SocketAddr = "127.0.0.1:45002".parse().unwrap();
+            let addr_free: SocketAddr = "127.0.0.1:45003".parse().unwrap();
+
+            let t0 = Instant::now();
+            let join_a = inst
+                .handle_join_with_token_at(addr_a, "Alice".into(), None, t0)
+                .unwrap();
+            let tok_a = join_a.session_token().to_string();
+            let epoch_a = inst.get_session(&addr_a).unwrap().session_epoch;
+            let _join_b = inst
+                .handle_join_with_token_at(addr_b, "Bob".into(), None, t0)
+                .unwrap();
+            let epoch_b = inst.get_session(&addr_b).unwrap().session_epoch;
+            let id_b = inst.get_session(&addr_b).unwrap().entity_id;
+
+            // Active A trying to rebind to active B's address (direct + inbound) must fail cleanly.
+            let next_eid_before = inst.next_entity_id.get();
+            assert_eq!(
+                inst.handle_join_with_token_at(addr_b, "Alice".into(), Some(&tok_a), t0)
+                    .unwrap_err(),
+                JoinError::AddressOccupied
+            );
+            assert_eq!(inst.next_entity_id.get(), next_eid_before);
+            assert_eq!(inst.get_session(&addr_a).unwrap().session_epoch, epoch_a);
+            assert_eq!(inst.get_session(&addr_b).unwrap().session_epoch, epoch_b);
+            assert_eq!(inst.get_session(&addr_b).unwrap().entity_id, id_b);
+
+            let inbound_res = inst.apply_inbound_packet_at(
+                make_join_pkt(addr_b, 99, "Alice", SCHEMA_VERSION, &tok_a, "", 0),
+                t0,
+            );
+            match inbound_res {
+                ApplyIntentResult::Rejected {
+                    reason,
+                    replay_entry,
+                    scope,
+                } => {
+                    assert!(replay_entry.is_none());
+                    assert_eq!(scope, RejectionScope::Unbound);
+                    assert!(!reason.contains(&tok_a));
+                    assert!(!reason.contains(&epoch_b.to_string()));
+                }
+                other => panic!("Expected Rejected, got {other:?}"),
+            }
+
+            // Schema & auth checks still run before conflict disclosure.
+            let bad_ver = inst.apply_inbound_packet_at(
+                make_join_pkt(addr_b, 100, "Alice", 999, &tok_a, "", 0),
+                t0,
+            );
+            assert!(matches!(
+                bad_ver,
+                ApplyIntentResult::Rejected {
+                    reason,
+                    replay_entry: None,
+                    scope: RejectionScope::Unbound,
+                } if reason.contains("Version mismatch")
+            ));
+            let bad_auth = inst.apply_inbound_packet_at(
+                make_join_pkt(addr_b, 101, "Alice", SCHEMA_VERSION, "bad_tok", "", 0),
+                t0,
+            );
+            assert!(matches!(
+                bad_auth,
+                ApplyIntentResult::Rejected {
+                    reason,
+                    replay_entry: None,
+                    scope: RejectionScope::Unbound,
+                } if reason.contains("access token")
+            ));
+
+            // Grace A trying to resume at active B's address must also fail cleanly.
+            inst.sessions.get_mut(&addr_b).unwrap().last_seen =
+                t0 + std::time::Duration::from_secs(5);
+            let _ = inst
+                .sweep_timeouts_for_loop_outcome_at(t0 + std::time::Duration::from_secs(11))
+                .unwrap();
+            assert!(inst.disconnected_sessions.contains_key(&join_a.entity_id()));
+            assert!(inst.sessions.contains_key(&addr_b));
+
+            let grace_err = inst
+                .handle_join_with_token_at(addr_b, "Alice".into(), Some(&tok_a), t0)
+                .unwrap_err();
+            assert_eq!(grace_err, JoinError::AddressOccupied);
+            assert!(inst.disconnected_sessions.contains_key(&join_a.entity_id()));
+            assert_eq!(inst.get_session(&addr_b).unwrap().session_epoch, epoch_b);
+
+            // Retry A at a free address succeeds without new invite and assigns a new epoch.
+            let retry = inst
+                .handle_join_with_token_at(addr_free, "Alice".into(), Some(&tok_a), t0)
+                .unwrap();
+            assert!(retry.is_resume());
+            assert_eq!(retry.entity_id(), join_a.entity_id());
+            assert_ne!(inst.get_session(&addr_free).unwrap().session_epoch, epoch_a);
+            assert_eq!(inst.get_session(&addr_b).unwrap().session_epoch, epoch_b);
+            assert_eq!(inst.occupied_player_slots(), 2);
+
+            let joins: i64 = inst
+                .script_engine
+                .lua()
+                .globals()
+                .get("JOIN_CALLS")
+                .unwrap();
+            assert_eq!(joins, 0, "on_player_join must not run on conflicts or resume");
+        }
     }
 }

@@ -46,6 +46,7 @@ fn apply_and_collect(
         ApplyIntentResult::Rejected {
             reason,
             replay_entry,
+            ..
         } => {
             if let Some(e) = replay_entry {
                 entries.push(e);

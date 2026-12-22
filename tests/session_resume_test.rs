@@ -247,7 +247,9 @@ fn test_session_resume_rebinds_active_session_without_timeout() {
     let addr1: SocketAddr = "127.0.0.1:41001".parse().unwrap();
     let addr2: SocketAddr = "127.0.0.1:41002".parse().unwrap();
 
-    let res1 = instance.handle_join_with_token(addr1, "WiFiPlayer".to_string(), None);
+    let res1 = instance
+        .handle_join_with_token(addr1, "WiFiPlayer".to_string(), None)
+        .unwrap();
     let (id1, tok1) = match res1 {
         JoinResult::Joined {
             entity_id,
@@ -259,8 +261,9 @@ fn test_session_resume_rebinds_active_session_without_timeout() {
     assert_eq!(instance.sessions.len(), 1);
 
     // Simulate network switch (Wi-Fi -> 4G) sending token immediately from addr2
-    let res2 =
-        instance.handle_join_with_token(addr2, "WiFiPlayer".to_string(), Some(tok1.as_str()));
+    let res2 = instance
+        .handle_join_with_token(addr2, "WiFiPlayer".to_string(), Some(tok1.as_str()))
+        .unwrap();
     assert_eq!(
         res2,
         JoinResult::Resumed {
@@ -288,7 +291,9 @@ fn test_grace_period_expiry_destroys_entity_and_invalidates_token() {
     let addr1: SocketAddr = "127.0.0.1:42001".parse().unwrap();
     let addr2: SocketAddr = "127.0.0.1:42002".parse().unwrap();
 
-    let res = instance.handle_join_with_token(addr1, "Drifter".to_string(), None);
+    let res = instance
+        .handle_join_with_token(addr1, "Drifter".to_string(), None)
+        .unwrap();
     let token = res.session_token().to_string();
     instance.entities.get_mut(&1).unwrap().velocity =
         loci2d::world::fixed_point::DeterministicVector2::new(I16F16::from_num(3), I16F16::ZERO);
@@ -318,7 +323,9 @@ fn test_grace_period_expiry_destroys_entity_and_invalidates_token() {
     assert_eq!(leaves, 1);
 
     // Attempting to resume with expired token must allocate a fresh entity
-    let fresh = instance.handle_join_with_token(addr2, "Drifter".to_string(), Some(&token));
+    let fresh = instance
+        .handle_join_with_token(addr2, "Drifter".to_string(), Some(&token))
+        .unwrap();
     assert!(matches!(fresh, JoinResult::Joined { entity_id: 2, .. }));
 }
 
@@ -357,6 +364,8 @@ fn test_explicit_disconnect_invalidates_session_token() {
     assert_eq!(instance.disconnected_sessions.len(), 0);
 
     // Rejoining with old token starts a fresh session
-    let fresh = instance.handle_join_with_token(addr2, "Quitter".to_string(), Some(&token));
+    let fresh = instance
+        .handle_join_with_token(addr2, "Quitter".to_string(), Some(&token))
+        .unwrap();
     assert!(matches!(fresh, JoinResult::Joined { entity_id: 2, .. }));
 }

@@ -57,7 +57,26 @@ impl ClientSession {
         session_token: String,
         session_epoch: u32,
     ) -> Self {
-        let now = Instant::now();
+        Self::new_at(
+            session_id,
+            addr,
+            entity_id,
+            player_name,
+            session_token,
+            session_epoch,
+            Instant::now(),
+        )
+    }
+
+    pub fn new_at(
+        session_id: u64,
+        addr: SocketAddr,
+        entity_id: u64,
+        player_name: String,
+        session_token: String,
+        session_epoch: u32,
+        now: Instant,
+    ) -> Self {
         Self {
             session_id,
             addr,
@@ -86,9 +105,14 @@ impl ClientSession {
         (self.client_capabilities & crate::network::CAP_DELTA_STATE) != 0
     }
 
+    /// Update the heartbeat timestamp using an explicit monotonic instant `now`.
+    pub fn refresh_activity_at(&mut self, now: Instant) {
+        self.last_seen = now;
+    }
+
     /// Update the heartbeat timestamp when any valid packet is received.
     pub fn refresh_activity(&mut self) {
-        self.last_seen = Instant::now();
+        self.refresh_activity_at(Instant::now());
     }
 
     /// Check if an active session has exceeded the inactivity timeout threshold at `now`.

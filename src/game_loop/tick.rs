@@ -1,10 +1,10 @@
 use crate::network::InboundClientPacket;
 use crate::network::packets::{
-    MAX_UDP_DATAGRAM_BYTES, Pong, ServerPacket, encode_or_fragment_world_state_packets,
+    MAX_UDP_DATAGRAM_BYTES, ServerPacket, encode_or_fragment_world_state_packets,
     encode_world_state_server_packet, server_packet,
 };
 use crate::replay::{CsvTelemetryWriter, ReplayRecordError, ReplayRecorder};
-use crate::world::instance::Instance;
+use crate::world::instance::{Instance, PendingPong, RejectionScope};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::net::UdpSocket;
@@ -40,21 +40,22 @@ fn send_obstacle_chunks(
 fn send_pongs(
     socket: &UdpSocket,
     room_id: u64,
-    pongs: Vec<(std::net::SocketAddr, u32, Pong, Instant)>,
+    pongs: Vec<PendingPong>,
     out_buf: &mut Vec<u8>,
 ) {
-    for (target_addr, session_epoch, mut pong, received_at) in pongs {
-        pong.server_hold_us = received_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    for mut pending in pongs {
+        pending.pong.server_hold_us =
+            pending.received_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
         out_buf.clear();
         let packet = ServerPacket {
-            sequence_id: pong.client_sequence_id,
+            sequence_id: pending.pong.client_sequence_id,
             ack_movement_sequence_id: 0,
             room_id,
-            session_epoch,
-            payload: Some(server_packet::Payload::Pong(pong)),
+            session_epoch: pending.session_epoch,
+            payload: Some(server_packet::Payload::Pong(pending.pong)),
         };
         if packet.encode(out_buf).is_ok() {
-            let _ = socket.send_to(out_buf, target_addr);
+            let _ = socket.send_to(out_buf, pending.addr);
         }
     }
 }
@@ -182,15 +183,20 @@ impl GameLoop {
                         crate::world::instance::ApplyIntentResult::Rejected {
                             reason,
                             replay_entry,
+                            scope,
                         } => {
                             if self.recorder.is_some()
                                 && let Some(entry) = replay_entry
                             {
                                 tick_entries.push(entry);
                             }
-                            let (resp_room_id, resp_epoch) = instance
-                                .get_session(&pkt_addr)
-                                .map_or((0, 0), |s| (instance.id, s.session_epoch));
+                            let (resp_room_id, resp_epoch) = match scope {
+                                RejectionScope::Unbound => (0, 0),
+                                RejectionScope::SessionBound {
+                                    room_id,
+                                    session_epoch,
+                                } => (room_id, session_epoch),
+                            };
                             let response_packet = server_packet::Payload::Response(
                                 crate::network::packets::ServerResponse {
                                     sequence_id: pkt_seq,
