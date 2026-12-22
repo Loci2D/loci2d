@@ -5388,3 +5388,120 @@ fn test_r2_03_broken_pipes_audit_persistence_and_reaper_panic() {
     assert!(mgr.finished_history().is_empty(), "must not fabricate RoomOutcome after reaper panic");
     mgr.finish_shutdown();
 }
+
+#[test]
+fn test_r2_02_option_value_sanitization_and_ambiguity_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+    let marker = "SYN_R202_MARKER_XYZ";
+    let marker_lower = marker.to_ascii_lowercase();
+    let eq_tok = format!("--access-token={marker}");
+
+    let assert_clean_no_leak = |label: &str, text: &str| {
+        assert!(
+            !text.contains(marker) && !text.contains(&marker_lower),
+            "R2-02 leak detected in {label} (content omitted for hygiene)"
+        );
+    };
+
+    // 1. CLI startup matrix: every ambiguous / displaced option fails with exit 1,
+    //    never echoes the marker (original or lowercase), and creates no files/dirs.
+    let cli_cases: Vec<(&str, Vec<String>)> = vec![
+        ("map_eq", vec!["--map".into(), eq_tok.clone()]),
+        ("map_tok", vec!["--map".into(), "--access-token".into(), marker.into()]),
+        ("map_gen", vec!["--map".into(), "--generate-access-token".into()]),
+        ("map_norec", vec!["--map".into(), "--no-record".into()]),
+        ("tok_map", vec!["--access-token".into(), "--map".into()]),
+        ("rec_eq", vec!["--record".into(), eq_tok.clone()]),
+        ("log_file_eq", vec!["--log-file".into(), eq_tok.clone()]),
+        ("log_level_eq", vec!["--log-level".into(), eq_tok.clone()]),
+        ("log_level_raw", vec!["--log-level".into(), marker.into()]),
+        ("seed_eq", vec!["--seed".into(), eq_tok.clone()]),
+        ("tick_rate_tok", vec!["--tick-rate".into(), "--access-token".into(), marker.into()]),
+        ("expect_raw", vec!["--replay".into(), "x.loci".into(), "--verify".into(), "--expect-final-tick".into(), marker.into()]),
+        ("replays_dir_eq", vec!["--replays-dir".into(), eq_tok.clone()]),
+    ];
+    for (label, args) in cli_cases {
+        let out = Command::new(bin)
+            .args(&args)
+            .current_dir(dir.path())
+            .env("BIND_ADDR", "127.0.0.1:0")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "CLI case {label} must exit 1");
+        let so = String::from_utf8_lossy(&out.stdout);
+        let se = String::from_utf8_lossy(&out.stderr);
+        assert_clean_no_leak(&format!("cli/{label}/stdout"), &so);
+        assert_clean_no_leak(&format!("cli/{label}/stderr"), &se);
+    }
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "invalid CLI invocations must not create any files or directories"
+    );
+
+    // 2. Console create-room matrix: refuses ambiguous lines, leaves server running & zero leaks.
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let console_cases = [
+        format!("create-room --map --access-token={marker}"),
+        format!("create-room --map --access-token {marker}"),
+        "create-room --map --generate-access-token".to_string(),
+        "create-room --map --no-record".to_string(),
+        "create-room --access-token --map".to_string(),
+        format!("create-room --record --access-token={marker}"),
+        format!("create-room --seed --access-token={marker}"),
+        format!("create-room --tick-rate --access-token={marker}"),
+        format!("create-room --max-players --access-token={marker}"),
+        format!("create-room --script-path --access-token={marker}"),
+    ];
+    for (idx, cmd) in console_cases.iter().enumerate() {
+        let mut buf = Vec::new();
+        execute_console_line(&mgr, cmd, true, &mut buf);
+        let txt = String::from_utf8(buf).unwrap();
+        assert!(txt.contains("[Error]"), "console case #{idx} must return [Error]: {txt}");
+        assert_clean_no_leak(&format!("console/#{idx}"), &txt);
+        assert!(mgr.list_rooms().is_empty(), "console case #{idx} must not publish a room");
+    }
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "invalid console create-room commands must not reserve files"
+    );
+
+    // Valid console create-room continues working right after rejected attempts.
+    let mut ok_buf = Vec::new();
+    execute_console_line(&mgr, "create-room --map valid_after_r202 --no-record", true, &mut ok_buf);
+    assert_eq!(mgr.list_rooms().len(), 1);
+    mgr.shutdown_all();
+
+    // 3. Legitimate hyphenated paths (`./-partida.loci`, `./--teste.lua`) remain accepted!
+    let hyphen_script = dir.path().join("--teste.lua");
+    let hyphen_replay = dir.path().join("-partida.loci");
+    std::fs::write(&hyphen_script, "function on_tick(t) if t == 1 then Loci.Commands.end_match(\"ok\") end end\n").unwrap();
+    let ok_out = Command::new(bin)
+        .args([
+            "--script-path",
+            "./--teste.lua",
+            "--record",
+            "./-partida.loci",
+        ])
+        .current_dir(dir.path())
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "error")
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "hyphenated paths must succeed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(hyphen_replay.exists());
+}

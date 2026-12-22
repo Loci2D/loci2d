@@ -358,6 +358,84 @@ pub fn validate_invite_delivery_policy(
     Ok(())
 }
 
+/// Reserved option names for `create-room` in the operator console (R2-02).
+pub const CREATE_ROOM_RESERVED_OPTIONS: &[&str] = &[
+    "--map",
+    "--script-path",
+    "--tick-rate",
+    "--seed",
+    "--max-players",
+    "--access-token",
+    "--generate-access-token",
+    "--record",
+    "--no-record",
+    "--default",
+];
+
+/// Reserved option names (including short aliases) for the server startup CLI (R2-02).
+pub const CLI_RESERVED_OPTIONS: &[&str] = &[
+    "--multi-room",
+    "--no-default-room",
+    "--playtest",
+    "--no-record",
+    "--max-rooms",
+    "--max-players",
+    "--room-queue-capacity",
+    "--max-packets-per-tick",
+    "--replays-dir",
+    "--rate-limit-pps",
+    "--rate-limit-burst",
+    "--tick-rate",
+    "--record",
+    "--record-csv",
+    "--replay",
+    "--verify",
+    "--expect-final-tick",
+    "--export-csv",
+    "--checkpoint-interval",
+    "--seed",
+    "--map",
+    "--speed",
+    "--broadcast",
+    "--scripts-dir",
+    "--script-path",
+    "--embedded-only",
+    "--access-token",
+    "--generate-access-token",
+    "--log-level",
+    "--verbose",
+    "-v",
+    "--quiet",
+    "-q",
+    "--log-file",
+    "--help",
+    "-h",
+];
+
+/// Shared structural extractor ensuring a flag never consumes another reserved option or the
+/// forbidden `--access-token=<CODE>` form as its value (R2-02 Option B).
+///
+/// Legitimate hyphenated values such as `./-partida.loci`, `./--teste.lua`, or negative numbers
+/// remain accepted when they are not reserved option names or `--access-token=...`.
+pub fn extract_option_value<'a>(
+    next: Option<&'a str>,
+    flag: &str,
+    reserved_options: &[&str],
+) -> Result<&'a str, String> {
+    let Some(val) = next else {
+        return Err(format!("{flag} requires a value"));
+    };
+    if val.starts_with("--access-token=") {
+        return Err(
+            "Unsupported syntax for --access-token: use '--access-token <CODE>'".to_string(),
+        );
+    }
+    if reserved_options.contains(&val) {
+        return Err(format!("{flag} requires a value, not option '{val}'"));
+    }
+    Ok(val)
+}
+
 /// Validates a `--access-token` value without ever echoing the secret or raw value.
 pub fn validate_access_token_value(raw: Option<&str>) -> Result<String, String> {
     let Some(val) = raw else {
@@ -389,23 +467,29 @@ fn parse_create_room_args(tokens: &[&str]) -> Result<RoomCreateSpec, String> {
         match tok {
             "--map" => {
                 i += 1;
-                let Some(&val) = tokens.get(i) else {
-                    return Err("--map requires a value".to_string());
-                };
+                let val = extract_option_value(
+                    tokens.get(i).copied(),
+                    "--map",
+                    CREATE_ROOM_RESERVED_OPTIONS,
+                )?;
                 spec.map_name = val.to_string();
             }
             "--script-path" => {
                 i += 1;
-                let Some(&val) = tokens.get(i) else {
-                    return Err("--script-path requires a value".to_string());
-                };
+                let val = extract_option_value(
+                    tokens.get(i).copied(),
+                    "--script-path",
+                    CREATE_ROOM_RESERVED_OPTIONS,
+                )?;
                 spec.script_path = Some(val.to_string());
             }
             "--tick-rate" => {
                 i += 1;
-                let Some(&val) = tokens.get(i) else {
-                    return Err("--tick-rate requires an integer Hz value".to_string());
-                };
+                let val = extract_option_value(
+                    tokens.get(i).copied(),
+                    "--tick-rate",
+                    CREATE_ROOM_RESERVED_OPTIONS,
+                )?;
                 let parsed = val
                     .parse::<u32>()
                     .map_err(|_| "--tick-rate requires a positive integer Hz value".to_string())?;
@@ -416,18 +500,22 @@ fn parse_create_room_args(tokens: &[&str]) -> Result<RoomCreateSpec, String> {
             }
             "--seed" => {
                 i += 1;
-                let Some(&val) = tokens.get(i) else {
-                    return Err("--seed requires an integer value".to_string());
-                };
+                let val = extract_option_value(
+                    tokens.get(i).copied(),
+                    "--seed",
+                    CREATE_ROOM_RESERVED_OPTIONS,
+                )?;
                 spec.seed = val
                     .parse::<u64>()
                     .map_err(|_| "--seed requires a valid unsigned integer".to_string())?;
             }
             "--max-players" => {
                 i += 1;
-                let Some(&val) = tokens.get(i) else {
-                    return Err("--max-players requires an integer value".to_string());
-                };
+                let val = extract_option_value(
+                    tokens.get(i).copied(),
+                    "--max-players",
+                    CREATE_ROOM_RESERVED_OPTIONS,
+                )?;
                 let parsed = val
                     .parse::<usize>()
                     .map_err(|_| "--max-players requires a positive integer".to_string())?;
@@ -446,9 +534,11 @@ fn parse_create_room_args(tokens: &[&str]) -> Result<RoomCreateSpec, String> {
             }
             "--record" => {
                 i += 1;
-                let Some(&val) = tokens.get(i) else {
-                    return Err("--record requires a file path".to_string());
-                };
+                let val = extract_option_value(
+                    tokens.get(i).copied(),
+                    "--record",
+                    CREATE_ROOM_RESERVED_OPTIONS,
+                )?;
                 spec.record_path = Some(PathBuf::from(val));
             }
             "--no-record" => {

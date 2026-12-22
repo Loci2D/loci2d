@@ -83,11 +83,16 @@ fn resolve_access_token(
 }
 
 fn next_arg<'a>(args: &'a [String], index: usize, flag: &str) -> &'a str {
-    if index + 1 < args.len() {
-        &args[index + 1]
-    } else {
-        eprintln!("Error: {} requires an argument value", flag);
-        process::exit(1);
+    match loci2d::room::console::extract_option_value(
+        args.get(index + 1).map(String::as_str),
+        flag,
+        loci2d::room::console::CLI_RESERVED_OPTIONS,
+    ) {
+        Ok(val) => val,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            process::exit(1);
+        }
     }
 }
 
@@ -113,13 +118,12 @@ fn parse_positive_u32(raw: &str, flag: &str) -> u32 {
 
 fn parse_expected_final_tick(raw: &str) -> Result<u64, String> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "--expect-final-tick requires a non-negative decimal integer (got '{raw}')"
-        ));
+        return Err(
+            "--expect-final-tick requires a non-negative decimal integer".to_string(),
+        );
     }
-    raw.parse::<u64>().map_err(|_| {
-        format!("--expect-final-tick value '{raw}' overflows u64")
-    })
+    raw.parse::<u64>()
+        .map_err(|_| "--expect-final-tick value overflows u64".to_string())
 }
 
 fn validate_expect_final_tick_args(

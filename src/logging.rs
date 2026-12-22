@@ -48,10 +48,9 @@ impl LogLevel {
             "info" => Ok(LogLevel::Info),
             "debug" => Ok(LogLevel::Debug),
             "trace" => Ok(LogLevel::Trace),
-            other => Err(format!(
-                "Invalid log level '{}' (expected: off, error, warn, info, debug, trace)",
-                other
-            )),
+            _ => Err(
+                "Invalid log level (expected: off, error, warn, info, debug, trace)".to_string(),
+            ),
         }
     }
 }
