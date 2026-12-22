@@ -93,6 +93,23 @@ pub enum ApplyIntentResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayEntryError {
+    Format(String),
+    Execution(String),
+}
+
+impl std::fmt::Display for ReplayEntryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReplayEntryError::Format(msg) => write!(f, "{msg}"),
+            ReplayEntryError::Execution(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ReplayEntryError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchState {
     Paused,
     Running,
@@ -191,6 +208,20 @@ pub struct Instance {
     next_entity_id: std::cell::Cell<u64>,
     next_obstacle_id: std::cell::Cell<u64>,
     next_session_id: u64,
+}
+
+/// Outcome of a single live timeout sweep, pairing ordered replay entries with whether
+/// any grace-period transition actually mutated entity velocity or navigation (ADR-0024, P1.2).
+#[derive(Debug, Clone, Default)]
+pub struct TimeoutSweepOutcome {
+    pub entries: Vec<ReplayIntentEntry>,
+    pub grace_state_changed: bool,
+}
+
+struct CheckTimeoutsDetail {
+    stopped_entity_ids: Vec<u64>,
+    expired_entities: Vec<(u64, String)>,
+    grace_state_changed: bool,
 }
 
 impl Instance {
@@ -418,6 +449,14 @@ impl Instance {
         hex
     }
 
+    /// Computes the canonical lowercase hex SHA-256 digest of a script payload string.
+    pub fn hash_script_payload(payload: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(payload.as_bytes());
+        let hash_bytes: [u8; 32] = hasher.finalize().into();
+        hash_bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
     /// Evaluates a Lua script content string inside the instance's script engine.
     pub fn load_script(&mut self, script_content: &str) -> Result<(), String> {
         self.script_engine.load_script(script_content)?;
@@ -428,24 +467,16 @@ impl Instance {
             .map_err(|e| e.to_string())?;
         cmd_buffer.flush_and_apply(self);
 
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(script_content.as_bytes());
-        let hash_bytes: [u8; 32] = hasher.finalize().into();
-        self.script_hash = hash_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        self.script_hash = Self::hash_script_payload(script_content);
         self.script_payload = script_content.to_string();
         Ok(())
     }
 
-    /// Evaluates a Lua script file from the specified path inside the instance's script engine.
-    /// It recursively bundles all `.lua` files in the parent directory of `path` (the map directory)
-    /// into a JSON Virtual Filesystem (VFS) to support multi-file modules and replay self-containment.
-    ///
-    /// NOTE: Map directories must be dedicated exclusively to a single map; all `.lua` files and
-    /// subdirectories within will be bundled into the map's authoritative VFS.
-    pub fn load_script_from_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
+    /// Prepares the exact normalized script content or deterministic JSON VFS bundle from disk
+    /// without initializing Lua.
+    pub fn prepare_script_payload_from_file<P: AsRef<Path>>(path: P) -> Result<String, String> {
         let path_ref = path.as_ref();
-        
+
         // If path is a directory containing main.lua, or a main.lua file inside a map directory, bundle as VFS.
         let (map_dir, is_bundle) = if path_ref.is_dir() {
             (path_ref, true)
@@ -457,10 +488,9 @@ impl Instance {
 
         // Fallback if not a bundle or map_dir is empty or doesn't exist
         if !is_bundle || !map_dir.exists() || !map_dir.is_dir() {
-            let content = std::fs::read_to_string(path_ref)
-                .map_err(|e| format!("Failed to read script file '{}': {e}", path_ref.display()))?
-                .replace("\r\n", "\n");
-            return self.load_script(&content);
+            return std::fs::read_to_string(path_ref)
+                .map_err(|e| format!("Failed to read script file '{}': {e}", path_ref.display()))
+                .map(|content| content.replace("\r\n", "\n"));
         }
 
         const MAX_VFS_FILES: usize = 256;
@@ -514,8 +544,18 @@ impl Instance {
             return Err(format!("'main.lua' not found in map directory '{}'", map_dir.display()));
         }
 
-        let bundle_payload = serde_json::to_string(&vfs).map_err(|e| e.to_string())?;
-        self.load_script(&bundle_payload)
+        serde_json::to_string(&vfs).map_err(|e| e.to_string())
+    }
+
+    /// Evaluates a Lua script file from the specified path inside the instance's script engine.
+    /// It recursively bundles all `.lua` files in the parent directory of `path` (the map directory)
+    /// into a JSON Virtual Filesystem (VFS) to support multi-file modules and replay self-containment.
+    ///
+    /// NOTE: Map directories must be dedicated exclusively to a single map; all `.lua` files and
+    /// subdirectories within will be bundled into the map's authoritative VFS.
+    pub fn load_script_from_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
+        let payload = Self::prepare_script_payload_from_file(path)?;
+        self.load_script(&payload)
     }
 
     /// Handles an incoming client intent and returns an optional replay entry for match logging.
@@ -843,6 +883,7 @@ impl Instance {
                             intent,
                             Some(&player_name),
                         )),
+                        engine_event: None,
                     })
                 };
                 return ApplyIntentResult::Rejected {
@@ -874,6 +915,7 @@ impl Instance {
                 entity_id,
                 player_name,
                 intent: Some(sanitized_intent),
+                engine_event: None,
             })
         };
 
@@ -1064,13 +1106,33 @@ impl Instance {
         crate::world::simulation::tick_without_timeouts(self, tick_count)
     }
 
-    /// Sweeps timed-out / expired grace-period sessions before the tick simulation step,
-    /// invoking `on_player_leave` + `DestroyEntity` and returning synthetic `Disconnect`
-    /// replay entries so live execution and `.loci` playback stay identical.
-    pub fn sweep_timeouts_for_loop(&mut self) -> Result<Vec<ReplayIntentEntry>, String> {
-        let timed_out = self.check_timeouts();
-        let mut entries = Vec::with_capacity(timed_out.len());
-        for (entity_id, player_name) in timed_out {
+    /// Sweeps timed-out / expired grace-period sessions before the tick simulation step
+    /// using a single monotonic instant `now` (ADR-0024, F-03), emitting `StopMovement`
+    /// entries for grace transitions that mutated movement state followed by synthetic
+    /// `Disconnect` entries for expired sessions.
+    pub fn sweep_timeouts_for_loop_outcome_at(
+        &mut self,
+        now: Instant,
+    ) -> Result<TimeoutSweepOutcome, String> {
+        let detail = self.check_timeouts_detailed_at(now);
+        let mut entries =
+            Vec::with_capacity(detail.stopped_entity_ids.len() + detail.expired_entities.len());
+
+        for entity_id in detail.stopped_entity_ids {
+            entries.push(ReplayIntentEntry {
+                entity_id,
+                // ADR-0024 (F-07): omit player_name on StopMovement so Proto3 uses 0 bytes.
+                player_name: String::new(),
+                intent: None,
+                engine_event: Some(crate::network::packets::EngineEvent {
+                    event: Some(crate::network::packets::engine_event::Event::StopMovement(
+                        crate::network::packets::StopMovementEvent {},
+                    )),
+                }),
+            });
+        }
+
+        for (entity_id, player_name) in detail.expired_entities {
             let disconnect_intent = Intent::Disconnect(crate::network::packets::DisconnectIntent {
                 reason: "Inactivity timeout".to_string(),
             });
@@ -1093,24 +1155,63 @@ impl Instance {
                 intent: Some(ClientIntent {
                     intent: Some(disconnect_intent),
                 }),
+                engine_event: None,
             });
         }
-        Ok(entries)
+
+        Ok(TimeoutSweepOutcome {
+            entries,
+            grace_state_changed: detail.grace_state_changed,
+        })
+    }
+
+    /// Samples the monotonic clock once and sweeps timeouts for the authoritative game loop.
+    pub fn sweep_timeouts_for_loop_outcome(&mut self) -> Result<TimeoutSweepOutcome, String> {
+        self.sweep_timeouts_for_loop_outcome_at(Instant::now())
+    }
+
+    /// Sweeps timeouts at an explicit monotonic instant `now`, returning only ordered replay entries.
+    pub fn sweep_timeouts_for_loop_at(
+        &mut self,
+        now: Instant,
+    ) -> Result<Vec<ReplayIntentEntry>, String> {
+        self.sweep_timeouts_for_loop_outcome_at(now)
+            .map(|outcome| outcome.entries)
+    }
+
+    /// Sweeps timed-out / expired grace-period sessions before the tick simulation step,
+    /// emitting `StopMovement` and synthetic `Disconnect` replay entries so live execution
+    /// and `.loci` playback stay identical.
+    pub fn sweep_timeouts_for_loop(&mut self) -> Result<Vec<ReplayIntentEntry>, String> {
+        self.sweep_timeouts_for_loop_outcome()
+            .map(|outcome| outcome.entries)
+    }
+
+    /// Sweeps inactive sessions into `GracePeriod` (or expires immediately when `grace_period_secs == 0`)
+    /// using the single monotonic instant `now` (ADR-0024, F-03).
+    pub fn check_timeouts_at(&mut self, now: Instant) -> Vec<(u64, String)> {
+        self.check_timeouts_detailed_at(now).expired_entities
     }
 
     /// Sweeps inactive sessions into `GracePeriod` (or expires immediately when `grace_period_secs == 0`)
     /// and returns `(entity_id, player_name)` pairs for entities ready to be cleaned up.
     pub fn check_timeouts(&mut self) -> Vec<(u64, String)> {
+        self.check_timeouts_at(Instant::now())
+    }
+
+    fn check_timeouts_detailed_at(&mut self, now: Instant) -> CheckTimeoutsDetail {
         let timeout_secs = self.client_timeout_secs;
         let grace_secs = self.grace_period_secs;
         let mut timed_out_addrs = Vec::new();
 
         for (addr, session) in &self.sessions {
-            if session.is_timed_out(timeout_secs) {
+            if session.is_timed_out_at(now, timeout_secs) {
                 timed_out_addrs.push((*addr, session.entity_id, session.player_name.clone()));
             }
         }
 
+        let mut stopped_entity_ids = Vec::new();
+        let mut grace_state_changed = false;
         let mut expired_entities = Vec::new();
         for (addr, entity_id, player_name) in timed_out_addrs {
             if let Some(mut session) = self.sessions.remove(&addr) {
@@ -1127,14 +1228,10 @@ impl Instance {
                         timeout_secs
                     );
                 } else {
-                    session.state = SessionState::GracePeriod {
-                        entered_at: Instant::now(),
-                    };
-                    if let Some(entity) = self.entities.get_mut(&entity_id) {
-                        entity.velocity = DeterministicVector2::ZERO;
-                        if let Some(ref mut nav) = entity.navigation {
-                            nav.clear();
-                        }
+                    session.state = SessionState::GracePeriod { entered_at: now };
+                    if self.apply_stop_movement(entity_id).unwrap_or(false) {
+                        grace_state_changed = true;
+                        stopped_entity_ids.push(entity_id);
                     }
                     self.disconnected_sessions.insert(entity_id, session);
                     crate::log_info!(
@@ -1152,7 +1249,9 @@ impl Instance {
 
         let mut expired_grace_ids = Vec::new();
         for (&entity_id, session) in &self.disconnected_sessions {
-            if session.is_grace_expired(grace_secs) || !self.entities.contains_key(&entity_id) {
+            if session.is_grace_expired_at(now, grace_secs)
+                || !self.entities.contains_key(&entity_id)
+            {
                 expired_grace_ids.push(entity_id);
             }
         }
@@ -1173,7 +1272,11 @@ impl Instance {
             }
         }
 
-        expired_entities
+        CheckTimeoutsDetail {
+            stopped_entity_ids,
+            expired_entities,
+            grace_state_changed,
+        }
     }
 
     // [2026-08-08] Allowed dead_code: entity/session lifecycle helper methods for upcoming phases.
@@ -1510,13 +1613,67 @@ impl Instance {
         self.sessions.keys().copied().collect()
     }
 
-    /// Applies a recorded replay intent entry directly by entity_id without requiring network sockets.
-    pub fn apply_replay_entry(&mut self, entry: &ReplayIntentEntry) {
-        let Some(ClientIntent {
-            intent: Some(ref inner_intent),
-        }) = entry.intent
-        else {
-            return;
+    /// Applies the canonical `StopMovement` operation to `entity_id` (ADR-0024):
+    /// zeroes `velocity` and clears `navigation` if present.
+    ///
+    /// Returns `None` if the entity does not exist, `Some(true)` if velocity or navigation
+    /// actually changed, or `Some(false)` if the entity was already stationary with clear navigation.
+    pub fn apply_stop_movement(&mut self, entity_id: u64) -> Option<bool> {
+        let entity = self.entities.get_mut(&entity_id)?;
+        let had_velocity = entity.velocity != DeterministicVector2::ZERO;
+        let had_navigation = entity.navigation.as_ref().is_some_and(|n| {
+            n.target.is_some() || !n.waypoints.is_empty() || n.current_waypoint_index != 0
+        });
+        entity.velocity = DeterministicVector2::ZERO;
+        if let Some(ref mut nav) = entity.navigation {
+            nav.clear();
+        }
+        Some(had_velocity || had_navigation)
+    }
+
+    /// Applies a recorded replay intent or engine event entry directly by `entity_id`
+    /// without requiring network sockets.
+    pub fn apply_replay_entry(
+        &mut self,
+        entry: &ReplayIntentEntry,
+    ) -> Result<(), ReplayEntryError> {
+        let inner_intent = match (&entry.intent, &entry.engine_event) {
+            (Some(_), Some(_)) => {
+                return Err(ReplayEntryError::Format(
+                    "Replay entry cannot contain both intent and engine_event".to_string(),
+                ));
+            }
+            (None, None) => {
+                return Err(ReplayEntryError::Format(
+                    "Replay entry must contain either intent or engine_event".to_string(),
+                ));
+            }
+            (None, Some(ee)) => match &ee.event {
+                Some(crate::network::packets::engine_event::Event::StopMovement(_)) => {
+                    // ADR-0024 (F-07): identify target by entity_id alone and ignore player_name.
+                    if self.apply_stop_movement(entry.entity_id).is_none() {
+                        return Err(ReplayEntryError::Format(format!(
+                            "StopMovement target entity {} does not exist",
+                            entry.entity_id
+                        )));
+                    }
+                    // ADR-0024 (F-04): return immediately before any client-intent ID bookkeeping.
+                    return Ok(());
+                }
+                None => {
+                    return Err(ReplayEntryError::Format(
+                        "EngineEvent payload is empty".to_string(),
+                    ));
+                }
+            },
+            (Some(ci), None) => match ci.intent.as_ref() {
+                Some(intent) => intent,
+                None => {
+                    return Err(ReplayEntryError::Format(
+                        "ClientIntent payload is empty".to_string(),
+                    ));
+                }
+            },
         };
 
         let is_resume =
@@ -1531,6 +1688,7 @@ impl Instance {
         ) {
             crate::world::intent_handler::IntentResult::FatalError(e) => {
                 crate::log_error!("Replay", "Error applying intent: {}", e);
+                return Err(ReplayEntryError::Execution(e));
             }
             crate::world::intent_handler::IntentResult::Rejected(r) => {
                 if matches!(inner_intent, Intent::Join(_)) && !is_resume {
@@ -1546,6 +1704,7 @@ impl Instance {
         if entry.entity_id >= current_next {
             self.next_entity_id.set(entry.entity_id + 1);
         }
+        Ok(())
     }
 }
 

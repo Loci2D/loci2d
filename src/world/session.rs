@@ -91,18 +91,29 @@ impl ClientSession {
         self.last_seen = Instant::now();
     }
 
+    /// Check if an active session has exceeded the inactivity timeout threshold at `now`.
+    pub fn is_timed_out_at(&self, now: Instant, timeout_secs: u64) -> bool {
+        now.saturating_duration_since(self.last_seen) >= std::time::Duration::from_secs(timeout_secs)
+    }
+
     /// Check if an active session has exceeded the inactivity timeout threshold.
     pub fn is_timed_out(&self, timeout_secs: u64) -> bool {
-        self.last_seen.elapsed().as_secs() >= timeout_secs
+        self.is_timed_out_at(Instant::now(), timeout_secs)
+    }
+
+    /// Check if a session waiting in grace period has exceeded `grace_period_secs` at `now`.
+    pub fn is_grace_expired_at(&self, now: Instant, grace_period_secs: u64) -> bool {
+        match self.state {
+            SessionState::GracePeriod { entered_at } => {
+                now.saturating_duration_since(entered_at)
+                    >= std::time::Duration::from_secs(grace_period_secs)
+            }
+            _ => false,
+        }
     }
 
     /// Check if a session waiting in grace period has exceeded `grace_period_secs`.
     pub fn is_grace_expired(&self, grace_period_secs: u64) -> bool {
-        match self.state {
-            SessionState::GracePeriod { entered_at } => {
-                entered_at.elapsed().as_secs() >= grace_period_secs
-            }
-            _ => false,
-        }
+        self.is_grace_expired_at(Instant::now(), grace_period_secs)
     }
 }

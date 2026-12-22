@@ -261,8 +261,8 @@ end
         Ok(report) => {
             println!("   ✅ {}", report);
         }
-        Err(desync) => {
-            eprintln!("   ❌ Determinism verification failed:\n{}", desync);
+        Err(err) => {
+            eprintln!("   ❌ Determinism verification failed:\n{}", err);
             std::process::exit(1);
         }
     }

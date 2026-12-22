@@ -126,7 +126,7 @@ fn test_live_match_recording_flow() {
 
     let header = replay.header.expect("Missing replay header");
     assert_eq!(header.magic, "LOCI_REPLAY");
-    assert_eq!(header.version, 1);
+    assert_eq!(header.version, 2);
     assert_eq!(header.tick_rate, 60);
     assert_eq!(header.random_seed, 42);
     assert_eq!(header.map_name, "arena_test");
