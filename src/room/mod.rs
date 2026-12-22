@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod manager;
 pub mod metrics;
 pub mod outcome;
 pub mod telemetry;
@@ -7,6 +8,10 @@ pub use capture::{
     CaptureRollbackGuard, ReplayWriteFaultHook, build_automatic_capture_paths,
     derive_companion_telemetry_path, generate_server_run_id, reserve_exclusive_file,
     sanitize_map_name_for_filename, write_replay_atomic,
+};
+pub use manager::{
+    ActiveRoomSummary, CreatedRoom, MAX_FINISHED_HISTORY, RoomCreateSpec, RoomError,
+    RoomManager, RoomManagerConfig, RoomTestHooks,
 };
 pub use metrics::{RoomLifecycleState, RoomMetrics, RoomMetricsSnapshot};
 pub use outcome::{
