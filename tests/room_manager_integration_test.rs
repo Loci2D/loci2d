@@ -5594,7 +5594,10 @@ struct R2RunResult {
     checkpoint_ticks: Vec<u64>,
 }
 
-fn r2_replay_and_inspect(path: &str, tick_rate: u32, final_tick: u64) -> (Vec<(u64, [u8; 32])>, Vec<u64>, Vec<u64>) {
+type TickHashList = Vec<(u64, [u8; 32])>;
+type R2ReplayInspection = (TickHashList, Vec<u64>, Vec<u64>);
+
+fn r2_replay_and_inspect(path: &str, tick_rate: u32, final_tick: u64) -> R2ReplayInspection {
     let player = ReplayPlayer::load_from_file(Path::new(path)).unwrap();
     let mut inst = Instance::new(1, tick_rate, 60, 42);
     inst.load_script(&player.header().script_payload).unwrap();
@@ -6129,14 +6132,20 @@ fn test_r2_05_full_42_run_fifo_boundary_four_way_parity() {
                 let acc = r2_run_room_a_scenario(dir.path(), budget, case, Some(var));
                 let (acc_rep, acc_stops, acc_cps) = r2_replay_and_inspect(&acc.replay_path, 60, acc.final_tick);
                 assert_eq!(iso.hashes.len(), acc.hashes.len());
-                for t in 0..iso.hashes.len() {
+                for (t, ((iso_h, acc_h), acc_r)) in iso
+                    .hashes
+                    .iter()
+                    .zip(acc.hashes.iter())
+                    .zip(acc_rep.iter())
+                    .enumerate()
+                {
                     assert_eq!(
-                        iso.hashes[t], acc.hashes[t],
+                        iso_h, acc_h,
                         "N={budget} case={} var={var} tick={t}: iso live vs acc live",
                         case.label()
                     );
                     assert_eq!(
-                        iso.hashes[t], acc_rep[t],
+                        iso_h, acc_r,
                         "N={budget} case={} var={var} tick={t}: iso live vs acc replay",
                         case.label()
                     );
