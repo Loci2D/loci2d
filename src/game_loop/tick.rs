@@ -4,7 +4,9 @@ use crate::network::packets::{
     encode_world_state_server_packet, server_packet,
 };
 use crate::replay::{CsvTelemetryWriter, ReplayRecordError, ReplayRecorder};
-use crate::room::capture::{ReplayWriteFaultHook, write_replay_atomic};
+use crate::room::capture::{
+    ReplayRenameFaultHook, ReplayWriteFaultHook, write_replay_atomic_with_hook,
+};
 use crate::room::metrics::RoomMetrics;
 use crate::room::outcome::{
     CaptureStage, CaptureSummary, FatalStage, FinalWriteStatus, GameLoopOutcome,
@@ -136,6 +138,8 @@ pub struct GameLoop {
     on_stopping_cb: Option<Box<dyn FnOnce() + Send>>,
     before_final_flush_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     replay_fault_hook: Option<ReplayWriteFaultHook>,
+    replay_rename_fault_hook: Option<ReplayRenameFaultHook>,
+    after_tick_hash_cb: Option<Arc<dyn Fn(u64, [u8; 32]) + Send + Sync>>,
     pong_sender: Arc<dyn PongSender>,
     last_outcome: Option<GameLoopOutcome>,
     capture_summary: CaptureSummary,
@@ -165,6 +169,8 @@ impl GameLoop {
             on_stopping_cb: None,
             before_final_flush_cb: None,
             replay_fault_hook: None,
+            replay_rename_fault_hook: None,
+            after_tick_hash_cb: None,
             pong_sender: Arc::new(UdpPongSender),
             last_outcome: None,
             capture_summary: CaptureSummary::default(),
@@ -222,6 +228,21 @@ impl GameLoop {
     #[doc(hidden)]
     pub fn with_replay_fault_hook(mut self, hook: ReplayWriteFaultHook) -> Self {
         self.replay_fault_hook = Some(hook);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_replay_rename_fault_hook(mut self, hook: ReplayRenameFaultHook) -> Self {
+        self.replay_rename_fault_hook = Some(hook);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_after_tick_hash_callback(
+        mut self,
+        cb: Arc<dyn Fn(u64, [u8; 32]) + Send + Sync>,
+    ) -> Self {
+        self.after_tick_hash_cb = Some(cb);
         self
     }
 
@@ -437,7 +458,11 @@ impl GameLoop {
             hook(is_final, tick)?;
         }
         if self.use_atomic_replay {
-            write_replay_atomic(recorder, Path::new(path_str))
+            write_replay_atomic_with_hook(
+                recorder,
+                Path::new(path_str),
+                self.replay_rename_fault_hook.as_ref(),
+            )
         } else {
             recorder.save_to_file(path_str)?;
             Ok(recorder.checkpoints().last().map(|cp| cp.tick))
@@ -718,6 +743,13 @@ impl GameLoop {
         } else {
             false
         };
+
+        if let Some(ref cb) = self.after_tick_hash_cb {
+            cb(
+                tick_count,
+                crate::replay::compute_canonical_state_hash(instance, tick_count),
+            );
+        }
 
         // R-06: Detect MatchState::Ended and withdraw route/alias synchronously BEFORE
         // terminal CSV write or periodic autosave begins.

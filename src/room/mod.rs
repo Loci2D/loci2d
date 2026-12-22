@@ -6,9 +6,10 @@ pub mod outcome;
 pub mod telemetry;
 
 pub use capture::{
-    CaptureRollbackGuard, ReplayWriteFaultHook, build_automatic_capture_paths,
-    derive_companion_telemetry_path, generate_server_run_id, reserve_exclusive_file,
-    sanitize_map_name_for_filename, write_replay_atomic,
+    CaptureRollbackGuard, ReplayRenameFaultHook, ReplayWriteFaultHook,
+    build_automatic_capture_paths, derive_companion_telemetry_path, generate_server_run_id,
+    reserve_exclusive_file, sanitize_map_name_for_filename, write_replay_atomic,
+    write_replay_atomic_with_hook,
 };
 pub use console::{
     AdminCommandQueue, ConsoleAction, ConsolePipeline, DEFAULT_ADMIN_QUEUE_CAPACITY,

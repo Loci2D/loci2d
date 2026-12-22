@@ -118,6 +118,11 @@ impl Drop for CaptureRollbackGuard {
 pub type ReplayWriteFaultHook =
     std::sync::Arc<dyn Fn(/* is_final */ bool, /* tick */ Option<u64>) -> Result<(), ReplayRecordError> + Send + Sync>;
 
+/// Optional fault-injection hook for the atomic rename/replacement step after temp write & flush.
+#[doc(hidden)]
+pub type ReplayRenameFaultHook =
+    std::sync::Arc<dyn Fn(&Path, &Path) -> io::Result<()> + Send + Sync>;
+
 /// Atomically persists a validated replay via `ReplayRecorder::to_bytes()`, an exclusively
 /// created sibling temporary file, checked write & flush, and rename into `target_path`.
 ///
@@ -126,6 +131,15 @@ pub type ReplayWriteFaultHook =
 pub fn write_replay_atomic(
     recorder: &ReplayRecorder,
     target_path: &Path,
+) -> Result<Option<u64>, ReplayRecordError> {
+    write_replay_atomic_with_hook(recorder, target_path, None)
+}
+
+#[doc(hidden)]
+pub fn write_replay_atomic_with_hook(
+    recorder: &ReplayRecorder,
+    target_path: &Path,
+    rename_hook: Option<&ReplayRenameFaultHook>,
 ) -> Result<Option<u64>, ReplayRecordError> {
     let bytes = recorder.to_bytes()?;
     if target_path.is_dir() {
@@ -158,6 +172,13 @@ pub fn write_replay_atomic(
         return Err(ReplayRecordError::Io(err));
     }
     drop(tmp_file);
+
+    if let Some(hook) = rename_hook
+        && let Err(err) = hook(&tmp_path, target_path)
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ReplayRecordError::Io(err));
+    }
 
     if let Err(err) = std::fs::rename(&tmp_path, target_path) {
         let _ = std::fs::remove_file(&tmp_path);

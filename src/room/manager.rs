@@ -10,8 +10,9 @@ use crate::network::edge::{
 use crate::replay::csv::CsvFaultHook;
 use crate::replay::{CsvTelemetryWriter, ReplayRecorder};
 use crate::room::capture::{
-    CaptureRollbackGuard, ReplayWriteFaultHook, build_automatic_capture_paths,
-    derive_companion_telemetry_path, generate_server_run_id, reserve_exclusive_file,
+    CaptureRollbackGuard, ReplayRenameFaultHook, ReplayWriteFaultHook,
+    build_automatic_capture_paths, derive_companion_telemetry_path, generate_server_run_id,
+    reserve_exclusive_file,
 };
 use crate::room::metrics::{RoomLifecycleState, RoomMetrics, RoomMetricsSnapshot};
 use crate::room::outcome::{
@@ -125,6 +126,8 @@ pub struct RoomTestHooks {
     pub fail_spawn: bool,
     pub before_final_flush: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
     pub replay_fault_hook: Option<ReplayWriteFaultHook>,
+    pub replay_rename_fault_hook: Option<ReplayRenameFaultHook>,
+    pub after_tick_hash: Option<Arc<dyn Fn(u64, u64, [u8; 32]) + Send + Sync>>,
     pub telemetry_fault_hook_factory: Option<Arc<dyn Fn() -> TelemetryFaultHook + Send + Sync>>,
     pub csv_fault_hook_factory: Option<Arc<dyn Fn() -> CsvFaultHook + Send + Sync>>,
     pub pong_sender: Option<Arc<dyn PongSender>>,
@@ -1031,6 +1034,15 @@ impl RoomManager {
                     }
                     if let Some(ref hook) = hooks_worker.replay_fault_hook {
                         game_loop = game_loop.with_replay_fault_hook(Arc::clone(hook));
+                    }
+                    if let Some(ref hook) = hooks_worker.replay_rename_fault_hook {
+                        game_loop = game_loop.with_replay_rename_fault_hook(Arc::clone(hook));
+                    }
+                    if let Some(ref cb) = hooks_worker.after_tick_hash {
+                        let cb_clone = Arc::clone(cb);
+                        game_loop = game_loop.with_after_tick_hash_callback(Arc::new(
+                            move |tick, hash| cb_clone(room_id, tick, hash),
+                        ));
                     }
                     if let Some(ref sender) = hooks_worker.pong_sender {
                         game_loop = game_loop.with_pong_sender(Arc::clone(sender));
