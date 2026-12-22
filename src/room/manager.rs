@@ -325,37 +325,44 @@ impl SharedManager {
         guard.remove_route_if_match(room_id, match_seq);
     }
 
+    /// Synchronously transitions `(room_id, match_seq)` to `Stopping` and withdraws its route
+    /// and matching alias under the strict global lock hierarchy `state -> routing_table` (R-06).
+    ///
+    /// Guarantees that for EVERY concurrent caller, the route and matching alias for this
+    /// generation are already absent when this method returns. Stale/mismatched generations are
+    /// ignored without touching newer rooms or transferred aliases.
     fn transition_stopping(&self, room_id: u64, match_seq: u64, stop_code: u8) {
-        let signal = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = st.active_rooms.get_mut(&room_id) else {
-                return;
-            };
-            if entry.match_seq != match_seq {
-                return;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = st.active_rooms.get_mut(&room_id) else {
+            return;
+        };
+        if entry.match_seq != match_seq {
+            return;
+        }
+        if matches!(
+            entry.state,
+            RoomLifecycleState::Starting | RoomLifecycleState::Running
+        ) {
+            entry.state = RoomLifecycleState::Stopping;
+            entry.metrics.set_lifecycle_state(RoomLifecycleState::Stopping);
+            if let Some(gate_tx) = entry.start_gate_tx.take() {
+                let _ = gate_tx.send(StartGateDecision::Cancel);
             }
-            if matches!(
-                entry.state,
-                RoomLifecycleState::Starting | RoomLifecycleState::Running
-            ) {
-                entry.state = RoomLifecycleState::Stopping;
-                entry.metrics.set_lifecycle_state(RoomLifecycleState::Stopping);
-                if let Some(gate_tx) = entry.start_gate_tx.take() {
-                    let _ = gate_tx.send(StartGateDecision::Cancel);
-                }
+            if stop_code != 0 {
                 entry
                     .stop_reason
                     .compare_exchange(0, stop_code, Ordering::AcqRel, Ordering::Acquire)
                     .ok();
-                entry.running.store(false, Ordering::Release);
-                true
-            } else {
-                false
             }
-        };
-        if signal {
-            self.withdraw_route(room_id, match_seq);
+            entry.running.store(false, Ordering::Release);
         }
+        // Always ensure route & matching alias are withdrawn before releasing `state` lock,
+        // even if another caller entered `Stopping` first (R-06).
+        {
+            let mut rt = self.routing_table.write().unwrap_or_else(|e| e.into_inner());
+            rt.remove_route_if_match(room_id, match_seq);
+        }
+        self.state_cv.notify_all();
     }
 
     fn finalize_joined_worker(
@@ -934,9 +941,11 @@ impl RoomManager {
                             Arc::new(move || flag.store(true, Ordering::Release))
                         })
                         .with_on_stopping_callback({
-                            let tx = shared_worker.reaper_tx.clone();
+                            let shared_stop = Arc::clone(&shared_worker);
                             Box::new(move || {
-                                let _ = tx.send(ReaperMsg::WorkerStopping { room_id, match_seq });
+                                // R-06: Synchronously transition to Stopping and withdraw route/alias
+                                // BEFORE terminal CSV write, periodic autosave, or final flush.
+                                shared_stop.transition_stopping(room_id, match_seq, 0);
                             })
                         });
 

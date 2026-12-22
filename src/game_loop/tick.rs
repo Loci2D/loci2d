@@ -341,6 +341,12 @@ impl GameLoop {
         }
     }
 
+    fn trigger_on_stopping(&mut self) {
+        if let Some(cb) = self.on_stopping_cb.take() {
+            cb();
+        }
+    }
+
     fn write_epoch_summaries(&mut self, summaries: Vec<SessionEpochSummary>, tick: Option<u64>) {
         if summaries.is_empty() {
             return;
@@ -587,9 +593,10 @@ impl GameLoop {
                         "Script error during apply_intent: {}; aborting instance",
                         e
                     );
+                    self.running.store(false, Ordering::Relaxed);
+                    self.trigger_on_stopping();
                     self.drain_session_events(instance, Some(tick_count));
                     self.abandon_pending_pongs(instance, Some(tick_count));
-                    self.running.store(false, Ordering::Relaxed);
                     return Err(TerminationReason::FatalError {
                         stage: FatalStage::ApplyIntent,
                         failed_tick: Some(tick_count),
@@ -651,8 +658,9 @@ impl GameLoop {
                     "Script error during timeout sweep: {}; aborting instance",
                     e
                 );
-                self.drain_session_events(instance, Some(tick_count));
                 self.running.store(false, Ordering::Relaxed);
+                self.trigger_on_stopping();
+                self.drain_session_events(instance, Some(tick_count));
                 return Err(TerminationReason::FatalError {
                     stage: FatalStage::TimeoutSweep,
                     failed_tick: Some(tick_count),
@@ -669,6 +677,7 @@ impl GameLoop {
                 e
             );
             self.running.store(false, Ordering::Relaxed);
+            self.trigger_on_stopping();
             for target in instance.get_broadcast_targets() {
                 out_buf.clear();
                 let packet = ServerPacket {
@@ -709,6 +718,24 @@ impl GameLoop {
             false
         };
 
+        // R-06: Detect MatchState::Ended and withdraw route/alias synchronously BEFORE
+        // terminal CSV write or periodic autosave begins.
+        let ended_reason = if let MatchState::Ended { winner_data } = &instance.state {
+            if self.recorder.is_some() {
+                crate::log_info!(
+                    "Server",
+                    "MatchState::Ended reached; triggering graceful shutdown to finalize replay"
+                );
+            }
+            self.running.store(false, Ordering::Relaxed);
+            self.trigger_on_stopping();
+            Some(TerminationReason::MatchEnded {
+                winner_data: winner_data.clone(),
+            })
+        } else {
+            None
+        };
+
         if let Some(ref mut csv) = self.csv_writer
             && let Err(e) = csv.write_instance_tick(tick_count, instance)
         {
@@ -720,21 +747,6 @@ impl GameLoop {
             );
             self.notify_capture_failure();
         }
-
-        let ended_reason = if let MatchState::Ended { winner_data } = &instance.state {
-            if self.recorder.is_some() {
-                crate::log_info!(
-                    "Server",
-                    "MatchState::Ended reached; triggering graceful shutdown to finalize replay"
-                );
-            }
-            self.running.store(false, Ordering::Relaxed);
-            Some(TerminationReason::MatchEnded {
-                winner_data: winner_data.clone(),
-            })
-        } else {
-            None
-        };
 
         // 4. Periodic autosave only (grace-only checkpoints stay in memory).
         if autosave_due && self.recorder.is_some() && self.record_path.is_some() {
@@ -964,10 +976,9 @@ impl GameLoop {
             }
         });
 
-        // R4-03: Notify manager/reaper BEFORE final blocking I/O so routes/alias are withdrawn immediately.
-        if let Some(cb) = self.on_stopping_cb.take() {
-            cb();
-        }
+        // R4-03 / R-06: Idempotently transition to Stopping & withdraw route/alias BEFORE final I/O
+        // (covers external stop() / destroy-room / shutdown paths not already triggered inside tick).
+        self.trigger_on_stopping();
 
         // Discard unread queued packets so nothing is applied after the terminal tick.
         while intent_rx.try_recv().is_ok() {}

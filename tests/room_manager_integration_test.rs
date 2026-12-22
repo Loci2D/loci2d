@@ -1865,3 +1865,227 @@ fn test_r02_capture_failure_then_shutdown_stays_nonzero() {
     mgr.finish_shutdown();
     assert!(mgr.has_capture_or_fatal_error());
 }
+
+// ============================================================================
+// R-06 — Synchronous route/alias withdrawal before terminal CSV & autosave
+// ============================================================================
+#[test]
+fn test_r06_ended_autosave_and_csv_blocked_already_stopping_and_unrouted() {
+    let dir = tempfile::tempdir().unwrap();
+    let end_script = dir.path().join("end_tick2.lua");
+    std::fs::write(
+        &end_script,
+        r#"
+        function on_tick(tick)
+            if tick == 2 then
+                Loci.Commands.end_match("win")
+            end
+        end
+    "#,
+    )
+    .unwrap();
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = Arc::new(
+        RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                checkpoint_interval: 1, // periodic autosave coincides with Ended tick 2
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let autosave_entered = Arc::new(Barrier::new(2));
+    let autosave_release = Arc::new(Barrier::new(2));
+    let ae = Arc::clone(&autosave_entered);
+    let ar = Arc::clone(&autosave_release);
+    let csv_entered = Arc::new(Barrier::new(2));
+    let csv_release = Arc::new(Barrier::new(2));
+    let ce = Arc::clone(&csv_entered);
+    let cr = Arc::clone(&csv_release);
+    let csv_path = dir.path().join("r06_terminal.csv");
+
+    let r_a = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(7),
+            map_name: "r06_a".into(),
+            script_path: Some(end_script.to_str().unwrap().to_string()),
+            tick_rate: Some(60),
+            csv_path: Some(csv_path.clone()),
+            set_default: true,
+            test_hooks: Some(RoomTestHooks {
+                csv_fault_hook_factory: Some(Arc::new(move || CsvFaultHook {
+                    fail_on_write: Some(Arc::new({
+                        let ce = Arc::clone(&ce);
+                        let cr = Arc::clone(&cr);
+                        move |tick| {
+                            if tick == 2 {
+                                ce.wait();
+                                cr.wait();
+                            }
+                            Ok(())
+                        }
+                    })),
+                    fail_on_flush: None,
+                })),
+                replay_fault_hook: Some(Arc::new(move |is_final, tick| {
+                    if !is_final && tick == Some(2) {
+                        ae.wait();
+                        ar.wait();
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Inside terminal CSV write at tick 2: already Stopping & unrouted!
+    csv_entered.wait();
+    let s_csv = mgr.room_summary(r_a.room_id).expect("slot still reserved");
+    assert_eq!(
+        s_csv.metrics.lifecycle_state,
+        loci2d::room::RoomLifecycleState::Stopping
+    );
+    assert!(!mgr.is_routed(r_a.room_id));
+    assert_eq!(mgr.default_room_id(), None);
+    assert!(mgr.finished_history().is_empty());
+    // Attempting to recycle ID 7 during Stopping must fail with RoomIdInUse.
+    assert!(matches!(
+        mgr.create_room(RoomCreateSpec {
+            explicit_room_id: Some(7),
+            no_record: true,
+            ..Default::default()
+        }),
+        Err(RoomError::RoomIdInUse { room_id: 7 })
+    ));
+    csv_release.wait();
+
+    // 2. Inside periodic autosave at tick 2 (BEFORE final flush): still Stopping & unrouted!
+    autosave_entered.wait();
+    let s_auto = mgr.room_summary(r_a.room_id).expect("slot still reserved");
+    assert_eq!(
+        s_auto.metrics.lifecycle_state,
+        loci2d::room::RoomLifecycleState::Stopping
+    );
+    assert!(!mgr.is_routed(r_a.room_id));
+    assert_eq!(mgr.default_room_id(), None);
+    assert!(mgr.finished_history().is_empty());
+    autosave_release.wait();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.finished_history().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let out = mgr.finished_history().pop().expect("room A reaped");
+    assert!(!out.has_error);
+    assert_eq!(out.final_tick, Some(2));
+    assert_eq!(out.capture.last_persisted_checkpoint_tick, Some(2));
+    assert_eq!(out.capture.replay.final_write, FinalWriteStatus::Succeeded);
+    assert_eq!(out.capture.csv.final_write, FinalWriteStatus::Succeeded);
+    assert!(csv_path.exists());
+
+    // Raw checkpoint slice must contain NO duplicate tick 2 despite periodic + terminal coincidence.
+    let player = ReplayPlayer::load_from_file(r_a.replay_path.as_deref().unwrap()).unwrap();
+    let cp2_count = player.checkpoints().iter().filter(|c| c.tick == 2).count();
+    assert_eq!(cp2_count, 1);
+
+    mgr.shutdown_all();
+}
+
+#[test]
+fn test_r06_transferred_alias_preserved_and_fatal_withdraws_before_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let fatal_script = dir.path().join("fatal_tick1.lua");
+    std::fs::write(
+        &fatal_script,
+        r#"
+        function on_tick(tick)
+            if tick == 1 then
+                error("fatal boom")
+            end
+        end
+    "#,
+    )
+    .unwrap();
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = Arc::new(
+        RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                checkpoint_interval: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let flush_entered = Arc::new(Barrier::new(2));
+    let flush_release = Arc::new(Barrier::new(2));
+    let fe = Arc::clone(&flush_entered);
+    let fr = Arc::clone(&flush_release);
+
+    let r_a = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: "fatal_a".into(),
+            script_path: Some(fatal_script.to_str().unwrap().to_string()),
+            tick_rate: Some(60),
+            set_default: true,
+            test_hooks: Some(RoomTestHooks {
+                before_final_flush: Some(Arc::new(move |_, _| {
+                    fe.wait();
+                    fr.wait();
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let r_b = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            map_name: "alias_b".into(),
+            tick_rate: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+    // Transfer default alias from A to B before A hits fatal error.
+    mgr.set_default_room(r_b.room_id).unwrap();
+
+    flush_entered.wait();
+    // Route of A is already withdrawn BEFORE final I/O, while B keeps its route & alias!
+    assert!(!mgr.is_routed(r_a.room_id));
+    assert!(mgr.is_routed(r_b.room_id));
+    assert_eq!(mgr.default_room_id(), Some(r_b.room_id));
+    flush_release.wait();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.finished_history().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let out_a = mgr.finished_history().pop().unwrap();
+    assert!(out_a.has_error);
+    assert!(matches!(
+        out_a.reason,
+        TerminationReason::FatalError {
+            stage: FatalStage::SimulationTick,
+            failed_tick: Some(1),
+            ..
+        }
+    ));
+    assert_eq!(out_a.final_tick, Some(0));
+    assert_eq!(out_a.capture.last_persisted_checkpoint_tick, None);
+    assert!(mgr.is_routed(r_b.room_id));
+    assert_eq!(mgr.default_room_id(), Some(r_b.room_id));
+
+    mgr.shutdown_all();
+}
