@@ -348,32 +348,33 @@ impl GameLoop {
     }
 
     fn write_epoch_summaries(&mut self, summaries: Vec<SessionEpochSummary>, tick: Option<u64>) {
-        if summaries.is_empty() {
+        if summaries.is_empty() || self.session_writer.is_none() {
             return;
         }
-        let mut failed_msg: Option<String> = None;
-        if let Some(ref mut writer) = self.session_writer {
-            for summary in &summaries {
-                if let Err(err) = writer.write_summary(summary) {
-                    failed_msg = Some(err.to_string());
-                    crate::log_error!(
-                        "Telemetry",
-                        "Failed to write session epoch summary (room={}, session={}, epoch={}): {}",
-                        summary.room_id,
-                        summary.session_id,
-                        summary.session_epoch,
-                        err
-                    );
-                }
+        // R-07 Option A: record every failing write individually, latching the first cause
+        // and activating sticky capture failure immediately on the first error before continuing
+        // to the remaining epochs in the batch.
+        for summary in &summaries {
+            let err_msg = {
+                let writer = self.session_writer.as_mut().expect("checked Some");
+                writer.write_summary(summary).err().map(|e| e.to_string())
+            };
+            if let Some(msg) = err_msg {
+                crate::log_error!(
+                    "Telemetry",
+                    "Failed to write session epoch summary (room={}, session={}, epoch={}): {}",
+                    summary.room_id,
+                    summary.session_id,
+                    summary.session_epoch,
+                    msg
+                );
+                self.capture_summary.session_telemetry.record_failure(
+                    CaptureStage::IncrementalWrite,
+                    tick,
+                    msg,
+                );
+                self.notify_capture_failure();
             }
-        }
-        if let Some(msg) = failed_msg {
-            self.capture_summary.session_telemetry.record_failure(
-                CaptureStage::IncrementalWrite,
-                tick,
-                msg,
-            );
-            self.notify_capture_failure();
         }
     }
 
@@ -1655,5 +1656,176 @@ mod tests {
         assert_eq!(h1, h2);
         assert_eq!(w1, Some(1_900_000));
         assert_eq!(w2, Some(500_000));
+    }
+
+    #[test]
+    fn test_r07_jsonl_failure_counting_first_cause_and_attempt_hook() {
+        use crate::room::telemetry::TelemetryFaultHook;
+        use crate::world::instance::SessionEpochEndReason;
+        use std::io;
+
+        fn mk_summary(session_id: u64, epoch: u32) -> SessionEpochSummary {
+            SessionEpochSummary {
+                server_run_id: "run_r07".into(),
+                match_seq: 1,
+                room_id: 1,
+                session_id,
+                session_epoch: epoch,
+                entity_id: session_id,
+                joined_at_utc_ms: 1,
+                ended_at_utc_ms: 2,
+                end_reason: SessionEpochEndReason::Disconnect,
+                movement_intents_received: 0,
+                stale_movement_dropped: 0,
+                duplicate_movement_dropped: 0,
+                pongs_queued: 0,
+                pongs_sent: 0,
+                pongs_failed: 0,
+                pongs_abandoned: 0,
+                client_reported_rtt_count: 0,
+                client_reported_rtt_min_us: None,
+                client_reported_rtt_avg_us: None,
+                client_reported_rtt_max_us: None,
+                client_reported_rtt_mean_abs_delta_us: None,
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Two distinct failures in same batch -> count 2, first_error = synthetic-1, tick = 5.
+        let p1 = dir.path().join("r07_1.sessions.jsonl");
+        let mut w1 = SessionTelemetryWriter::create_exclusive(&p1).unwrap();
+        let m1 = Arc::new(RoomMetrics::new());
+        let observed_mid_batch = Arc::new(AtomicBool::new(false));
+        let m1_hook = Arc::clone(&m1);
+        let obs_hook = Arc::clone(&observed_mid_batch);
+        w1.set_fault_hook(TelemetryFaultHook {
+            fail_on_write: Some(Arc::new(move |attempt| match attempt {
+                0 => Err(io::Error::other("synthetic-1")),
+                1 => {
+                    obs_hook.store(m1_hook.snapshot().capture_failed, Ordering::Release);
+                    Err(io::Error::other("synthetic-2"))
+                }
+                _ => Ok(()),
+            })),
+            fail_on_flush: None,
+        });
+        let mut gl1 = GameLoop::new(30).with_metrics(Arc::clone(&m1));
+        gl1.attach_session_telemetry(
+            SessionTelemetryTracker::new("run_r07".into(), 1, 1),
+            w1,
+            p1.display().to_string(),
+        );
+        gl1.write_epoch_summaries(vec![mk_summary(1, 1), mk_summary(2, 2), mk_summary(3, 3)], Some(5));
+        assert!(observed_mid_batch.load(Ordering::Acquire), "capture_failed must activate on first error before batch completes");
+        let s1 = &gl1.capture_summary.session_telemetry;
+        assert_eq!(s1.failure_count, 2);
+        let err1 = s1.first_error.as_ref().unwrap();
+        assert_eq!(err1.stage, CaptureStage::IncrementalWrite);
+        assert_eq!(err1.tick, Some(5));
+        assert_eq!(err1.cause, "synthetic-1");
+        assert_eq!(gl1.session_writer.as_ref().unwrap().write_attempts(), 3);
+        assert_eq!(gl1.session_writer.as_ref().unwrap().rows_written(), 1);
+        gl1.session_writer.as_mut().unwrap().flush().unwrap();
+        let content1 = std::fs::read_to_string(&p1).unwrap();
+        assert_eq!(content1.lines().count(), 1);
+        let parsed: SessionEpochSummary = serde_json::from_str(content1.trim()).unwrap();
+        assert_eq!(parsed.session_id, 3);
+
+        // 2. Failures across distinct ticks keep original tick and accumulate count.
+        gl1.session_writer.as_mut().unwrap().set_fault_hook(TelemetryFaultHook {
+            fail_on_write: Some(Arc::new(|_| Err(io::Error::other("synthetic-tick-9")))),
+            fail_on_flush: None,
+        });
+        gl1.write_epoch_summaries(vec![mk_summary(4, 4)], Some(9));
+        assert_eq!(gl1.capture_summary.session_telemetry.failure_count, 3);
+        assert_eq!(gl1.capture_summary.session_telemetry.first_error.as_ref().unwrap().tick, Some(5));
+        assert_eq!(gl1.capture_summary.session_telemetry.first_error.as_ref().unwrap().cause, "synthetic-1");
+
+        // 3. Six simultaneous epochs all fail + flush succeeds => count 6; flush fails => count 7.
+        for fail_flush in [false, true] {
+            let p = dir.path().join(format!("r07_six_{fail_flush}.sessions.jsonl"));
+            let mut w = SessionTelemetryWriter::create_exclusive(&p).unwrap();
+            let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let att_c = Arc::clone(&attempts);
+            w.set_fault_hook(TelemetryFaultHook {
+                fail_on_write: Some(Arc::new(move |idx| {
+                    att_c.fetch_add(1, Ordering::Relaxed);
+                    Err(io::Error::other(format!("six-{idx}")))
+                })),
+                fail_on_flush: fail_flush.then(|| {
+                    Arc::new(|| Err(io::Error::other("flush-boom")))
+                        as Arc<dyn Fn() -> io::Result<()> + Send + Sync>
+                }),
+            });
+            let mut gl = GameLoop::new(30);
+            gl.attach_session_telemetry(
+                SessionTelemetryTracker::new("run_six".into(), 1, 1),
+                w,
+                p.display().to_string(),
+            );
+            let batch: Vec<_> = (1..=6).map(|i| mk_summary(i, i as u32)).collect();
+            gl.write_epoch_summaries(batch, Some(12));
+            let flush_err = gl.session_writer.as_mut().unwrap().flush();
+            if let Err(err) = flush_err {
+                gl.capture_summary.session_telemetry.record_failure(
+                    CaptureStage::FinalFlush,
+                    Some(12),
+                    err.to_string(),
+                );
+                gl.capture_summary.session_telemetry.final_write = FinalWriteStatus::Failed;
+            } else {
+                gl.capture_summary.session_telemetry.final_write = FinalWriteStatus::Succeeded;
+            }
+            assert_eq!(attempts.load(Ordering::Relaxed), 6);
+            assert_eq!(
+                gl.capture_summary.session_telemetry.failure_count,
+                if fail_flush { 7 } else { 6 }
+            );
+            assert_eq!(
+                gl.capture_summary.session_telemetry.first_error.as_ref().unwrap().cause,
+                "six-0"
+            );
+            assert_eq!(
+                gl.capture_summary.session_telemetry.first_error.as_ref().unwrap().stage,
+                CaptureStage::IncrementalWrite
+            );
+            assert_eq!(
+                gl.capture_summary.session_telemetry.final_write,
+                if fail_flush {
+                    FinalWriteStatus::Failed
+                } else {
+                    FinalWriteStatus::Succeeded
+                }
+            );
+        }
+
+        // 4. Flush-only failure => count 1, stage FinalFlush, final_write = Failed.
+        let p_flush = dir.path().join("r07_flush_only.sessions.jsonl");
+        let mut w_flush = SessionTelemetryWriter::create_exclusive(&p_flush).unwrap();
+        w_flush.set_fault_hook(TelemetryFaultHook {
+            fail_on_write: None,
+            fail_on_flush: Some(Arc::new(|| Err(io::Error::other("flush-only")))),
+        });
+        let mut gl_flush = GameLoop::new(30);
+        gl_flush.attach_session_telemetry(
+            SessionTelemetryTracker::new("run_flush".into(), 1, 1),
+            w_flush,
+            p_flush.display().to_string(),
+        );
+        gl_flush.stop();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (_tx, rx) = mpsc::channel();
+        let outcome = gl_flush.start_with_outcome(Instance::new(1, 30, 60, 42), rx, sock);
+        assert!(outcome.has_error);
+        assert_eq!(outcome.capture.session_telemetry.failure_count, 1);
+        assert_eq!(
+            outcome.capture.session_telemetry.first_error.as_ref().unwrap().stage,
+            CaptureStage::FinalFlush
+        );
+        assert_eq!(
+            outcome.capture.session_telemetry.final_write,
+            FinalWriteStatus::Failed
+        );
     }
 }

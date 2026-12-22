@@ -52,6 +52,7 @@ pub struct SessionEpochSummary {
 pub struct SessionTelemetryWriter {
     writer: BufWriter<File>,
     rows_written: usize,
+    write_attempts: usize,
     fault_hook: Option<TelemetryFaultHook>,
 }
 
@@ -66,6 +67,7 @@ impl SessionTelemetryWriter {
         Ok(Self {
             writer: BufWriter::new(file),
             rows_written: 0,
+            write_attempts: 0,
             fault_hook: None,
         })
     }
@@ -76,10 +78,12 @@ impl SessionTelemetryWriter {
     }
 
     pub fn write_summary(&mut self, summary: &SessionEpochSummary) -> io::Result<()> {
+        let attempt_index = self.write_attempts;
+        self.write_attempts += 1;
         if let Some(ref hook) = self.fault_hook
             && let Some(ref fail) = hook.fail_on_write
         {
-            fail(self.rows_written)?;
+            fail(attempt_index)?;
         }
         let line = serde_json::to_string(summary)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -100,6 +104,10 @@ impl SessionTelemetryWriter {
 
     pub fn rows_written(&self) -> usize {
         self.rows_written
+    }
+
+    pub fn write_attempts(&self) -> usize {
+        self.write_attempts
     }
 }
 
