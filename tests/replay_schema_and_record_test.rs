@@ -171,49 +171,14 @@ fn build_v2_stop_movement_fixture_bytes() -> Vec<u8> {
     file.encode_to_vec()
 }
 
-fn export_v2_fixtures_if_requested(fixtures: &[(&str, Vec<u8>)]) {
-    let Ok(out_dir_raw) = std::env::var("LOCI_EXPORT_V2_FIXTURES_DIR") else {
-        return;
-    };
-    let out_dir = PathBuf::from(&out_dir_raw);
-    let canonical_refs = std::fs::canonicalize(fixture_dir()).unwrap();
-    let resolved_out = if out_dir.exists() {
-        std::fs::canonicalize(&out_dir).unwrap()
-    } else {
-        let mut ancestor = out_dir.as_path();
-        while !ancestor.exists() {
-            ancestor = match ancestor.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => break,
-            };
-        }
-        if ancestor.exists() {
-            let base = std::fs::canonicalize(ancestor).unwrap();
-            base.join(out_dir.strip_prefix(ancestor).unwrap_or(&out_dir))
-        } else {
-            out_dir.clone()
-        }
-    };
-    assert!(
-        !resolved_out.starts_with(&canonical_refs),
-        "LOCI_EXPORT_V2_FIXTURES_DIR must point outside tests/fixtures/ (got '{}')",
-        out_dir.display()
-    );
-    std::fs::create_dir_all(&out_dir).unwrap();
-    for (name, bytes) in fixtures {
-        std::fs::write(out_dir.join(name), bytes).unwrap();
-    }
-}
-
 /// Independently reproduces the two static v2 fixtures in memory via `ReplayFile` and Prost
 /// (without depending on `ReplayRecorder::new`) and compares them byte-for-byte against
 /// the committed reference files under `tests/fixtures/`.
-/// Optionally exports the generated files to an external directory via `LOCI_EXPORT_V2_FIXTURES_DIR`.
 /// See `tests/fixtures/README.md` for the frozen v1 control provenance procedure.
 #[test]
 fn reproduce_and_compare_v2_static_fixtures() {
     let dir = fixture_dir();
-    let generated = vec![
+    let generated = [
         (
             "synthetic_v2_no_events.loci",
             build_v2_no_events_fixture_bytes(),
@@ -235,8 +200,6 @@ fn reproduce_and_compare_v2_static_fixtures() {
             ref_path.display()
         );
     }
-
-    export_v2_fixtures_if_requested(&generated);
 }
 
 #[test]

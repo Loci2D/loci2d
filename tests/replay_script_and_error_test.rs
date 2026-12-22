@@ -1311,3 +1311,280 @@ fn r01_local_autodiscovery_containment_and_embedded_only() {
         assert!(combined_logs(&out).contains("--embedded-only requires a replay file"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn r01_internal_symlink_permission_denied_never_falls_back_to_embedded() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("cwd");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let divergent_script = "function on_init() Loci.Commands.set_global('sym', 'divergent') end\n";
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // Load original v1 and v2 fixture bytes (never modifying tests/fixtures/)
+    let v1_orig = std::fs::read(manifest_dir.join("tests/fixtures/synthetic_v1_control.loci")).unwrap();
+    let v2_orig = std::fs::read(manifest_dir.join("tests/fixtures/synthetic_v2_stop_movement.loci")).unwrap();
+
+    let samples = [
+        ("v1", "fixture_v1_arena", v1_orig.clone()),
+        ("v2", "fixture_v2_stop", v2_orig.clone()),
+    ];
+
+    // Helper: assert default mode fails without fallback/CSV overwrite/broadcast start,
+    // while --embedded-only succeeds.
+    let assert_denied_blocks_fallback = |replay_path: &std::path::Path,
+                                         scripts_root: &std::path::Path,
+                                         csv_guard: &std::path::Path,
+                                         label: &str| {
+        // Rust API
+        let player = ReplayPlayer::load_from_file(replay_path).unwrap();
+        let err = player
+            .prepare_instance(ReplayScriptSelection::LocalDirOrEmbedded(scripts_root), false)
+            .unwrap_err();
+        assert!(
+            matches!(err, ReplayError::ScriptInitialization { .. }),
+            "{label}: expected ScriptInitialization, got {err:?}"
+        );
+
+        // CLI --verify
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                replay_path.to_str().unwrap(),
+                "--scripts-dir",
+                scripts_root.to_str().unwrap(),
+                "--verify",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{label} verify: {}", combined_logs(&out));
+        let logs = combined_logs(&out);
+        assert!(!logs.contains("Loading embedded script payload from replay header"), "{label} verify fell back: {logs}");
+        assert!(!logs.contains("✅"), "{label} verify falsely succeeded: {logs}");
+        assert!(!logs.contains("Desync Tick:"), "{label} verify emitted desync marker: {logs}");
+
+        // CLI --export-csv
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                replay_path.to_str().unwrap(),
+                "--scripts-dir",
+                scripts_root.to_str().unwrap(),
+                "--export-csv",
+                csv_guard.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{label} csv: {}", combined_logs(&out));
+        assert_eq!(std::fs::read_to_string(csv_guard).unwrap(), "KEEP_ME", "{label} csv modified");
+
+        // CLI --broadcast
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                replay_path.to_str().unwrap(),
+                "--scripts-dir",
+                scripts_root.to_str().unwrap(),
+                "--broadcast",
+                "127.0.0.1:0",
+                "--speed",
+                "10.0",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{label} broadcast: {}", combined_logs(&out));
+        let logs = combined_logs(&out);
+        assert!(!logs.contains("Replay broadcast started"), "{label} broadcast started: {logs}");
+        assert!(!logs.contains("Replay broadcast completed"), "{label} broadcast completed: {logs}");
+
+        // CLI --embedded-only must still succeed in all 3 modes
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &["--replay", replay_path.to_str().unwrap(), "--embedded-only", "--verify"],
+        );
+        assert!(out.status.success(), "{label} embedded-only verify: {}", combined_logs(&out));
+        assert!(combined_logs(&out).contains("Loading embedded script payload from replay header"));
+
+        let csv_ok = dir.path().join(format!("{label}_ok.csv"));
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                replay_path.to_str().unwrap(),
+                "--embedded-only",
+                "--export-csv",
+                csv_ok.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success(), "{label} embedded-only csv: {}", combined_logs(&out));
+
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                replay_path.to_str().unwrap(),
+                "--embedded-only",
+                "--broadcast",
+                "127.0.0.1:0",
+                "--speed",
+                "10.0",
+            ],
+        );
+        assert!(out.status.success(), "{label} embedded-only broadcast: {}", combined_logs(&out));
+    };
+
+    // 1. File symlinks (relative internal & absolute internal) + resolvable external control
+    for (tag, map_name, bytes) in &samples {
+        let replay_path = dir.path().join(format!("file_sym_{tag}.loci"));
+        std::fs::write(&replay_path, bytes).unwrap();
+        let csv_guard = dir.path().join(format!("file_sym_{tag}.csv"));
+        std::fs::write(&csv_guard, "KEEP_ME").unwrap();
+
+        let outside_dir = dir.path().join(format!("outside_file_{tag}"));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("main.lua"), divergent_script).unwrap();
+
+        let scripts_root = dir.path().join(format!("scripts_file_{tag}"));
+        let shared_dir = scripts_root.join("shared");
+        let map_dir = scripts_root.join(map_name);
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::create_dir_all(&map_dir).unwrap();
+        let shared_main = shared_dir.join("main.lua");
+        std::fs::write(&shared_main, divergent_script).unwrap();
+        let link_path = map_dir.join("main.lua");
+
+        // Control: resolvable external relative symlink falls back cleanly to embedded
+        symlink(format!("../../outside_file_{tag}/main.lua"), &link_path).unwrap();
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                replay_path.to_str().unwrap(),
+                "--scripts-dir",
+                scripts_root.to_str().unwrap(),
+                "--verify",
+            ],
+        );
+        assert!(out.status.success(), "file_sym_{tag} external control: {}", combined_logs(&out));
+        assert!(combined_logs(&out).contains("Loading embedded script payload from replay header"));
+        std::fs::remove_file(&link_path).unwrap();
+
+        for (mode_name, target) in [
+            ("rel", std::path::PathBuf::from("../shared/main.lua")),
+            ("abs", std::fs::canonicalize(&shared_main).unwrap()),
+        ] {
+            if link_path.symlink_metadata().is_ok() {
+                std::fs::remove_file(&link_path).unwrap();
+            }
+            symlink(&target, &link_path).unwrap();
+
+            // Accessible -> fails on script hash mismatch
+            let out = run_cli_in_dir(
+                &workdir,
+                &[],
+                &[
+                    "--replay",
+                    replay_path.to_str().unwrap(),
+                    "--scripts-dir",
+                    scripts_root.to_str().unwrap(),
+                    "--verify",
+                ],
+            );
+            assert_eq!(out.status.code(), Some(1));
+            assert!(!combined_logs(&out).contains("Loading embedded script payload from replay header"));
+
+            // Remove traverse/read permission on shared_dir
+            std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let guard = RestoreModeGuard {
+                path: shared_dir.clone(),
+                mode: 0o755,
+            };
+            // Skip permission assertions only if OS allows access (e.g. root)
+            if std::fs::canonicalize(&link_path).is_err() {
+                assert_denied_blocks_fallback(
+                    &replay_path,
+                    &scripts_root,
+                    &csv_guard,
+                    &format!("file_{tag}_{mode_name}"),
+                );
+            }
+            drop(guard);
+        }
+    }
+
+    // 2. Intermediate directory symlinks (relative internal & absolute internal) + external control
+    for (tag, orig_bytes) in [("v1", &v1_orig), ("v2", &v2_orig)] {
+        let mut rf = ReplayFile::decode(&orig_bytes[..]).unwrap();
+        rf.header.as_mut().unwrap().map_name = "group/link_dir/leaf".to_string();
+        let replay_path = dir.path().join(format!("dir_sym_{tag}.loci"));
+        std::fs::write(&replay_path, rf.encode_to_vec()).unwrap();
+        let csv_guard = dir.path().join(format!("dir_sym_{tag}.csv"));
+        std::fs::write(&csv_guard, "KEEP_ME").unwrap();
+
+        let outside_map = dir.path().join(format!("outside_map_{tag}"));
+        std::fs::create_dir_all(outside_map.join("leaf")).unwrap();
+        std::fs::write(outside_map.join("leaf/main.lua"), divergent_script).unwrap();
+
+        let scripts_root = dir.path().join(format!("scripts_dir_{tag}"));
+        let shared_parent = scripts_root.join("shared_parent");
+        let target_dir = shared_parent.join("target_dir");
+        let group_dir = scripts_root.join("group");
+        std::fs::create_dir_all(target_dir.join("leaf")).unwrap();
+        std::fs::create_dir_all(&group_dir).unwrap();
+        std::fs::write(target_dir.join("leaf/main.lua"), divergent_script).unwrap();
+        let link_dir = group_dir.join("link_dir");
+
+        // Control: resolvable external relative intermediate directory symlink falls back cleanly
+        symlink(format!("../../outside_map_{tag}"), &link_dir).unwrap();
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                replay_path.to_str().unwrap(),
+                "--scripts-dir",
+                scripts_root.to_str().unwrap(),
+                "--verify",
+            ],
+        );
+        assert!(out.status.success(), "dir_sym_{tag} external control: {}", combined_logs(&out));
+        assert!(combined_logs(&out).contains("Loading embedded script payload from replay header"));
+        std::fs::remove_file(&link_dir).unwrap();
+
+        for (mode_name, target) in [
+            ("rel", std::path::PathBuf::from("../shared_parent/target_dir")),
+            ("abs", std::fs::canonicalize(&target_dir).unwrap()),
+        ] {
+            if link_dir.symlink_metadata().is_ok() {
+                std::fs::remove_file(&link_dir).unwrap();
+            }
+            symlink(&target, &link_dir).unwrap();
+
+            // Remove traverse/read permission on shared_parent
+            std::fs::set_permissions(&shared_parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let guard = RestoreModeGuard {
+                path: shared_parent.clone(),
+                mode: 0o755,
+            };
+            if std::fs::canonicalize(&link_dir).is_err() {
+                assert_denied_blocks_fallback(
+                    &replay_path,
+                    &scripts_root,
+                    &csv_guard,
+                    &format!("dir_{tag}_{mode_name}"),
+                );
+            }
+            drop(guard);
+        }
+    }
+}

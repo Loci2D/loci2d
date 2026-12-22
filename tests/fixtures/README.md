@@ -22,13 +22,6 @@ The default test suite runs `reproduce_and_compare_v2_static_fixtures`, which bu
 cargo test --locked --test replay_schema_and_record_test -- --exact reproduce_and_compare_v2_static_fixtures
 ```
 
-To export copies of the generated v2 samples for manual inspection, pass an explicit directory **outside** `tests/fixtures/`:
-
-```sh
-LOCI_EXPORT_V2_FIXTURES_DIR=/tmp/v2_fixtures_out \
-  cargo test --locked --test replay_schema_and_record_test -- --exact reproduce_and_compare_v2_static_fixtures
-```
-
 ## Reproducing the Historical v1 Control (Manual Provenance Check)
 
 From the repository root, extract `b89909b628399118b9938a96e907c48e0c1a1496` into a disposable temporary directory, move `tests/fixtures` aside so the old generator must recreate every file from scratch, and compare byte-for-byte:

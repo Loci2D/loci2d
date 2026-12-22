@@ -233,22 +233,6 @@ impl ReplayPlayer {
         }
     }
 
-    fn symlink_target_escapes_root(link_path: &Path, canonical_root: &Path) -> bool {
-        let Ok(target) = std::fs::read_link(link_path) else {
-            return false;
-        };
-        if target.is_absolute() {
-            return !target.starts_with(canonical_root);
-        }
-        if target
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            return true;
-        }
-        false
-    }
-
     /// Resolves `{dir}/{map_name}/main.lua` strictly contained within `dir` by canonical
     /// path components. Returns `Ok(None)` when `map_name` is ineligible, `dir` does not
     /// exist, no eligible `main.lua` is present, or a symlink escapes `dir`. Returns `Err`
@@ -303,9 +287,6 @@ impl ReplayPlayer {
                         return Ok(None);
                     }
                     Err(e) => {
-                        if Self::symlink_target_escapes_root(&next, &canonical_root) {
-                            return Ok(None);
-                        }
                         return Err(ReplayError::ScriptInitialization {
                             source: format!("local script directory '{}'", next.display()),
                             message: format!(
@@ -325,7 +306,7 @@ impl ReplayPlayer {
         }
 
         let candidate = cur.join("main.lua");
-        let meta = match std::fs::symlink_metadata(&candidate) {
+        let _ = match std::fs::symlink_metadata(&candidate) {
             Ok(m) => m,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 return Ok(None);
@@ -344,11 +325,6 @@ impl ReplayPlayer {
                 return Ok(None);
             }
             Err(e) => {
-                if meta.file_type().is_symlink()
-                    && Self::symlink_target_escapes_root(&candidate, &canonical_root)
-                {
-                    return Ok(None);
-                }
                 return Err(ReplayError::ScriptInitialization {
                     source: format!("local script '{}'", candidate.display()),
                     message: format!("Failed to access local script '{}': {e}", candidate.display()),
