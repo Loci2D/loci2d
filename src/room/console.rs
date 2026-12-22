@@ -687,7 +687,7 @@ mod tests {
         let mut out = Vec::new();
         execute_console_line(&mgr, "create-room --map test", false, &mut out);
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("Refusing create-room"));
+        assert!(text.contains("Refusing room creation"));
         assert!(mgr.list_rooms().is_empty());
 
         // TTY allowed, prints invite once, never shown in rooms or metrics.

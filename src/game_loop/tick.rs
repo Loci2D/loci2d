@@ -119,6 +119,9 @@ fn map_termination_to_epoch_end_reason(reason: &TerminationReason) -> SessionEpo
     }
 }
 
+pub type AfterTickHashCallback = Arc<dyn Fn(u64, [u8; 32]) + Send + Sync>;
+pub type BeforeTickCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
 pub struct GameLoop {
     tick_rate: u32,
     running: Arc<AtomicBool>,
@@ -139,7 +142,8 @@ pub struct GameLoop {
     before_final_flush_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     replay_fault_hook: Option<ReplayWriteFaultHook>,
     replay_rename_fault_hook: Option<ReplayRenameFaultHook>,
-    after_tick_hash_cb: Option<Arc<dyn Fn(u64, [u8; 32]) + Send + Sync>>,
+    after_tick_hash_cb: Option<AfterTickHashCallback>,
+    before_tick_cb: Option<BeforeTickCallback>,
     pong_sender: Arc<dyn PongSender>,
     last_outcome: Option<GameLoopOutcome>,
     capture_summary: CaptureSummary,
@@ -171,6 +175,7 @@ impl GameLoop {
             replay_fault_hook: None,
             replay_rename_fault_hook: None,
             after_tick_hash_cb: None,
+            before_tick_cb: None,
             pong_sender: Arc::new(UdpPongSender),
             last_outcome: None,
             capture_summary: CaptureSummary::default(),
@@ -238,11 +243,14 @@ impl GameLoop {
     }
 
     #[doc(hidden)]
-    pub fn with_after_tick_hash_callback(
-        mut self,
-        cb: Arc<dyn Fn(u64, [u8; 32]) + Send + Sync>,
-    ) -> Self {
+    pub fn with_after_tick_hash_callback(mut self, cb: AfterTickHashCallback) -> Self {
         self.after_tick_hash_cb = Some(cb);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_before_tick_callback(mut self, cb: BeforeTickCallback) -> Self {
+        self.before_tick_cb = Some(cb);
         self
     }
 
@@ -972,6 +980,12 @@ impl GameLoop {
             accumulator = (accumulator + delta).min(max_accumulator);
 
             while accumulator >= tick_duration && self.running.load(Ordering::Acquire) {
+                if let Some(ref cb) = self.before_tick_cb {
+                    cb(tick_count);
+                }
+                if !self.running.load(Ordering::Acquire) {
+                    break 'game;
+                }
                 match self.step_single_tick_with_clock(
                     &mut instance,
                     &intent_rx,

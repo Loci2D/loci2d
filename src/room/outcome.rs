@@ -519,9 +519,13 @@ mod tests {
         let disabled = CaptureSummary::default();
         assert_eq!(disabled.aggregate_status(), CaptureStatus::Disabled);
 
-        let mut csv_ok = CaptureSummary::default();
-        csv_ok.csv = SinkCaptureSummary::enabled("only.csv");
-        csv_ok.csv.final_write = FinalWriteStatus::Succeeded;
+        let csv_ok = CaptureSummary {
+            csv: SinkCaptureSummary {
+                final_write: FinalWriteStatus::Succeeded,
+                ..SinkCaptureSummary::enabled("only.csv")
+            },
+            ..Default::default()
+        };
         assert_eq!(csv_ok.aggregate_status(), CaptureStatus::Ok);
 
         let mut csv_failed = csv_ok.clone();
@@ -530,19 +534,29 @@ mod tests {
             .record_failure(CaptureStage::IncrementalWrite, Some(1), "csv err");
         assert_eq!(csv_failed.aggregate_status(), CaptureStatus::Failed);
 
-        let mut panic_unavailable = CaptureSummary::default();
-        panic_unavailable.replay = SinkCaptureSummary::enabled("r.loci");
+        let panic_unavailable = CaptureSummary {
+            replay: SinkCaptureSummary::enabled("r.loci"),
+            ..Default::default()
+        };
         assert_eq!(panic_unavailable.aggregate_status(), CaptureStatus::Unavailable);
 
-        let mut panic_known_fail = panic_unavailable.clone();
-        panic_known_fail.known_failure_without_detail = true;
+        let panic_known_fail = CaptureSummary {
+            known_failure_without_detail: true,
+            ..panic_unavailable.clone()
+        };
         assert_eq!(panic_known_fail.aggregate_status(), CaptureStatus::Failed);
 
-        let mut replay_ok_tel_fail = CaptureSummary::default();
-        replay_ok_tel_fail.replay = SinkCaptureSummary::enabled("r.loci");
-        replay_ok_tel_fail.replay.final_write = FinalWriteStatus::Succeeded;
-        replay_ok_tel_fail.session_telemetry = SinkCaptureSummary::enabled("r.sessions.jsonl");
-        replay_ok_tel_fail.session_telemetry.final_write = FinalWriteStatus::Failed;
+        let replay_ok_tel_fail = CaptureSummary {
+            replay: SinkCaptureSummary {
+                final_write: FinalWriteStatus::Succeeded,
+                ..SinkCaptureSummary::enabled("r.loci")
+            },
+            session_telemetry: SinkCaptureSummary {
+                final_write: FinalWriteStatus::Failed,
+                ..SinkCaptureSummary::enabled("r.sessions.jsonl")
+            },
+            ..Default::default()
+        };
         assert_eq!(replay_ok_tel_fail.aggregate_status(), CaptureStatus::Failed);
 
         let out = RoomOutcome {

@@ -7,6 +7,7 @@ use crate::network::edge::{
     PROVISIONAL_MAX_TRACKED_IPS, PROVISIONAL_RATE_LIMIT_BURST, PROVISIONAL_RATE_LIMIT_PPS,
     RoomRoute, RoutingTable, run_demux_server,
 };
+use crate::network::server::InboundClientPacket;
 use crate::replay::csv::CsvFaultHook;
 use crate::replay::{CsvTelemetryWriter, ReplayRecorder};
 use crate::room::capture::{
@@ -32,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bounded metadata-only history ring for finished matches (ADR-0023 §4.1, §4.4).
 pub const MAX_FINISHED_HISTORY: usize = 64;
@@ -116,6 +117,11 @@ impl RoomManagerConfig {
     }
 }
 
+pub type RoomAfterTickHashCallback = Arc<dyn Fn(u64, u64, [u8; 32]) + Send + Sync>;
+pub type RoomBeforeTickCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+pub type RoomStepClockFactory =
+    Arc<dyn Fn(u64, u64) -> Box<dyn FnMut() -> Instant + Send> + Send + Sync>;
+
 /// Optional deterministic hooks for integration tests (zero overhead in production).
 #[doc(hidden)]
 #[derive(Default, Clone)]
@@ -127,7 +133,9 @@ pub struct RoomTestHooks {
     pub before_final_flush: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
     pub replay_fault_hook: Option<ReplayWriteFaultHook>,
     pub replay_rename_fault_hook: Option<ReplayRenameFaultHook>,
-    pub after_tick_hash: Option<Arc<dyn Fn(u64, u64, [u8; 32]) + Send + Sync>>,
+    pub after_tick_hash: Option<RoomAfterTickHashCallback>,
+    pub before_tick: Option<RoomBeforeTickCallback>,
+    pub step_clock_factory: Option<RoomStepClockFactory>,
     pub telemetry_fault_hook_factory: Option<Arc<dyn Fn() -> TelemetryFaultHook + Send + Sync>>,
     pub csv_fault_hook_factory: Option<Arc<dyn Fn() -> CsvFaultHook + Send + Sync>>,
     pub pong_sender: Option<Arc<dyn PongSender>>,
@@ -1044,6 +1052,12 @@ impl RoomManager {
                             move |tick, hash| cb_clone(room_id, tick, hash),
                         ));
                     }
+                    if let Some(ref cb) = hooks_worker.before_tick {
+                        let cb_clone = Arc::clone(cb);
+                        game_loop = game_loop.with_before_tick_callback(Arc::new(move |tick| {
+                            cb_clone(room_id, tick);
+                        }));
+                    }
                     if let Some(ref sender) = hooks_worker.pong_sender {
                         game_loop = game_loop.with_pong_sender(Arc::clone(sender));
                     }
@@ -1210,11 +1224,21 @@ impl RoomManager {
                         panic!("injected panic after publish");
                     }
 
-                    let outcome = game_loop.start_with_outcome(
-                        instance,
-                        intent_rx,
-                        Arc::clone(&shared_worker.socket),
-                    );
+                    let outcome = if let Some(ref factory) = hooks_worker.step_clock_factory {
+                        let clock = factory(room_id, match_seq);
+                        game_loop.start_with_outcome_and_clock(
+                            instance,
+                            intent_rx,
+                            Arc::clone(&shared_worker.socket),
+                            clock,
+                        )
+                    } else {
+                        game_loop.start_with_outcome(
+                            instance,
+                            intent_rx,
+                            Arc::clone(&shared_worker.socket),
+                        )
+                    };
                     let _ = shared_worker.reaper_tx.send(ReaperMsg::WorkerCompleted(Box::new(RoomCompletion {
                         room_id,
                         match_seq,
@@ -1521,6 +1545,28 @@ impl RoomManager {
             .unwrap_or_else(|e| e.into_inner())
             .resolve_route(room_id)
             .is_some()
+    }
+
+    /// Directly enqueues a pre-built inbound packet onto a routed room's bounded channel.
+    #[doc(hidden)]
+    pub fn send_inbound_for_test(
+        &self,
+        room_id: u64,
+        packet: InboundClientPacket,
+    ) -> Result<(), String> {
+        let tx = {
+            let rt = self
+                .shared
+                .routing_table
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let route = rt
+                .resolve_route(room_id)
+                .ok_or_else(|| format!("room {room_id} is not routed"))?;
+            route.tx.clone()
+        };
+        tx.try_send(packet)
+            .map_err(|e| format!("try_send failed for room {room_id}: {e}"))
     }
 
     /// Non-blocking, idempotent global shutdown initiation (R-02 Option B, ADR-0023 §4.1).
