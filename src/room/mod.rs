@@ -1,3 +1,21 @@
+pub mod capture;
 pub mod metrics;
+pub mod outcome;
+pub mod telemetry;
 
+pub use capture::{
+    CaptureRollbackGuard, ReplayWriteFaultHook, build_automatic_capture_paths,
+    derive_companion_telemetry_path, generate_server_run_id, reserve_exclusive_file,
+    sanitize_map_name_for_filename, write_replay_atomic,
+};
 pub use metrics::{RoomLifecycleState, RoomMetrics, RoomMetricsSnapshot};
+pub use outcome::{
+    CaptureErrorDetail, CaptureStage, CaptureSummary, FatalStage, FinalWriteStatus,
+    GameLoopOutcome, RoomCompletion, RoomOutcome, SinkCaptureSummary, TerminationReason,
+    log_room_outcome, sanitize_error_cause,
+};
+pub use telemetry::{
+    PongOutcome, SessionEpochSummary, SessionTelemetryTracker, SessionTelemetryWriter,
+    TelemetryFaultHook,
+};
+

@@ -4,22 +4,84 @@ use crate::network::packets::{
     encode_world_state_server_packet, server_packet,
 };
 use crate::replay::{CsvTelemetryWriter, ReplayRecordError, ReplayRecorder};
-use crate::world::instance::{Instance, PendingPong, RejectionScope};
+use crate::room::capture::{ReplayWriteFaultHook, write_replay_atomic};
+use crate::room::metrics::RoomMetrics;
+use crate::room::outcome::{
+    CaptureStage, CaptureSummary, FatalStage, FinalWriteStatus, GameLoopOutcome,
+    SinkCaptureSummary, TerminationReason,
+};
+use crate::room::telemetry::{PongOutcome, SessionEpochSummary, SessionTelemetryTracker, SessionTelemetryWriter};
+use crate::world::instance::{
+    ApplyIntentResult, Instance, MatchState, PendingPong, RejectionScope, SessionEpochEndReason,
+    SessionTelemetryEvent,
+};
 use prost::Message;
 use std::collections::BTreeMap;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Approved initial per-tick FIFO ingress drain budget (ADR-0023 §1, R4-02).
+pub const DEFAULT_MAX_PACKETS_PER_TICK: usize = 256;
+
+/// External stop signal codes shared with `RoomManager`.
+pub const STOP_NONE: u8 = 0;
+pub const STOP_OPERATOR_DESTROY: u8 = 1;
+pub const STOP_SERVER_SHUTDOWN: u8 = 2;
+pub const STOP_EXTERNAL: u8 = 3;
+
+/// Abstraction over local UDP Pong emission so tests can inject send outcomes deterministically.
+pub trait PongSender: Send + Sync {
+    fn send_pong(
+        &self,
+        socket: &UdpSocket,
+        room_id: u64,
+        pending: &mut PendingPong,
+        out_buf: &mut Vec<u8>,
+    ) -> PongOutcome;
+}
+
+/// Default production `PongSender` emitting over the shared UDP socket.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UdpPongSender;
+
+impl PongSender for UdpPongSender {
+    fn send_pong(
+        &self,
+        socket: &UdpSocket,
+        room_id: u64,
+        pending: &mut PendingPong,
+        out_buf: &mut Vec<u8>,
+    ) -> PongOutcome {
+        pending.pong.server_hold_us =
+            pending.received_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        out_buf.clear();
+        let packet = ServerPacket {
+            sequence_id: pending.pong.client_sequence_id,
+            ack_movement_sequence_id: 0,
+            room_id,
+            session_epoch: pending.session_epoch,
+            payload: Some(server_packet::Payload::Pong(pending.pong.clone())),
+        };
+        if packet.encode(out_buf).is_err() {
+            return PongOutcome::Abandoned;
+        }
+        match socket.send_to(out_buf, pending.addr) {
+            Ok(written) if written == out_buf.len() => PongOutcome::Sent,
+            Ok(_) | Err(_) => PongOutcome::Failed,
+        }
+    }
+}
 
 fn send_obstacle_chunks(
     socket: &UdpSocket,
     tick_count: u64,
     room_id: u64,
-    chunks: Vec<(std::net::SocketAddr, u32, crate::network::packets::ObstacleSyncChunk)>,
+    chunks: Vec<(SocketAddr, u32, crate::network::packets::ObstacleSyncChunk)>,
     out_buf: &mut Vec<u8>,
 ) {
     for (target_addr, session_epoch, chunk) in chunks {
@@ -37,38 +99,49 @@ fn send_obstacle_chunks(
     }
 }
 
-fn send_pongs(
-    socket: &UdpSocket,
-    room_id: u64,
-    pongs: Vec<PendingPong>,
-    out_buf: &mut Vec<u8>,
-) {
-    for mut pending in pongs {
-        pending.pong.server_hold_us =
-            pending.received_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        out_buf.clear();
-        let packet = ServerPacket {
-            sequence_id: pending.pong.client_sequence_id,
-            ack_movement_sequence_id: 0,
-            room_id,
-            session_epoch: pending.session_epoch,
-            payload: Some(server_packet::Payload::Pong(pending.pong)),
-        };
-        if packet.encode(out_buf).is_ok() {
-            let _ = socket.send_to(out_buf, pending.addr);
+fn now_utc_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn map_termination_to_epoch_end_reason(reason: &TerminationReason) -> SessionEpochEndReason {
+    match reason {
+        TerminationReason::MatchEnded { .. } => SessionEpochEndReason::MatchEnded,
+        TerminationReason::OperatorDestroy => SessionEpochEndReason::RoomDestroyed,
+        TerminationReason::ServerShutdown | TerminationReason::Stopped => {
+            SessionEpochEndReason::ServerShutdown
         }
+        TerminationReason::FatalError { .. } => SessionEpochEndReason::FatalError,
     }
 }
 
 pub struct GameLoop {
     tick_rate: u32,
     running: Arc<AtomicBool>,
+    stop_reason: Arc<AtomicU8>,
+    max_packets_per_tick: usize,
     recorder: Option<ReplayRecorder>,
     record_path: Option<String>,
     last_record_error: Option<ReplayRecordError>,
     autosave_failure_count: usize,
     csv_writer: Option<CsvTelemetryWriter>,
     csv_path: Option<String>,
+    session_tracker: Option<SessionTelemetryTracker>,
+    session_writer: Option<SessionTelemetryWriter>,
+    session_path: Option<String>,
+    metrics: Option<Arc<RoomMetrics>>,
+    capture_error_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_stopping_cb: Option<Box<dyn FnOnce() + Send>>,
+    before_final_flush_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    replay_fault_hook: Option<ReplayWriteFaultHook>,
+    pong_sender: Arc<dyn PongSender>,
+    last_outcome: Option<GameLoopOutcome>,
+    capture_summary: CaptureSummary,
+    pending_pongs_in_flight: Vec<PendingPong>,
+    last_tick_started_at: Option<Instant>,
+    use_atomic_replay: bool,
 }
 
 impl GameLoop {
@@ -76,16 +149,85 @@ impl GameLoop {
         Self {
             tick_rate,
             running: Arc::new(AtomicBool::new(true)),
+            stop_reason: Arc::new(AtomicU8::new(STOP_NONE)),
+            max_packets_per_tick: DEFAULT_MAX_PACKETS_PER_TICK,
             recorder: None,
             record_path: None,
             last_record_error: None,
             autosave_failure_count: 0,
             csv_writer: None,
             csv_path: None,
+            session_tracker: None,
+            session_writer: None,
+            session_path: None,
+            metrics: None,
+            capture_error_cb: None,
+            on_stopping_cb: None,
+            before_final_flush_cb: None,
+            replay_fault_hook: None,
+            pong_sender: Arc::new(UdpPongSender),
+            last_outcome: None,
+            capture_summary: CaptureSummary::default(),
+            pending_pongs_in_flight: Vec::new(),
+            last_tick_started_at: None,
+            use_atomic_replay: true,
         }
     }
 
+    pub fn try_with_max_packets_per_tick(mut self, max_packets: usize) -> Result<Self, String> {
+        if max_packets == 0 {
+            return Err("max_packets_per_tick must be at least 1".to_string());
+        }
+        self.max_packets_per_tick = max_packets;
+        Ok(self)
+    }
+
+    pub fn with_max_packets_per_tick(mut self, max_packets: usize) -> Self {
+        assert!(max_packets >= 1, "max_packets_per_tick must be at least 1");
+        self.max_packets_per_tick = max_packets;
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<RoomMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    pub fn with_stop_reason_handle(mut self, handle: Arc<AtomicU8>) -> Self {
+        self.stop_reason = handle;
+        self
+    }
+
+    pub fn with_capture_error_callback(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.capture_error_cb = Some(cb);
+        self
+    }
+
+    pub fn with_on_stopping_callback(mut self, cb: Box<dyn FnOnce() + Send>) -> Self {
+        self.on_stopping_cb = Some(cb);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_before_final_flush_callback(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_final_flush_cb = Some(cb);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_replay_fault_hook(mut self, hook: ReplayWriteFaultHook) -> Self {
+        self.replay_fault_hook = Some(hook);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_pong_sender(mut self, sender: Arc<dyn PongSender>) -> Self {
+        self.pong_sender = sender;
+        self
+    }
+
     /// Enables match recording to an event-sourced `.loci` replay file.
+    #[allow(clippy::too_many_arguments)]
     pub fn enable_recording(
         &mut self,
         instance_id: u64,
@@ -105,15 +247,47 @@ impl GameLoop {
             script_hash,
             script_payload,
         ));
+        self.capture_summary.replay = SinkCaptureSummary::enabled(file_path.clone());
         self.record_path = Some(file_path);
+        self.use_atomic_replay = true;
+    }
+
+    /// Attaches a pre-initialized recorder whose output path was already reserved exclusively.
+    pub fn attach_managed_replay(&mut self, recorder: ReplayRecorder, file_path: String) {
+        self.recorder = Some(recorder);
+        self.capture_summary.replay = SinkCaptureSummary::enabled(file_path.clone());
+        self.record_path = Some(file_path);
+        self.use_atomic_replay = true;
     }
 
     /// Enables live buffered per-tick, per-entity CSV telemetry capture.
     pub fn enable_csv_recording<P: AsRef<Path>>(&mut self, path: P) -> std::io::Result<()> {
         let writer = CsvTelemetryWriter::create(&path)?;
-        self.csv_path = Some(path.as_ref().display().to_string());
+        let path_str = path.as_ref().display().to_string();
+        self.capture_summary.csv = SinkCaptureSummary::enabled(path_str.clone());
+        self.csv_path = Some(path_str);
         self.csv_writer = Some(writer);
         Ok(())
+    }
+
+    /// Attaches a pre-reserved exclusive CSV writer managed by `RoomManager`.
+    pub fn attach_reserved_csv(&mut self, writer: CsvTelemetryWriter, path: String) {
+        self.capture_summary.csv = SinkCaptureSummary::enabled(path.clone());
+        self.csv_path = Some(path);
+        self.csv_writer = Some(writer);
+    }
+
+    /// Attaches a per-epoch session telemetry tracker and its pre-reserved `.sessions.jsonl` writer.
+    pub fn attach_session_telemetry(
+        &mut self,
+        tracker: SessionTelemetryTracker,
+        writer: SessionTelemetryWriter,
+        path: String,
+    ) {
+        self.session_tracker = Some(tracker);
+        self.session_writer = Some(writer);
+        self.capture_summary.session_telemetry = SinkCaptureSummary::enabled(path.clone());
+        self.session_path = Some(path);
     }
 
     /// Returns a reference to the active replay recorder, if recording is enabled.
@@ -122,11 +296,13 @@ impl GameLoop {
     }
 
     /// Returns the most recent recording error encountered during autosave or final flush.
+    /// Note (R4-01): a later successful save NEVER clears an earlier latched failure.
     pub fn last_record_error(&self) -> Option<&ReplayRecordError> {
         self.last_record_error.as_ref()
     }
 
-    /// Takes and clears the most recent recording error, if any.
+    /// Takes and clears the cached `last_record_error` for legacy callers.
+    /// Does NOT clear `capture_summary` or sticky `RoomMetrics.capture_failed`.
     pub fn take_record_error(&mut self) -> Option<ReplayRecordError> {
         self.last_record_error.take()
     }
@@ -136,375 +312,678 @@ impl GameLoop {
         self.autosave_failure_count
     }
 
+    /// Returns the structured outcome produced by the most recent `start()` run.
+    pub fn last_outcome(&self) -> Option<&GameLoopOutcome> {
+        self.last_outcome.as_ref()
+    }
+
     /// Returns a cloned handle to the running atomic flag for external shutdown coordination.
     pub fn running_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.running)
     }
 
-    pub fn start(
+    /// Returns a cloned handle to the external stop-reason atomic code.
+    pub fn stop_reason_handle(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.stop_reason)
+    }
+
+    fn notify_capture_failure(&self) {
+        if let Some(ref m) = self.metrics {
+            m.mark_capture_failed();
+        }
+        if let Some(ref cb) = self.capture_error_cb {
+            cb();
+        }
+    }
+
+    fn write_epoch_summaries(&mut self, summaries: Vec<SessionEpochSummary>, tick: Option<u64>) {
+        if summaries.is_empty() {
+            return;
+        }
+        let mut failed_msg: Option<String> = None;
+        if let Some(ref mut writer) = self.session_writer {
+            for summary in &summaries {
+                if let Err(err) = writer.write_summary(summary) {
+                    failed_msg = Some(err.to_string());
+                    crate::log_error!(
+                        "Telemetry",
+                        "Failed to write session epoch summary (room={}, session={}, epoch={}): {}",
+                        summary.room_id,
+                        summary.session_id,
+                        summary.session_epoch,
+                        err
+                    );
+                }
+            }
+        }
+        if let Some(msg) = failed_msg {
+            self.capture_summary.session_telemetry.record_failure(
+                CaptureStage::IncrementalWrite,
+                tick,
+                msg,
+            );
+            self.notify_capture_failure();
+        }
+    }
+
+    fn drain_session_events(&mut self, instance: &mut Instance, tick: Option<u64>) {
+        let events = instance.drain_pending_session_events();
+        if events.is_empty() {
+            return;
+        }
+        let mut finalized = Vec::new();
+        for ev in events {
+            if let Some(ref m) = self.metrics {
+                match ev {
+                    SessionTelemetryEvent::PongQueued { .. } => m.record_pong_queued(),
+                    SessionTelemetryEvent::RttReported { rtt_us, .. } => m.record_rtt_report(rtt_us),
+                    _ => {}
+                }
+            }
+            if let Some(ref mut tracker) = self.session_tracker {
+                finalized.extend(tracker.apply_event(ev));
+            }
+        }
+        self.write_epoch_summaries(finalized, tick);
+    }
+
+    fn resolve_pong_outcome(&mut self, session_id: u64, session_epoch: u32, outcome: PongOutcome, tick: Option<u64>) {
+        if let Some(ref m) = self.metrics {
+            match outcome {
+                PongOutcome::Sent => m.record_pong_sent(),
+                PongOutcome::Failed => m.record_pong_failed(),
+                PongOutcome::Abandoned => m.record_pong_abandoned(),
+            }
+        }
+        let finalized = self
+            .session_tracker
+            .as_mut()
+            .and_then(|t| t.resolve_pong(session_id, session_epoch, outcome));
+        if let Some(summary) = finalized {
+            self.write_epoch_summaries(vec![summary], tick);
+        }
+    }
+
+    fn abandon_pending_pongs(&mut self, instance: &mut Instance, tick: Option<u64>) {
+        let mut to_abandon = std::mem::take(&mut self.pending_pongs_in_flight);
+        to_abandon.extend(instance.drain_pending_pongs());
+        for pending in to_abandon {
+            self.resolve_pong_outcome(
+                pending.session_id,
+                pending.session_epoch,
+                PongOutcome::Abandoned,
+                tick,
+            );
+        }
+    }
+
+    fn persist_replay(&mut self, is_final: bool, tick: Option<u64>) -> Result<Option<u64>, ReplayRecordError> {
+        let (Some(recorder), Some(path_str)) = (&self.recorder, &self.record_path) else {
+            return Ok(None);
+        };
+        if let Some(ref hook) = self.replay_fault_hook {
+            hook(is_final, tick)?;
+        }
+        if self.use_atomic_replay {
+            write_replay_atomic(recorder, Path::new(path_str))
+        } else {
+            recorder.save_to_file(path_str)?;
+            Ok(recorder.checkpoints().last().map(|cp| cp.tick))
+        }
+    }
+
+    /// Executes a single deterministic tick using explicit controlled monotonic instants
+    /// for dequeue and timeout sweep (R4-02 A controlled-clock testing helper).
+    ///
+    /// Returns `Ok(Some(TerminationReason::MatchEnded { .. }))` if the match ended cleanly,
+    /// `Ok(None)` to continue, or `Err(TerminationReason::FatalError { .. })` on fatal failure.
+    pub fn step_single_tick_at(
+        &mut self,
+        instance: &mut Instance,
+        intent_rx: &mpsc::Receiver<InboundClientPacket>,
+        socket: &UdpSocket,
+        tick_count: u64,
+        dequeue_now: Instant,
+        sweep_now: Instant,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<TerminationReason>, TerminationReason> {
+        let tick_start = Instant::now();
+        if let Some(prev) = self.last_tick_started_at
+            && let Some(ref m) = self.metrics
+        {
+            let interval_us = tick_start.duration_since(prev).as_micros().min(u64::MAX as u128) as u64;
+            m.record_tick_interval(interval_us);
+        }
+        self.last_tick_started_at = Some(tick_start);
+
+        let tick_budget_us = (1_000_000.0 / self.tick_rate as f64) as u64;
+        instance.set_active_tick(tick_count);
+        let mut tick_entries = Vec::new();
+
+        // 1. Drain at most `max_packets_per_tick` packets in strict FIFO order (ADR-0023 §1, R4-02).
+        let mut drained = 0usize;
+        while drained < self.max_packets_per_tick {
+            let Ok(pkt) = intent_rx.try_recv() else {
+                break;
+            };
+            drained += 1;
+            if let Some(ref m) = self.metrics {
+                let wait_us = dequeue_now
+                    .saturating_duration_since(pkt.received_at)
+                    .as_micros()
+                    .min(u64::MAX as u128) as u64;
+                m.record_ingress_wait(wait_us);
+            }
+
+            let pkt_addr = pkt.addr;
+            let pkt_seq = pkt.sequence_id;
+            match instance.apply_inbound_packet_at(pkt, dequeue_now) {
+                ApplyIntentResult::Ok(Some(entry)) => {
+                    if self.recorder.is_some() {
+                        tick_entries.push(entry);
+                    }
+                }
+                ApplyIntentResult::Ok(None) => {}
+                ApplyIntentResult::Rejected {
+                    reason,
+                    replay_entry,
+                    scope,
+                } => {
+                    if self.recorder.is_some()
+                        && let Some(entry) = replay_entry
+                    {
+                        tick_entries.push(entry);
+                    }
+                    // R4-04: NEVER fall back to `instance.get_session(&pkt_addr)`.
+                    let (resp_room_id, resp_epoch) = match scope {
+                        RejectionScope::Unbound => (0, 0),
+                        RejectionScope::SessionBound {
+                            room_id,
+                            session_epoch,
+                        } => (room_id, session_epoch),
+                    };
+                    let response_packet = server_packet::Payload::Response(
+                        crate::network::packets::ServerResponse {
+                            sequence_id: pkt_seq,
+                            status: format!("rejected: {}", reason),
+                            session_token: String::new(),
+                            room_id: resp_room_id,
+                            session_epoch: resp_epoch,
+                        },
+                    );
+                    let packet = ServerPacket {
+                        sequence_id: pkt_seq,
+                        ack_movement_sequence_id: 0,
+                        room_id: resp_room_id,
+                        session_epoch: resp_epoch,
+                        payload: Some(response_packet),
+                    };
+                    let buf = packet.encode_to_vec();
+                    let _ = socket.send_to(&buf, pkt_addr);
+                }
+                ApplyIntentResult::FatalError(e) => {
+                    crate::log_error!(
+                        "Server",
+                        "Script error during apply_intent: {}; aborting instance",
+                        e
+                    );
+                    self.drain_session_events(instance, Some(tick_count));
+                    self.abandon_pending_pongs(instance, Some(tick_count));
+                    self.running.store(false, Ordering::Relaxed);
+                    return Err(TerminationReason::FatalError {
+                        stage: FatalStage::ApplyIntent,
+                        failed_tick: Some(tick_count),
+                        cause: e,
+                    });
+                }
+            }
+        }
+
+        // Capture pending Pongs BEFORE draining session events so two-stage closure waits for sends.
+        self.pending_pongs_in_flight = instance.drain_pending_pongs();
+        self.drain_session_events(instance, Some(tick_count));
+
+        for (target_addr, session_epoch, response) in instance.drain_pending_responses() {
+            let packet = ServerPacket {
+                sequence_id: response.sequence_id,
+                ack_movement_sequence_id: 0,
+                room_id: instance.id,
+                session_epoch,
+                payload: Some(server_packet::Payload::Response(response)),
+            };
+            let buf = packet.encode_to_vec();
+            let _ = socket.send_to(&buf, target_addr);
+        }
+
+        let pending_pongs = std::mem::take(&mut self.pending_pongs_in_flight);
+        if !pending_pongs.is_empty() {
+            let sender = Arc::clone(&self.pong_sender);
+            for mut pending in pending_pongs {
+                let outcome = sender.send_pong(socket, instance.id, &mut pending, out_buf);
+                self.resolve_pong_outcome(
+                    pending.session_id,
+                    pending.session_epoch,
+                    outcome,
+                    Some(tick_count),
+                );
+            }
+        }
+
+        let pending_chunks = instance.drain_pending_obstacle_chunks();
+        if !pending_chunks.is_empty() {
+            send_obstacle_chunks(socket, tick_count, instance.id, pending_chunks, out_buf);
+        }
+
+        // 1.5. Exactly one timeout sweep after nonfatal input phase, even with empty queue or full budget.
+        let grace_state_changed = match instance.sweep_timeouts_for_loop_outcome_at(sweep_now) {
+            Ok(outcome) => {
+                self.drain_session_events(instance, Some(tick_count));
+                if self.recorder.is_some() {
+                    tick_entries.extend(outcome.entries);
+                }
+                outcome.grace_state_changed
+            }
+            Err(e) => {
+                crate::log_error!(
+                    "Server",
+                    "Script error during timeout sweep: {}; aborting instance",
+                    e
+                );
+                self.drain_session_events(instance, Some(tick_count));
+                self.running.store(false, Ordering::Relaxed);
+                return Err(TerminationReason::FatalError {
+                    stage: FatalStage::TimeoutSweep,
+                    failed_tick: Some(tick_count),
+                    cause: e,
+                });
+            }
+        };
+
+        // 2. Advance deterministic simulation physics once.
+        if let Err(e) = instance.tick_without_timeouts(tick_count) {
+            crate::log_error!(
+                "Server",
+                "Script error during tick: {}; aborting instance",
+                e
+            );
+            self.running.store(false, Ordering::Relaxed);
+            for target in instance.get_broadcast_targets() {
+                out_buf.clear();
+                let packet = ServerPacket {
+                    sequence_id: tick_count,
+                    ack_movement_sequence_id: 0,
+                    room_id: instance.id,
+                    session_epoch: target.session_epoch,
+                    payload: Some(server_packet::Payload::Response(
+                        crate::network::packets::ServerResponse {
+                            sequence_id: tick_count,
+                            status: "Disconnect: Server Error".to_string(),
+                            session_token: String::new(),
+                            room_id: instance.id,
+                            session_epoch: target.session_epoch,
+                        },
+                    )),
+                };
+                if let Ok(()) = packet.encode(out_buf) {
+                    let _ = socket.send_to(out_buf, target.addr);
+                }
+            }
+            return Err(TerminationReason::FatalError {
+                stage: FatalStage::SimulationTick,
+                failed_tick: Some(tick_count),
+                cause: e,
+            });
+        }
+
+        // 3. Commit inputs and grace-entry checkpoint requests only after successful simulation.
+        let autosave_due = if let Some(ref mut recorder) = self.recorder {
+            recorder.commit_completed_tick(
+                tick_count,
+                tick_entries,
+                grace_state_changed,
+                instance,
+            )
+        } else {
+            false
+        };
+
+        if let Some(ref mut csv) = self.csv_writer
+            && let Err(e) = csv.write_instance_tick(tick_count, instance)
+        {
+            crate::log_warn!("CSV", "Failed to write CSV row at tick {}: {}", tick_count, e);
+            self.capture_summary.csv.record_failure(
+                CaptureStage::IncrementalWrite,
+                Some(tick_count),
+                e.to_string(),
+            );
+            self.notify_capture_failure();
+        }
+
+        let ended_reason = if let MatchState::Ended { winner_data } = &instance.state {
+            if self.recorder.is_some() {
+                crate::log_info!(
+                    "Server",
+                    "MatchState::Ended reached; triggering graceful shutdown to finalize replay"
+                );
+            }
+            self.running.store(false, Ordering::Relaxed);
+            Some(TerminationReason::MatchEnded {
+                winner_data: winner_data.clone(),
+            })
+        } else {
+            None
+        };
+
+        // 4. Periodic autosave only (grace-only checkpoints stay in memory).
+        if autosave_due && self.recorder.is_some() && self.record_path.is_some() {
+            match self.persist_replay(false, Some(tick_count)) {
+                Ok(persisted_cp) => {
+                    if persisted_cp.is_some() {
+                        self.capture_summary.last_persisted_checkpoint_tick = persisted_cp;
+                    }
+                }
+                Err(e) => {
+                    self.autosave_failure_count += 1;
+                    let path_disp = self.record_path.as_deref().unwrap_or("<unknown>");
+                    crate::log_error!(
+                        "Replay",
+                        "Autosave failed for '{}' at tick {} (entries preserved): {}",
+                        path_disp,
+                        tick_count,
+                        e
+                    );
+                    self.capture_summary.replay.record_failure(
+                        CaptureStage::Autosave,
+                        Some(tick_count),
+                        e.to_string(),
+                    );
+                    self.last_record_error = Some(e);
+                    self.notify_capture_failure();
+                }
+            }
+        }
+
+        // 5. Push updated obstacle chunks to versioned clients when geometry changed.
+        instance.queue_obstacle_sync_for_outdated_sessions();
+        let updated_chunks = instance.drain_pending_obstacle_chunks();
+        if !updated_chunks.is_empty() {
+            send_obstacle_chunks(socket, tick_count, instance.id, updated_chunks, out_buf);
+        }
+
+        // 6. Encode & broadcast WorldState / WorldStateFragment per session.
+        let targets = instance.get_broadcast_targets();
+        if targets.is_empty() {
+            instance.clear_tick_actions();
+        } else {
+            let mut encoded_variants: BTreeMap<(bool, u64), Vec<u8>> = BTreeMap::new();
+            for target in &targets {
+                let include_obstacles = !target.versioned_obstacles;
+                let baseline = if target.delta_state
+                    && target.last_acked_snapshot_tick > 0
+                    && target.last_acked_snapshot_tick < tick_count
+                {
+                    target.last_acked_snapshot_tick
+                } else {
+                    0
+                };
+                encoded_variants
+                    .entry((include_obstacles, baseline))
+                    .or_insert_with(|| {
+                        let ws = instance.create_delta_snapshot(
+                            tick_count,
+                            baseline,
+                            include_obstacles,
+                        );
+                        ws.encode_to_vec()
+                    });
+            }
+            instance.clear_tick_actions();
+
+            for target in targets {
+                let include_obstacles = !target.versioned_obstacles;
+                let baseline = if target.delta_state
+                    && target.last_acked_snapshot_tick > 0
+                    && target.last_acked_snapshot_tick < tick_count
+                {
+                    target.last_acked_snapshot_tick
+                } else {
+                    0
+                };
+                let ws_bytes = encoded_variants
+                    .get(&(include_obstacles, baseline))
+                    .expect("snapshot variant encoded");
+
+                if target.delta_state {
+                    match encode_or_fragment_world_state_packets(
+                        tick_count,
+                        ws_bytes,
+                        target.ack_movement_sequence_id,
+                        instance.id,
+                        target.session_epoch,
+                        MAX_UDP_DATAGRAM_BYTES,
+                    ) {
+                        Ok(datagrams) => {
+                            for d in datagrams {
+                                let _ = socket.send_to(&d, target.addr);
+                            }
+                        }
+                        Err(e) => {
+                            crate::log_error!(
+                                "Network",
+                                "Dropping oversized WorldState for {} at tick {}: {}",
+                                target.addr,
+                                tick_count,
+                                e
+                            );
+                            let err_pkt = ServerPacket {
+                                sequence_id: tick_count,
+                                ack_movement_sequence_id: 0,
+                                room_id: instance.id,
+                                session_epoch: target.session_epoch,
+                                payload: Some(server_packet::Payload::Response(
+                                    crate::network::packets::ServerResponse {
+                                        sequence_id: tick_count,
+                                        status: format!("error: {}", e),
+                                        session_token: String::new(),
+                                        room_id: instance.id,
+                                        session_epoch: target.session_epoch,
+                                    },
+                                )),
+                            };
+                            out_buf.clear();
+                            if err_pkt.encode(out_buf).is_ok() {
+                                let _ = socket.send_to(out_buf, target.addr);
+                            }
+                        }
+                    }
+                } else {
+                    encode_world_state_server_packet(
+                        tick_count,
+                        ws_bytes,
+                        target.ack_movement_sequence_id,
+                        instance.id,
+                        target.session_epoch,
+                        out_buf,
+                    );
+                    let _ = socket.send_to(out_buf, target.addr);
+                }
+            }
+        }
+
+        if let Some(ref m) = self.metrics {
+            let duration_us = tick_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            m.record_tick_duration(duration_us, duration_us > tick_budget_us);
+            m.current_tick.store(tick_count, Ordering::Relaxed);
+            m.ticks_executed.store(tick_count + 1, Ordering::Relaxed);
+            m.set_population(
+                instance.sessions.len(),
+                instance.disconnected_sessions.len(),
+                instance.entities.len(),
+            );
+        }
+
+        Ok(ended_reason)
+    }
+
+    /// Runs the authoritative loop and returns a structured [`GameLoopOutcome`].
+    pub fn start_with_outcome(
         &mut self,
         mut instance: Instance,
         intent_rx: mpsc::Receiver<InboundClientPacket>,
         socket: Arc<UdpSocket>,
-    ) {
+    ) -> GameLoopOutcome {
         let tick_duration = Duration::from_secs_f64(1.0 / self.tick_rate as f64);
-        let max_accumulator = tick_duration * 5; // Spiral-of-death protection clamp
+        let max_accumulator = tick_duration * 5;
         let mut accumulator = Duration::ZERO;
         let mut last_time = Instant::now();
         let mut tick_count = 0u64;
-        let mut completed_tick = None;
+        let mut ticks_executed = 0u64;
         let mut out_buf = Vec::with_capacity(2048);
+        let mut termination_reason: Option<TerminationReason> = None;
 
-        'game: while self.running.load(Ordering::Relaxed) {
+        'game: while self.running.load(Ordering::Acquire) {
             let now = Instant::now();
             let delta = now.duration_since(last_time);
             last_time = now;
 
             accumulator = (accumulator + delta).min(max_accumulator);
 
-            // Observe graceful shutdown between ticks. Once inputs mutate the instance,
-            // finish that tick before saving, or skip the terminal hash on a script error.
-            while accumulator >= tick_duration && self.running.load(Ordering::Relaxed) {
-                completed_tick = None;
-                instance.set_active_tick(tick_count);
-                let mut tick_entries = Vec::new();
-
-                // 1. Drain the intent queue (non-blocking) for this fixed tick
-                while let Ok(pkt) = intent_rx.try_recv() {
-                    let pkt_addr = pkt.addr;
-                    let pkt_seq = pkt.sequence_id;
-                    match instance.apply_inbound_packet(pkt) {
-                        crate::world::instance::ApplyIntentResult::Ok(Some(entry)) => {
-                            if self.recorder.is_some() {
-                                tick_entries.push(entry);
-                            }
-                        }
-                        crate::world::instance::ApplyIntentResult::Ok(None) => {}
-                        crate::world::instance::ApplyIntentResult::Rejected {
-                            reason,
-                            replay_entry,
-                            scope,
-                        } => {
-                            if self.recorder.is_some()
-                                && let Some(entry) = replay_entry
-                            {
-                                tick_entries.push(entry);
-                            }
-                            let (resp_room_id, resp_epoch) = match scope {
-                                RejectionScope::Unbound => (0, 0),
-                                RejectionScope::SessionBound {
-                                    room_id,
-                                    session_epoch,
-                                } => (room_id, session_epoch),
-                            };
-                            let response_packet = server_packet::Payload::Response(
-                                crate::network::packets::ServerResponse {
-                                    sequence_id: pkt_seq,
-                                    status: format!("rejected: {}", reason),
-                                    session_token: String::new(),
-                                    room_id: resp_room_id,
-                                    session_epoch: resp_epoch,
-                                },
-                            );
-                            let packet = ServerPacket {
-                                sequence_id: pkt_seq,
-                                ack_movement_sequence_id: 0,
-                                room_id: resp_room_id,
-                                session_epoch: resp_epoch,
-                                payload: Some(response_packet),
-                            };
-                            let buf = packet.encode_to_vec();
-                            let _ = socket.send_to(&buf, pkt_addr);
-                        }
-                        crate::world::instance::ApplyIntentResult::FatalError(e) => {
-                            crate::log_error!(
-                                "Server",
-                                "Script error during apply_intent: {}; aborting instance",
-                                e
-                            );
-                            self.running.store(false, Ordering::Relaxed);
-                            break 'game;
-                        }
-                    }
-                }
-
-                for (target_addr, session_epoch, response) in instance.drain_pending_responses() {
-                    let packet = ServerPacket {
-                        sequence_id: response.sequence_id,
-                        ack_movement_sequence_id: 0,
-                        room_id: instance.id,
-                        session_epoch,
-                        payload: Some(server_packet::Payload::Response(response)),
-                    };
-                    let buf = packet.encode_to_vec();
-                    let _ = socket.send_to(&buf, target_addr);
-                }
-
-                let pending_pongs = instance.drain_pending_pongs();
-                if !pending_pongs.is_empty() {
-                    send_pongs(&socket, instance.id, pending_pongs, &mut out_buf);
-                }
-
-                let pending_chunks = instance.drain_pending_obstacle_chunks();
-                if !pending_chunks.is_empty() {
-                    send_obstacle_chunks(
-                        &socket,
-                        tick_count,
-                        instance.id,
-                        pending_chunks,
-                        &mut out_buf,
-                    );
-                }
-
-                // 1.5. Sweep timeouts before simulation & recording so live and replay
-                // execute grace StopMovement, timeout disconnects, and tick_running in identical order.
-                let grace_state_changed = match instance.sweep_timeouts_for_loop_outcome() {
-                    Ok(outcome) => {
-                        if self.recorder.is_some() {
-                            tick_entries.extend(outcome.entries);
-                        }
-                        outcome.grace_state_changed
-                    }
-                    Err(e) => {
-                        crate::log_error!(
-                            "Server",
-                            "Script error during timeout sweep: {}; aborting instance",
-                            e
-                        );
-                        self.running.store(false, Ordering::Relaxed);
+            while accumulator >= tick_duration && self.running.load(Ordering::Acquire) {
+                let tick_now = Instant::now();
+                match self.step_single_tick_at(
+                    &mut instance,
+                    &intent_rx,
+                    &socket,
+                    tick_count,
+                    tick_now,
+                    tick_now,
+                    &mut out_buf,
+                ) {
+                    Ok(Some(ended)) => {
+                        ticks_executed += 1;
+                        accumulator -= tick_duration;
+                        termination_reason = Some(ended);
                         break 'game;
                     }
-                };
-
-                // 2. Advance deterministic simulation physics
-                if let Err(e) = instance.tick_without_timeouts(tick_count) {
-                    crate::log_error!(
-                        "Server",
-                        "Script error during tick: {}; aborting instance",
-                        e
-                    );
-                    self.running.store(false, Ordering::Relaxed);
-                    // Attempt to broadcast disconnect
-                    for target in instance.get_broadcast_targets() {
-                        out_buf.clear();
-                        let packet = ServerPacket {
-                            sequence_id: tick_count,
-                            ack_movement_sequence_id: 0,
-                            room_id: instance.id,
-                            session_epoch: target.session_epoch,
-                            payload: Some(server_packet::Payload::Response(
-                                crate::network::packets::ServerResponse {
-                                    sequence_id: tick_count,
-                                    status: "Disconnect: Server Error".to_string(),
-                                    session_token: String::new(),
-                                    room_id: instance.id,
-                                    session_epoch: target.session_epoch,
-                                },
-                            )),
-                        };
-                        if let Ok(()) = packet.encode(&mut out_buf) {
-                            let _ = socket.send_to(&out_buf, target.addr);
-                        }
+                    Ok(None) => {
+                        ticks_executed += 1;
+                        tick_count += 1;
+                        accumulator -= tick_duration;
                     }
-                    break 'game;
-                }
-
-                // 3. Only commit inputs and grace-entry checkpoint requests for successfully simulated ticks.
-                completed_tick = Some(tick_count);
-                let autosave_due = if let Some(ref mut recorder) = self.recorder {
-                    recorder.commit_completed_tick(
-                        tick_count,
-                        tick_entries,
-                        grace_state_changed,
-                        &instance,
-                    )
-                } else {
-                    false
-                };
-
-                if let Some(ref mut csv) = self.csv_writer
-                    && let Err(e) = csv.write_instance_tick(tick_count, &instance)
-                {
-                    crate::log_warn!("CSV", "Failed to write CSV row at tick {}: {}", tick_count, e);
-                }
-
-                if matches!(
-                    instance.state,
-                    crate::world::instance::MatchState::Ended { .. }
-                ) {
-                    if self.recorder.is_some() {
-                        crate::log_info!(
-                            "Server",
-                            "MatchState::Ended reached; triggering graceful shutdown to finalize replay"
-                        );
-                    }
-                    self.running.store(false, Ordering::Relaxed);
-                }
-
-                // 4. Auto-save incrementally only on the periodic schedule (independent of grace checkpoints)
-                if autosave_due
-                    && let Some(ref recorder) = self.recorder
-                    && let Some(ref path) = self.record_path
-                    && let Err(e) = recorder.save_to_file(path)
-                {
-                    self.autosave_failure_count += 1;
-                    crate::log_error!(
-                        "Replay",
-                        "Autosave failed for '{}' at tick {} (entries preserved): {}",
-                        path,
-                        tick_count,
-                        e
-                    );
-                    self.last_record_error = Some(e);
-                }
-
-                // 5. Push updated obstacle chunks to versioned clients when geometry changed
-                instance.queue_obstacle_sync_for_outdated_sessions();
-                let updated_chunks = instance.drain_pending_obstacle_chunks();
-                if !updated_chunks.is_empty() {
-                    send_obstacle_chunks(
-                        &socket,
-                        tick_count,
-                        instance.id,
-                        updated_chunks,
-                        &mut out_buf,
-                    );
-                }
-
-                // 6. Encode WorldState once per (include_obstacles, baseline_tick) variant and
-                // frame/fragment per session with room_id, session_epoch, and ack_movement_sequence_id
-                let targets = instance.get_broadcast_targets();
-                if targets.is_empty() {
-                    instance.clear_tick_actions();
-                } else {
-                    let mut encoded_variants: BTreeMap<(bool, u64), Vec<u8>> = BTreeMap::new();
-                    for target in &targets {
-                        let include_obstacles = !target.versioned_obstacles;
-                        let baseline = if target.delta_state
-                            && target.last_acked_snapshot_tick > 0
-                            && target.last_acked_snapshot_tick < tick_count
-                        {
-                            target.last_acked_snapshot_tick
-                        } else {
-                            0
-                        };
-                        encoded_variants
-                            .entry((include_obstacles, baseline))
-                            .or_insert_with(|| {
-                                let ws = instance.create_delta_snapshot(
-                                    tick_count,
-                                    baseline,
-                                    include_obstacles,
-                                );
-                                ws.encode_to_vec()
-                            });
-                    }
-                    instance.clear_tick_actions();
-
-                    for target in targets {
-                        let include_obstacles = !target.versioned_obstacles;
-                        let baseline = if target.delta_state
-                            && target.last_acked_snapshot_tick > 0
-                            && target.last_acked_snapshot_tick < tick_count
-                        {
-                            target.last_acked_snapshot_tick
-                        } else {
-                            0
-                        };
-                        let ws_bytes = encoded_variants
-                            .get(&(include_obstacles, baseline))
-                            .expect("snapshot variant encoded");
-
-                        if target.delta_state {
-                            match encode_or_fragment_world_state_packets(
-                                tick_count,
-                                ws_bytes,
-                                target.ack_movement_sequence_id,
-                                instance.id,
-                                target.session_epoch,
-                                MAX_UDP_DATAGRAM_BYTES,
-                            ) {
-                                Ok(datagrams) => {
-                                    for d in datagrams {
-                                        let _ = socket.send_to(&d, target.addr);
-                                    }
-                                }
-                                Err(e) => {
-                                    crate::log_error!(
-                                        "Network",
-                                        "Dropping oversized WorldState for {} at tick {}: {}",
-                                        target.addr,
-                                        tick_count,
-                                        e
-                                    );
-                                    let err_pkt = ServerPacket {
-                                        sequence_id: tick_count,
-                                        ack_movement_sequence_id: 0,
-                                        room_id: instance.id,
-                                        session_epoch: target.session_epoch,
-                                        payload: Some(server_packet::Payload::Response(
-                                            crate::network::packets::ServerResponse {
-                                                sequence_id: tick_count,
-                                                status: format!("error: {}", e),
-                                                session_token: String::new(),
-                                                room_id: instance.id,
-                                                session_epoch: target.session_epoch,
-                                            },
-                                        )),
-                                    };
-                                    out_buf.clear();
-                                    if err_pkt.encode(&mut out_buf).is_ok() {
-                                        let _ = socket.send_to(&out_buf, target.addr);
-                                    }
-                                }
-                            }
-                        } else {
-                            encode_world_state_server_packet(
-                                tick_count,
-                                ws_bytes,
-                                target.ack_movement_sequence_id,
-                                instance.id,
-                                target.session_epoch,
-                                &mut out_buf,
-                            );
-                            let _ = socket.send_to(&out_buf, target.addr);
-                        }
+                    Err(fatal) => {
+                        termination_reason = Some(fatal);
+                        break 'game;
                     }
                 }
-
-                tick_count += 1;
-                accumulator -= tick_duration;
             }
 
-            // Sleep briefly to yield CPU time without missing sub-ms tick boundaries
             thread::sleep(Duration::from_micros(500));
         }
 
-        // Flush recorded replay file on shutdown
-        if let (Some(recorder), Some(path)) = (&mut self.recorder, &self.record_path) {
-            if let Some(tick) = completed_tick {
-                recorder.record_state_checkpoint(tick, &instance);
+        let final_reason = termination_reason.unwrap_or_else(|| {
+            match self.stop_reason.load(Ordering::Acquire) {
+                STOP_OPERATOR_DESTROY => TerminationReason::OperatorDestroy,
+                STOP_SERVER_SHUTDOWN => TerminationReason::ServerShutdown,
+                _ => TerminationReason::Stopped,
             }
-            if let Err(e) = recorder.save_to_file(path) {
-                crate::log_error!("Replay", "Failed to save replay file '{}': {}", path, e);
-                self.last_record_error = Some(e);
-            } else {
-                self.last_record_error = None;
-                crate::log_info!(
-                    "Replay",
-                    "Saved replay file '{}' ({} frames, {} checkpoints)",
-                    path,
-                    recorder.frame_count(),
-                    recorder.checkpoint_count()
+        });
+
+        // R4-03: Notify manager/reaper BEFORE final blocking I/O so routes/alias are withdrawn immediately.
+        if let Some(cb) = self.on_stopping_cb.take() {
+            cb();
+        }
+
+        // Discard unread queued packets so nothing is applied after the terminal tick.
+        while intent_rx.try_recv().is_ok() {}
+
+        let final_tick = ticks_executed.checked_sub(1);
+
+        // Optional barrier hook for tests (e.g. hold Room A in final flush while reaping Room B).
+        if let Some(ref cb) = self.before_final_flush_cb {
+            cb();
+        }
+
+        // R4-05: Drain any residual events, abandon any undrained Pongs, close remaining epochs (including grace).
+        self.drain_session_events(&mut instance, final_tick);
+        self.abandon_pending_pongs(&mut instance, final_tick);
+        let close_reason = map_termination_to_epoch_end_reason(&final_reason);
+        if let Some(ref mut tracker) = self.session_tracker {
+            let remaining = tracker.close_all_remaining(close_reason, now_utc_ms());
+            self.write_epoch_summaries(remaining, final_tick);
+        }
+        if let Some(ref mut writer) = self.session_writer {
+            if let Err(err) = writer.flush() {
+                let path_disp = self.session_path.as_deref().unwrap_or("<unknown>");
+                crate::log_error!(
+                    "Telemetry",
+                    "Failed to flush session telemetry '{}': {}",
+                    path_disp,
+                    err
                 );
+                self.capture_summary.session_telemetry.record_failure(
+                    CaptureStage::FinalFlush,
+                    final_tick,
+                    err.to_string(),
+                );
+                self.capture_summary.session_telemetry.final_write = FinalWriteStatus::Failed;
+                self.notify_capture_failure();
+            } else {
+                self.capture_summary.session_telemetry.final_write = FinalWriteStatus::Succeeded;
             }
         }
 
-        // Flush recorded CSV telemetry file on shutdown
+        // Flush recorded replay file on shutdown (R4-01: never fabricate checkpoint on fatal error).
+        if self.recorder.is_some() && self.record_path.is_some() {
+            if !final_reason.is_fatal()
+                && let Some(tick) = final_tick
+                && let Some(ref mut recorder) = self.recorder
+            {
+                recorder.record_state_checkpoint(tick, &instance);
+            }
+            match self.persist_replay(true, final_tick) {
+                Ok(persisted_cp) => {
+                    if persisted_cp.is_some() {
+                        self.capture_summary.last_persisted_checkpoint_tick = persisted_cp;
+                    }
+                    self.capture_summary.replay.final_write = FinalWriteStatus::Succeeded;
+                    if let (Some(recorder), Some(path)) = (&self.recorder, &self.record_path) {
+                        crate::log_info!(
+                            "Replay",
+                            "Saved replay file '{}' ({} frames, {} checkpoints)",
+                            path,
+                            recorder.frame_count(),
+                            recorder.checkpoint_count()
+                        );
+                    }
+                }
+                Err(e) => {
+                    let path_disp = self.record_path.as_deref().unwrap_or("<unknown>");
+                    crate::log_error!("Replay", "Failed to save replay file '{}': {}", path_disp, e);
+                    self.capture_summary.replay.record_failure(
+                        CaptureStage::FinalWrite,
+                        final_tick,
+                        e.to_string(),
+                    );
+                    self.capture_summary.replay.final_write = FinalWriteStatus::Failed;
+                    self.last_record_error = Some(e);
+                    self.notify_capture_failure();
+                }
+            }
+        }
+
+        // Flush recorded CSV telemetry file on shutdown (checked error).
         if let (Some(csv), Some(path)) = (self.csv_writer.as_mut(), &self.csv_path) {
             if let Err(e) = csv.flush() {
                 crate::log_error!("CSV", "Failed to flush CSV file '{}': {}", path, e);
+                self.capture_summary.csv.record_failure(
+                    CaptureStage::FinalFlush,
+                    final_tick,
+                    e.to_string(),
+                );
+                self.capture_summary.csv.final_write = FinalWriteStatus::Failed;
+                self.notify_capture_failure();
             } else {
+                self.capture_summary.csv.final_write = FinalWriteStatus::Succeeded;
                 crate::log_info!(
                     "CSV",
                     "Saved live CSV telemetry '{}' ({} rows)",
@@ -513,10 +992,205 @@ impl GameLoop {
                 );
             }
         }
+
+        let outcome = GameLoopOutcome::new(final_reason, ticks_executed, self.capture_summary.clone());
+        self.last_outcome = Some(outcome.clone());
+        outcome
+    }
+
+    /// Backwards-compatible wrapper around [`GameLoop::start_with_outcome`].
+    pub fn start(
+        &mut self,
+        instance: Instance,
+        intent_rx: mpsc::Receiver<InboundClientPacket>,
+        socket: Arc<UdpSocket>,
+    ) {
+        let _ = self.start_with_outcome(instance, intent_rx, socket);
     }
 
     /// Graceful shutdown method to be hooked into OS signals or test harnesses.
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::packets::{ClientIntent, JoinIntent, PingIntent, client_intent};
+    use crate::replay::ReplayPlayer;
+    use crate::world::instance::SCHEMA_VERSION;
+
+    #[test]
+    fn test_zero_ticks_vs_tick_zero_and_fatal_outcome_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+
+        // 1. Orderly stop before tick 0 -> ticks_executed = 0, final_tick = None, no_verifiable_ticks = true
+        let zero_path = dir.path().join("zero.loci");
+        let (_tx0, rx0) = mpsc::channel();
+        let mut gl0 = GameLoop::new(30);
+        gl0.enable_recording(
+            1,
+            42,
+            "zero".into(),
+            60,
+            zero_path.to_str().unwrap().to_string(),
+            String::new(),
+            String::new(),
+        );
+        gl0.stop();
+        let out0 = gl0.start_with_outcome(Instance::new(1, 30, 60, 42), rx0, Arc::clone(&sock));
+        assert_eq!(out0.ticks_executed, 0);
+        assert_eq!(out0.final_tick, None);
+        assert!(out0.no_verifiable_ticks);
+        assert!(!out0.has_error);
+        assert_eq!(out0.capture.replay.final_write, FinalWriteStatus::Succeeded);
+        assert_eq!(out0.capture.last_persisted_checkpoint_tick, None);
+
+        // 2. Single completed tick (tick 0) -> final_tick = Some(0), checkpoint at tick 0
+        let one_path = dir.path().join("one.loci");
+        let (_tx1, rx1) = mpsc::channel();
+        let mut gl1 = GameLoop::new(30);
+        gl1.enable_recording(
+            1,
+            42,
+            "one".into(),
+            60,
+            one_path.to_str().unwrap().to_string(),
+            String::new(),
+            String::new(),
+        );
+        let mut inst1 = Instance::new(1, 30, 60, 42);
+        let mut buf = Vec::new();
+        let now = Instant::now();
+        assert!(
+            gl1.step_single_tick_at(&mut inst1, &rx1, &sock, 0, now, now, &mut buf)
+                .is_ok()
+        );
+        gl1.recorder
+            .as_mut()
+            .unwrap()
+            .record_state_checkpoint(0, &inst1);
+        let cp = gl1.persist_replay(true, Some(0)).unwrap();
+        assert_eq!(cp, Some(0));
+        let player = ReplayPlayer::load_from_file(&one_path).unwrap();
+        assert_eq!(player.checkpoints().len(), 1);
+        assert_eq!(player.checkpoints()[0].tick, 0);
+
+        // 3. Fatal tick after completed tick 0 -> retains fatal reason & does not fabricate checkpoint for failed tick
+        let fatal_script = r#"
+            function on_tick(tick)
+                if tick == 1 then
+                    error("boom at tick 1")
+                end
+            end
+        "#;
+        let (_tx2, rx2) = mpsc::channel();
+        let mut gl2 = GameLoop::new(30);
+        let mut inst2 = Instance::new(1, 30, 60, 42);
+        inst2.load_script(fatal_script).unwrap();
+        assert!(
+            gl2.step_single_tick_at(&mut inst2, &rx2, &sock, 0, now, now, &mut buf)
+                .is_ok()
+        );
+        let fatal = gl2
+            .step_single_tick_at(&mut inst2, &rx2, &sock, 1, now, now, &mut buf)
+            .unwrap_err();
+        assert!(matches!(
+            fatal,
+            TerminationReason::FatalError {
+                stage: FatalStage::SimulationTick,
+                failed_tick: Some(1),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_fifo_drain_budget_respects_256_257_timeout_boundary() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut gl = GameLoop::new(30).with_max_packets_per_tick(4);
+        let mut inst = Instance::new(1, 30, 10, 42).with_grace_period_secs(30);
+        inst.load_script(
+            r#"
+            function on_move_intent(id, dx, dy)
+                Loci.Commands.set_velocity(id, { x = dx, y = dy })
+            end
+        "#,
+        )
+        .unwrap();
+
+        let addr: SocketAddr = "127.0.0.1:46001".parse().unwrap();
+        let t0 = Instant::now();
+        let join_pkt = InboundClientPacket {
+            addr,
+            sequence_id: 1,
+            timestamp: 0,
+            room_id: 1,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: t0,
+            intent: ClientIntent {
+                intent: Some(client_intent::Intent::Join(JoinIntent {
+                    player_name: "Runner".into(),
+                    schema_version: SCHEMA_VERSION,
+                    session_token: String::new(),
+                    client_capabilities: 0,
+                    access_token: String::new(),
+                })),
+            },
+        };
+        let _ = inst.apply_inbound_packet_at(join_pkt, t0);
+        let epoch = inst.get_session(&addr).unwrap().session_epoch;
+        inst.entities.get_mut(&1).unwrap().velocity =
+            crate::world::fixed_point::DeterministicVector2::from_i32(1, 0);
+
+        // Queue 4 dummy unknown-address packets + 1 valid Ping at position 5 (> budget 4).
+        for i in 0..4u64 {
+            tx.send(InboundClientPacket {
+                addr: "127.0.0.1:49999".parse().unwrap(),
+                sequence_id: i + 1,
+                timestamp: 0,
+                room_id: 1,
+                session_epoch: 0,
+                ack_snapshot_tick: 0,
+                request_keyframe: false,
+                received_at: t0,
+                intent: ClientIntent {
+                    intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
+                },
+            })
+            .unwrap();
+        }
+        tx.send(InboundClientPacket {
+            addr,
+            sequence_id: 99,
+            timestamp: 0,
+            room_id: 1,
+            session_epoch: epoch,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: t0,
+            intent: ClientIntent {
+                intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
+            },
+        })
+        .unwrap();
+
+        let mut buf = Vec::new();
+        let deadline = t0 + Duration::from_secs(10);
+        gl.step_single_tick_at(&mut inst, &rx, &sock, 0, deadline, deadline, &mut buf)
+            .unwrap();
+
+        // Valid ping at position 5 stayed queued -> Runner entered grace period!
+        assert!(inst.sessions.is_empty());
+        assert!(inst.disconnected_sessions.contains_key(&1));
+        assert_eq!(
+            inst.get_entity(1).unwrap().velocity,
+            crate::world::fixed_point::DeterministicVector2::ZERO
+        );
     }
 }
