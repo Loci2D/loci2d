@@ -304,6 +304,8 @@ enum ReaperMsg {
     },
     WorkerCompleted(Box<RoomCompletion>),
     Shutdown,
+    #[doc(hidden)]
+    PanicForTest,
 }
 
 struct RoomEntry {
@@ -353,6 +355,7 @@ struct SharedManager {
     edge_metrics: Arc<EdgeMetrics>,
     has_capture_or_fatal_error: Arc<AtomicBool>,
     has_audit_error: Arc<AtomicBool>,
+    reaper_failed: Arc<AtomicBool>,
     audit_sink: AuditSink,
     state: Mutex<ManagerState>,
     state_cv: Condvar,
@@ -525,12 +528,14 @@ impl SharedManager {
             }
         };
 
-        // Audit persistence, logging, and waiter wakeup strictly outside locks (R-08 Option B).
+        // Audit persistence, logging, and waiter wakeup strictly outside locks (R-08 / R2-03 Option B).
+        // Latch audit error FIRST before attempting direct stderr diagnostic so a failed stderr
+        // write can never mask the audit failure.
         if let Some(ref outcome) = outcome_opt
             && let Err(cause) = (self.audit_sink)(outcome)
         {
-            emit_audit_failure_stderr(outcome, &cause);
             self.latch_audit_error();
+            emit_audit_failure_stderr(outcome, &cause);
         }
         for waiter in waiters {
             let _ = waiter.send(outcome_opt.clone());
@@ -546,7 +551,42 @@ struct TrackedWorker {
     completion: Option<RoomCompletion>,
 }
 
+struct ReaperPanicGuard {
+    shared: Arc<SharedManager>,
+    completed_cleanly: bool,
+}
+
+impl Drop for ReaperPanicGuard {
+    fn drop(&mut self) {
+        if !self.completed_cleanly {
+            self.shared.reaper_failed.store(true, Ordering::Release);
+            self.shared.latch_global_error();
+            // Wake all pending waiters with `None` without fabricating fake `RoomOutcome`s.
+            let waiters_to_wake: Vec<Sender<Option<RoomOutcome>>> = {
+                let mut st = self
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut all = Vec::new();
+                for entry in st.active_rooms.values_mut() {
+                    all.append(&mut entry.waiters);
+                }
+                self.shared.state_cv.notify_all();
+                all
+            };
+            for waiter in waiters_to_wake {
+                let _ = waiter.send(None);
+            }
+        }
+    }
+}
+
 fn run_reaper_thread(shared: Arc<SharedManager>, rx: Receiver<ReaperMsg>) {
+    let mut panic_guard = ReaperPanicGuard {
+        shared: Arc::clone(&shared),
+        completed_cleanly: false,
+    };
     let mut workers: BTreeMap<(u64, u64), TrackedWorker> = BTreeMap::new();
     let mut shutting_down = false;
 
@@ -587,6 +627,9 @@ fn run_reaper_thread(shared: Arc<SharedManager>, rx: Receiver<ReaperMsg>) {
                 }
                 ReaperMsg::Shutdown => {
                     shutting_down = true;
+                }
+                ReaperMsg::PanicForTest => {
+                    panic!("injected reaper panic for R2-03 test");
                 }
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -650,6 +693,9 @@ fn run_reaper_thread(shared: Arc<SharedManager>, rx: Receiver<ReaperMsg>) {
                         ReaperMsg::Shutdown => {
                             shutting_down = true;
                         }
+                        ReaperMsg::PanicForTest => {
+                            panic!("injected reaper panic for R2-03 test");
+                        }
                     }
                 }
                 shared.finalize_joined_worker(
@@ -662,6 +708,7 @@ fn run_reaper_thread(shared: Arc<SharedManager>, rx: Receiver<ReaperMsg>) {
         }
 
         if shutting_down && workers.is_empty() {
+            panic_guard.completed_cleanly = true;
             break;
         }
     }
@@ -709,6 +756,7 @@ impl RoomManager {
             edge_metrics: Arc::clone(&edge_metrics),
             has_capture_or_fatal_error: Arc::new(AtomicBool::new(false)),
             has_audit_error: Arc::new(AtomicBool::new(false)),
+            reaper_failed: Arc::new(AtomicBool::new(false)),
             audit_sink,
             state: Mutex::new(ManagerState {
                 admission_open: true,
@@ -1390,6 +1438,11 @@ impl RoomManager {
             if !entry.published {
                 return Err(RoomError::RoomNotRunning(room_id));
             }
+            if self.shared.reaper_failed.load(Ordering::Acquire) {
+                return Err(RoomError::InitFailed(
+                    "reaper terminated unexpectedly".to_string(),
+                ));
+            }
             let (tx, rx) = mpsc::channel();
             entry.waiters.push(tx);
             (entry.match_seq, rx)
@@ -1400,6 +1453,9 @@ impl RoomManager {
 
         match wait_rx.recv() {
             Ok(Some(outcome)) => Ok(outcome),
+            _ if self.shared.reaper_failed.load(Ordering::Acquire) => Err(RoomError::InitFailed(
+                "reaper terminated unexpectedly".to_string(),
+            )),
             _ => Err(RoomError::NotFound(room_id)),
         }
     }
@@ -1496,7 +1552,10 @@ impl RoomManager {
         shutdown_flag: &AtomicBool,
     ) {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !shutdown_flag.load(Ordering::Acquire) && st.admission_open {
+        while !shutdown_flag.load(Ordering::Acquire)
+            && st.admission_open
+            && !self.shared.reaper_failed.load(Ordering::Acquire)
+        {
             let still_active = st
                 .active_rooms
                 .get(&room_id)
@@ -1516,7 +1575,10 @@ impl RoomManager {
     /// Blocks until `shutdown_flag` becomes true (multi-room coordinator wait).
     pub fn wait_until_shutdown(&self, shutdown_flag: &AtomicBool) {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !shutdown_flag.load(Ordering::Acquire) && st.admission_open {
+        while !shutdown_flag.load(Ordering::Acquire)
+            && st.admission_open
+            && !self.shared.reaper_failed.load(Ordering::Acquire)
+        {
             let (guard, _) = self
                 .shared
                 .state_cv
@@ -1676,8 +1738,10 @@ impl RoomManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
+            && handle.join().is_err()
         {
-            let _ = handle.join();
+            self.shared.reaper_failed.store(true, Ordering::Release);
+            self.shared.latch_global_error();
         }
 
         {
@@ -1691,6 +1755,17 @@ impl RoomManager {
     pub fn shutdown_all(&self) {
         self.request_shutdown();
         self.finish_shutdown();
+    }
+
+    /// Returns whether the dedicated reaper thread terminated unexpectedly (R2-03).
+    pub fn is_reaper_failed(&self) -> bool {
+        self.shared.reaper_failed.load(Ordering::Acquire)
+    }
+
+    /// Triggers an unexpected reaper panic for R2-03 regression testing.
+    #[doc(hidden)]
+    pub fn inject_reaper_panic_for_test(&self) {
+        let _ = self.shared.reaper_tx.send(ReaperMsg::PanicForTest);
     }
 
     /// Injects a delayed stale generation notice into the reaper (for R4-03 P1.5b testing).

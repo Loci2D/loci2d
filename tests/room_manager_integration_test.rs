@@ -5158,3 +5158,233 @@ fn test_r2_01_create_and_destroy_saturated_queue_shutdown_priority() {
     assert!(txt.contains("1 command rejected"), "got: {txt}");
     assert!(!txt.contains("SYN_R201_DESTROY_SECRET"));
 }
+
+#[test]
+fn test_r2_03_broken_pipes_audit_persistence_and_reaper_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+
+    // 1. stdout closed BEFORE destroying healthy Room 1 while Room 2 continues; then create Room 3.
+    let log1 = dir.path().join("r203_stdout_closed.log");
+    let mut child = Command::new(bin)
+        .args([
+            "--multi-room",
+            "--no-record",
+            "--log-file",
+            log1.to_str().unwrap(),
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "rooms").unwrap();
+        stdin.flush().unwrap();
+    }
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.contains("id=1 seq=1") {
+            break;
+        }
+        line.clear();
+    }
+    // Close stdout pipe reader completely -> subsequent stdout writes fail with BrokenPipe!
+    drop(reader);
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "create-room --map room2 --no-record").unwrap();
+        writeln!(stdin, "destroy-room 1").unwrap();
+        stdin.flush().unwrap();
+    }
+    // Wait until Room 1's outcome is persisted in log1 while stdout is closed (proves reaper survived).
+    let dl1 = Instant::now() + Duration::from_secs(3);
+    loop {
+        let content = std::fs::read_to_string(&log1).unwrap_or_default();
+        if content.contains("[RoomOutcome]") && content.contains("room_id=1") {
+            break;
+        }
+        assert!(Instant::now() < dl1, "Room 1 outcome never reached log1: {content}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Now create Room 3 and destroy Rooms 2 & 3 while stdout remains closed!
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "create-room --map room3 --no-record").unwrap();
+        writeln!(stdin, "destroy-room 2").unwrap();
+        writeln!(stdin, "destroy-room 3").unwrap();
+        stdin.flush().unwrap();
+    }
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    loop {
+        let content = std::fs::read_to_string(&log1).unwrap_or_default();
+        if content.lines().filter(|l| l.contains("[RoomOutcome]")).count() == 3 {
+            break;
+        }
+        assert!(Instant::now() < dl2, "expected 3 outcomes in log1: {content}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "stop").unwrap();
+        stdin.flush().unwrap();
+    }
+    let st = child.wait().unwrap();
+    assert_eq!(st.code(), Some(0), "broken stdout with healthy log must exit 0");
+    let txt1 = std::fs::read_to_string(&log1).unwrap();
+    let outcomes1: Vec<&str> = txt1.lines().filter(|l| l.contains("[RoomOutcome]")).collect();
+    assert_eq!(outcomes1.len(), 3, "expected 3 RoomOutcome records, got: {txt1}");
+
+    // 2. stderr closed during fatal Lua termination -> original fatal cause & record preserved, exit 1.
+    let fatal_lua = dir.path().join("fatal_r203.lua");
+    std::fs::write(&fatal_lua, "function on_tick(t) if t == 1 then error(\"r203_fatal\") end end\n").unwrap();
+    let log2 = dir.path().join("r203_stderr_closed.log");
+    let mut child2 = Command::new(bin)
+        .args([
+            "--no-record",
+            "--script-path",
+            fatal_lua.to_str().unwrap(),
+            "--log-file",
+            log2.to_str().unwrap(),
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "error")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr2 = child2.stderr.take().unwrap();
+    drop(stderr2); // Close stderr pipe immediately!
+    let st2 = child2.wait().unwrap();
+    assert_eq!(st2.code(), Some(1), "fatal Lua with closed stderr must still exit 1");
+    let txt2 = std::fs::read_to_string(&log2).unwrap();
+    assert!(txt2.contains("[RoomOutcome]") && txt2.contains("fatal_error"), "got: {txt2}");
+    assert!(txt2.contains("r203_fatal"), "fatal cause lost: {txt2}");
+
+    // 3. BOTH stdout and stderr closed with healthy --log-file -> 1 audit line, exit 0.
+    let log3 = dir.path().join("r203_both_closed.log");
+    let mut child3 = Command::new(bin)
+        .args([
+            "--multi-room",
+            "--no-record",
+            "--log-file",
+            log3.to_str().unwrap(),
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out3 = child3.stdout.take().unwrap();
+    let err3 = child3.stderr.take().unwrap();
+    {
+        let stdin = child3.stdin.as_mut().unwrap();
+        writeln!(stdin, "rooms").unwrap();
+        stdin.flush().unwrap();
+    }
+    let mut r3 = BufReader::new(out3);
+    let mut l3 = String::new();
+    while r3.read_line(&mut l3).unwrap() > 0 {
+        if l3.contains("id=1 seq=1") {
+            break;
+        }
+        l3.clear();
+    }
+    drop(r3);
+    drop(err3);
+    {
+        let stdin = child3.stdin.as_mut().unwrap();
+        writeln!(stdin, "stop").unwrap();
+        stdin.flush().unwrap();
+    }
+    let st3 = child3.wait().unwrap();
+    assert_eq!(st3.code(), Some(0));
+    let txt3 = std::fs::read_to_string(&log3).unwrap();
+    assert_eq!(txt3.lines().filter(|l| l.contains("[RoomOutcome]")).count(), 1);
+
+    // 4. Console closed WITHOUT --log-file -> normal reap, exit 0.
+    let mut child4 = Command::new(bin)
+        .args(["--multi-room", "--no-record"])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child4.stdout.take());
+    drop(child4.stderr.take());
+    thread::sleep(Duration::from_millis(80));
+    {
+        let stdin = child4.stdin.as_mut().unwrap();
+        writeln!(stdin, "stop").unwrap();
+        stdin.flush().unwrap();
+    }
+    assert_eq!(child4.wait().unwrap().code(), Some(0));
+
+    // 5. LOCI_LOG=off with healthy --log-file -> 1 audit line, zero console output.
+    let log5 = dir.path().join("r203_off.log");
+    let mut child5 = Command::new(bin)
+        .args([
+            "--multi-room",
+            "--no-record",
+            "--log-file",
+            log5.to_str().unwrap(),
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    {
+        let stdin = child5.stdin.as_mut().unwrap();
+        writeln!(stdin, "stop").unwrap();
+        stdin.flush().unwrap();
+    }
+    let out5 = child5.wait_with_output().unwrap();
+    assert_eq!(out5.status.code(), Some(0));
+    assert!(out5.stdout.is_empty());
+    assert!(out5.stderr.is_empty());
+    let txt5 = std::fs::read_to_string(&log5).unwrap();
+    assert_eq!(txt5.lines().filter(|l| l.contains("[RoomOutcome]")).count(), 1);
+
+    // 6. Controlled reaper panic -> detected without hanging, no fabricated RoomOutcome, exit nonzero.
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _r = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            no_record: true,
+            ..Default::default()
+        })
+        .unwrap();
+    mgr.inject_reaper_panic_for_test();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !mgr.is_reaper_failed() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(mgr.is_reaper_failed());
+    assert!(mgr.should_exit_nonzero());
+    let d_res = mgr.destroy_room(1);
+    assert!(d_res.is_err(), "destroy_room after reaper panic must not report false success");
+    assert!(mgr.finished_history().is_empty(), "must not fabricate RoomOutcome after reaper panic");
+    mgr.finish_shutdown();
+}
