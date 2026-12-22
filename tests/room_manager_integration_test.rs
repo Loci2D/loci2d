@@ -1663,6 +1663,46 @@ fn test_cli_startup_guards_and_zero_rate_rejection() {
 // R-02 — Decoupled shutdown during initialization & blocking commands
 // ============================================================================
 #[cfg(unix)]
+fn open_fifo_writer_when_reader_present(
+    fifo: &Path,
+    child: &mut std::process::Child,
+    timeout: Duration,
+    ctx: &str,
+) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(target_os = "macos"))]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(target_os = "macos")]
+    const ENXIO: i32 = 6;
+    #[cfg(not(target_os = "macos"))]
+    const ENXIO: i32 = 6;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(fifo)
+        {
+            Ok(file) => return file,
+            Err(e) if e.raw_os_error() == Some(ENXIO) => {
+                if let Some(status) = child.try_wait().unwrap() {
+                    panic!("[{ctx}] child exited early ({status:?}) before opening FIFO reader");
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "[{ctx}] timed out waiting for worker FIFO reader"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("[{ctx}] unexpected FIFO open error: {e}"),
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn test_r02_sigint_before_init_ack_via_blocked_fifo_script_exits_zero() {
     let dir = tempfile::tempdir().unwrap();
@@ -1690,18 +1730,11 @@ fn test_r02_sigint_before_init_ack_via_blocked_fifo_script_exits_zero() {
         .spawn()
         .expect("spawn server");
 
-    let stdout = child.stdout.take().unwrap();
-    let (bound_tx, bound_rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.contains("Bound to ") {
-                let _ = bound_tx.send(());
-            }
-        }
-    });
-    bound_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    thread::sleep(Duration::from_millis(80));
+    // Synchronize directly on the worker's FIFO reader using O_NONBLOCK (no sleep guesswork!).
+    let mut fifo_write_end =
+        open_fifo_writer_when_reader_present(&fifo, &mut child, Duration::from_secs(5), "r307_sigint");
 
+    // Send real SIGINT while the worker holds the FIFO open and EOF is withheld.
     let pid = child.id().to_string();
     let kill_status = Command::new("kill")
         .args(["-s", "INT", &pid])
@@ -1709,24 +1742,88 @@ fn test_r02_sigint_before_init_ack_via_blocked_fifo_script_exits_zero() {
         .unwrap();
     assert!(kill_status.success());
 
-    // Give the SIGINT handler time to execute and cancel the room BEFORE unblocking the FIFO.
-    thread::sleep(Duration::from_millis(60));
-    let fifo_writer = fifo.clone();
-    let writer_thread = thread::spawn(move || {
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&fifo_writer)
-            .and_then(|mut f| f.write_all(b"-- empty\n"));
-    });
+    // Deliver a valid Lua script and close write end cleanly so the reader unblocks (if still waiting).
+    let _ = fifo_write_end.write_all(b"-- empty\n");
+    drop(fifo_write_end);
 
     let status = child.wait().unwrap();
-    let _ = writer_thread.join();
     assert_eq!(
         status.code(),
         Some(0),
         "clean SIGINT cancellation during initial room init must exit 0 (not killed by signal -2)"
     );
     assert!(!replay_path.exists(), "cancelled initial room must not leave reserved replay file");
+}
+
+#[test]
+fn test_r3_07_before_init_ack_cancellation_via_trigger_immediate_shutdown() {
+    use loci2d::room::console::{AdminCommandQueue, DEFAULT_ADMIN_QUEUE_CAPACITY, trigger_immediate_shutdown};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = Arc::new(
+        RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let flag = Arc::new(AtomicBool::new(false));
+    let queue = Arc::new(AdminCommandQueue::new(DEFAULT_ADMIN_QUEUE_CAPACITY));
+    let join_ctr = Arc::new(AtomicUsize::new(0));
+    let (pre_hit_tx, pre_hit_rx) = mpsc::channel();
+    let (pre_rel_tx, pre_rel_rx) = mpsc::channel();
+    let pre_rel_rx = Arc::new(Mutex::new(pre_rel_rx));
+    let replay_path = dir.path().join("r307_must_rollback.loci");
+
+    let mgr_c = Arc::clone(&mgr);
+    let jc = Arc::clone(&join_ctr);
+    let rp_c = replay_path.clone();
+    let creator = thread::spawn(move || {
+        mgr_c.create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: "r307_pre_ack".into(),
+            record_path: Some(rp_c),
+            set_default: true,
+            test_hooks: Some(RoomTestHooks {
+                join_counter: Some(jc),
+                before_init_ack: Some(Arc::new(move |_, _| {
+                    let _ = pre_hit_tx.send(());
+                    let _ = pre_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    });
+
+    // Worker is registered and genuinely paused BEFORE InitAck::Ok.
+    r2_wait_recv(&pre_hit_rx, "r307:before_init_ack");
+    assert!(!mgr.is_routed(1));
+    assert_eq!(mgr.default_room_id(), None);
+
+    // Trigger immediate shutdown (same path as SIGINT & console stop aliases).
+    trigger_immediate_shutdown(&flag, &queue, &mgr);
+    assert!(mgr.is_shutdown_requested());
+    assert!(!mgr.is_routed(1));
+    assert_eq!(mgr.default_room_id(), None);
+
+    // Only NOW release the worker -> must cancel, rollback replay, join once, emit zero outcome.
+    pre_rel_tx.send(()).unwrap();
+    let res = creator.join().unwrap();
+    assert!(
+        matches!(res, Err(RoomError::Cancelled | RoomError::ShuttingDown)),
+        "expected Cancelled/ShuttingDown, got: {res:?}"
+    );
+    mgr.finish_shutdown();
+    assert_eq!(join_ctr.load(Ordering::Acquire), 1);
+    assert!(!replay_path.exists(), "cancelled room replay must be rolled back");
+    assert!(mgr.finished_history().is_empty(), "unpublished cancelled room must emit no outcome");
+    assert!(mgr.list_rooms().is_empty());
 }
 
 #[test]
@@ -4970,7 +5067,7 @@ fn test_r2_01_create_and_destroy_saturated_queue_shutdown_priority() {
         .spawn()
         .unwrap();
 
-    let stdin = child.stdin.as_mut().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (ready_tx, ready_rx) = mpsc::channel();
     let out_acc = Arc::new(Mutex::new(String::new()));
@@ -4985,7 +5082,7 @@ fn test_r2_01_create_and_destroy_saturated_queue_shutdown_priority() {
     });
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // Send create-room blocked on FIFO first so the executor is genuinely blocked in InitAck.
+    // Send create-room blocked on FIFO first and synchronize directly on the FIFO reader (R3-07).
     writeln!(
         stdin,
         "create-room --map blocked_r2 --script-path {}",
@@ -4993,7 +5090,8 @@ fn test_r2_01_create_and_destroy_saturated_queue_shutdown_priority() {
     )
     .unwrap();
     stdin.flush().unwrap();
-    thread::sleep(Duration::from_millis(80));
+    let mut fifo_write_end =
+        open_fifo_writer_when_reader_present(&fifo, &mut child, Duration::from_secs(5), "r201_fifo");
 
     // Now fill all 32 queued commands, 1 overflow with secret, then `stop`.
     for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
@@ -5003,13 +5101,9 @@ fn test_r2_01_create_and_destroy_saturated_queue_shutdown_priority() {
     writeln!(stdin, "stop").unwrap();
     stdin.flush().unwrap();
 
-    // Give the reader/manager time to process `stop` while FIFO is still blocked.
-    thread::sleep(Duration::from_millis(120));
-    // Unblock FIFO in a background thread in case the worker already rolled back before opening.
-    let fifo_w = fifo.clone();
-    thread::spawn(move || {
-        let _ = std::fs::write(&fifo_w, "function on_init() end\n");
-    });
+    // Deliver script and close FIFO write end cleanly.
+    let _ = fifo_write_end.write_all(b"function on_init() end\n");
+    drop(fifo_write_end);
 
     let status = child.wait().unwrap();
     out_th.join().unwrap();
