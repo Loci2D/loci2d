@@ -1709,6 +1709,8 @@ fn test_r02_sigint_before_init_ack_via_blocked_fifo_script_exits_zero() {
         .unwrap();
     assert!(kill_status.success());
 
+    // Give the SIGINT handler time to execute and cancel the room BEFORE unblocking the FIFO.
+    thread::sleep(Duration::from_millis(60));
     let fifo_writer = fifo.clone();
     let writer_thread = thread::spawn(move || {
         let _ = std::fs::OpenOptions::new()
