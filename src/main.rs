@@ -2,7 +2,10 @@ use loci2d::config::{DEFAULT_REPLAYS_DIR, ServerConfig};
 use loci2d::logging::{self, LogLevel};
 use loci2d::network::server::run_server;
 use loci2d::replay::player::{ReplayError, ReplayPlayer, ReplayScriptSelection};
-use loci2d::room::console::{ConsolePipeline, DEFAULT_ADMIN_QUEUE_CAPACITY};
+use loci2d::room::console::{
+    ConsolePipeline, DEFAULT_ADMIN_QUEUE_CAPACITY, validate_access_token_value,
+    validate_invite_delivery_policy,
+};
 use loci2d::room::manager::{RoomCreateSpec, RoomError, RoomManager, RoomManagerConfig};
 use loci2d::world::instance::Instance;
 use loci2d::{log_error, log_info};
@@ -50,8 +53,8 @@ fn print_help() {
     println!("  --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)");
     println!("  --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)");
     println!("  --embedded-only              Use only the script embedded in the --replay file (ignores SCRIPT_PATH/SCRIPTS_DIR)");
-    println!("  --access-token <CODE>        Require a room invite/access token on JoinIntent");
-    println!("  --generate-access-token      Generate and print a random room access token on startup");
+    println!("  --access-token <CODE>        Require a pre-provisioned room access token (prefer env/prompt over shell history)");
+    println!("  --generate-access-token      Generate and display a random invite once on a private interactive TTY (refused on redirected stdout)");
     println!("  --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)");
     println!("  --verbose, -v                Shortcut for --log-level debug");
     println!("  --quiet, -q                  Shortcut for --log-level warn");
@@ -471,7 +474,14 @@ fn main() {
                 i += 1;
             }
             "--access-token" => {
-                access_token_opt = Some(next_arg(&args, i, "--access-token").to_string());
+                let raw = args.get(i + 1).map(String::as_str);
+                match validate_access_token_value(raw) {
+                    Ok(val) => access_token_opt = Some(val),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    }
+                }
                 i += 2;
             }
             "--generate-access-token" => {
@@ -505,8 +515,16 @@ fn main() {
                 print_help();
                 return;
             }
+            arg if arg.starts_with("--access-token=") => {
+                eprintln!(
+                    "Error: Unsupported syntax for --access-token: use '--access-token <CODE>'"
+                );
+                process::exit(1);
+            }
             _ => {
-                eprintln!("Unknown argument: '{}'. Use --help for usage.", args[i]);
+                eprintln!(
+                    "Unknown argument at position {i}. Use --help for usage."
+                );
                 process::exit(1);
             }
         }
@@ -827,6 +845,18 @@ fn main() {
         process::exit(1);
     }
 
+    // R-03 Option B: Validate private TTY invite delivery policy BEFORE socket bind,
+    // capture directory creation, or worker spawn.
+    if let Err(e) = validate_invite_delivery_policy(
+        cfg.playtest_mode,
+        generate_access_token,
+        std::io::stdout().is_terminal(),
+    ) {
+        eprintln!("Error: {e}");
+        logging::flush();
+        process::exit(1);
+    }
+
     let replays_dir = if no_record_flag {
         None
     } else if cfg.multi_room || cfg.playtest_mode {
@@ -954,8 +984,9 @@ fn main() {
         );
         None
     } else {
-        let initial_token_str = resolved_access_token.as_ref().map(|(t, _)| t.clone());
-        let was_generated = resolved_access_token.as_ref().is_some_and(|(_, g)| *g);
+        let initial_token_str = resolved_access_token
+            .as_ref()
+            .and_then(|(t, g)| (!*g).then(|| t.clone()));
         let spec = RoomCreateSpec {
             explicit_room_id: Some(1),
             map_name: map_name.clone(),
@@ -964,7 +995,7 @@ fn main() {
             seed,
             max_players: Some(cfg.max_players_per_room),
             access_token: initial_token_str,
-            generate_access_token: false,
+            generate_access_token,
             record_path: record_file.map(PathBuf::from),
             no_record: no_record_flag || (cfg.multi_room && no_record_flag),
             csv_path: record_csv_file.map(PathBuf::from),
@@ -984,19 +1015,22 @@ fn main() {
                 if let Some(ref p) = created.csv_path {
                     log_info!("CSV", "Live CSV telemetry enabled -> '{}'", p);
                 }
-                if let Some((ref token, _)) = resolved_access_token {
-                    if was_generated {
-                        println!(
-                            "[Auth] Generated room 1 access token (operator console only, not written to log files): {}",
-                            token
-                        );
-                        log_info!(
-                            "Auth",
-                            "Room 1 protected by generated server-side access token"
-                        );
-                    } else {
-                        log_info!("Auth", "Room 1 protected by server-side access token");
-                    }
+                if let Some(ref token) = created.generated_invite_token {
+                    println!(
+                        "[Auth] Generated room {} access token (private TTY only, never logged): {}",
+                        created.room_id, token
+                    );
+                    log_info!(
+                        "Auth",
+                        "Room {} protected by generated server-side access token",
+                        created.room_id
+                    );
+                } else if created.has_access_token {
+                    log_info!(
+                        "Auth",
+                        "Room {} protected by server-side access token",
+                        created.room_id
+                    );
                 }
                 Some((created.room_id, created.match_seq))
             }

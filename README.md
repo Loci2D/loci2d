@@ -310,7 +310,9 @@ OPTIONS:
   --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)
   --verbose, -v                Shortcut for --log-level debug
   --quiet, -q                  Shortcut for --log-level warn
-  --log-file <PATH>            Write structured logs and RoomOutcome audits (always persisted regardless of log level; write/flush error exits 1)
+  --access-token <CODE>        Require a pre-provisioned room access token (prefer private console over shell history)
+  --generate-access-token      Generate and print a random invite once on a private interactive TTY (refused on piped/redirected stdout; scripts must adapt or use --access-token outside --playtest)
+  --log-file <PATH>            Write structured logs and RoomOutcome audits (always persisted regardless of log level; write/flush error exits 1; may coexist with a private TTY)
   --help, -h                   Show this help message
 ```
 

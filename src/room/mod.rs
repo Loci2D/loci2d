@@ -12,7 +12,7 @@ pub use capture::{
 };
 pub use console::{
     AdminCommandQueue, ConsoleAction, ConsolePipeline, DEFAULT_ADMIN_QUEUE_CAPACITY,
-    execute_console_line,
+    execute_console_line, validate_access_token_value, validate_invite_delivery_policy,
 };
 pub use manager::{
     ActiveRoomSummary, AuditSink, CreatedRoom, MAX_FINISHED_HISTORY, RoomCreateSpec, RoomError,

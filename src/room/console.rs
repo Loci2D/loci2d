@@ -269,11 +269,61 @@ fn write_room_outcome_summary(out: &mut dyn Write, outcome: &RoomOutcome) {
     }
 }
 
+/// Centralized private TTY invite delivery policy shared by initial startup and console (R-03 Option B).
+///
+/// - In `--playtest` mode (including `PLAYTEST_MODE=1`), ANY room creation requires a private
+///   interactive TTY on `stdout`, even when an explicit `--access-token` is provided.
+/// - Outside `--playtest`, emitting a server-generated invite requires a private interactive TTY
+///   on `stdout` (preventing leaks into pipes or redirected log files).
+pub fn validate_invite_delivery_policy(
+    playtest: bool,
+    will_emit_generated_invite: bool,
+    stdout_is_tty: bool,
+) -> Result<(), String> {
+    if playtest && !stdout_is_tty {
+        return Err(
+            "Refusing room creation in --playtest mode: stdout is not a private interactive TTY (invite emission disabled)."
+                .to_string(),
+        );
+    }
+    if will_emit_generated_invite && !stdout_is_tty {
+        return Err(
+            "Refusing to emit a generated invite token: stdout is not a private interactive TTY. Use a private terminal or pre-provision --access-token outside --playtest."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates a `--access-token` value without ever echoing the secret or raw value.
+pub fn validate_access_token_value(raw: Option<&str>) -> Result<String, String> {
+    let Some(val) = raw else {
+        return Err("--access-token requires a non-empty value".to_string());
+    };
+    if val.starts_with('-') {
+        return Err(
+            "--access-token requires a value, not another flag (use '--access-token <CODE>')"
+                .to_string(),
+        );
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err("--access-token cannot be empty or whitespace-only".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn parse_create_room_args(tokens: &[&str]) -> Result<RoomCreateSpec, String> {
     let mut spec = RoomCreateSpec::default();
     let mut i = 0;
     while i < tokens.len() {
-        match tokens[i] {
+        let tok = tokens[i];
+        if tok.starts_with("--access-token=") {
+            return Err(
+                "Unsupported syntax for --access-token: use '--access-token <CODE>'".to_string(),
+            );
+        }
+        match tok {
             "--map" => {
                 i += 1;
                 let Some(&val) = tokens.get(i) else {
@@ -325,10 +375,8 @@ fn parse_create_room_args(tokens: &[&str]) -> Result<RoomCreateSpec, String> {
             }
             "--access-token" => {
                 i += 1;
-                let Some(&val) = tokens.get(i) else {
-                    return Err("--access-token requires a non-empty value".to_string());
-                };
-                spec.access_token = Some(val.to_string());
+                let parsed = validate_access_token_value(tokens.get(i).copied())?;
+                spec.access_token = Some(parsed);
             }
             "--generate-access-token" => {
                 spec.generate_access_token = true;
@@ -346,8 +394,8 @@ fn parse_create_room_args(tokens: &[&str]) -> Result<RoomCreateSpec, String> {
             "--default" => {
                 spec.set_default = true;
             }
-            other => {
-                return Err(format!("Unknown create-room option: '{other}'"));
+            _ => {
+                return Err("Unknown create-room option (type 'help' for usage)".to_string());
             }
         }
         i += 1;
@@ -400,13 +448,6 @@ pub fn execute_console_line(
             let _ = writeln!(out, "  stop | quit | exit | q");
         }
         "create-room" => {
-            if manager.config().playtest && !stdout_is_tty {
-                let _ = writeln!(
-                    out,
-                    "[Error] Refusing create-room in --playtest mode: stdout is not a private interactive TTY (invite emission disabled)."
-                );
-                return ConsoleAction::Continue;
-            }
             let spec = match parse_create_room_args(args) {
                 Ok(s) => s,
                 Err(e) => {
@@ -414,6 +455,16 @@ pub fn execute_console_line(
                     return ConsoleAction::Continue;
                 }
             };
+            let will_emit_generated =
+                spec.generate_access_token || (manager.config().playtest && spec.access_token.is_none());
+            if let Err(e) = validate_invite_delivery_policy(
+                manager.config().playtest,
+                will_emit_generated,
+                stdout_is_tty,
+            ) {
+                let _ = writeln!(out, "[Error] {e}");
+                return ConsoleAction::Continue;
+            }
             match manager.create_room(spec) {
                 Ok(created) => {
                     let auth_label = if created.has_access_token { "token" } else { "open" };
@@ -506,7 +557,7 @@ pub fn execute_console_line(
                 Some(raw) => match raw.parse::<u64>() {
                     Ok(id) => Some(id),
                     Err(_) => {
-                        let _ = writeln!(out, "[Error] Invalid room ID: '{raw}'");
+                        let _ = writeln!(out, "[Error] Invalid room ID (expected unsigned integer)");
                         return ConsoleAction::Continue;
                     }
                 },
@@ -564,7 +615,7 @@ pub fn execute_console_line(
                 return ConsoleAction::Continue;
             };
             let Ok(room_id) = raw.parse::<u64>() else {
-                let _ = writeln!(out, "[Error] Invalid room ID: '{raw}'");
+                let _ = writeln!(out, "[Error] Invalid room ID (expected unsigned integer)");
                 return ConsoleAction::Continue;
             };
             match manager.destroy_room(room_id) {
@@ -585,7 +636,7 @@ pub fn execute_console_line(
                 return ConsoleAction::Continue;
             }
             let Ok(room_id) = raw.parse::<u64>() else {
-                let _ = writeln!(out, "[Error] Invalid room ID: '{raw}'");
+                let _ = writeln!(out, "[Error] Invalid room ID (expected unsigned integer)");
                 return ConsoleAction::Continue;
             };
             match manager.set_default_room(room_id) {
@@ -598,7 +649,7 @@ pub fn execute_console_line(
             }
         }
         _ => {
-            let _ = writeln!(out, "[Error] Unknown command '{cmd}'. Type 'help' for usage.");
+            let _ = writeln!(out, "[Error] Unknown command. Type 'help' for usage.");
         }
     }
 
@@ -660,6 +711,115 @@ mod tests {
         assert_eq!(action, ConsoleAction::Shutdown);
 
         mgr.shutdown_all();
+    }
+
+    #[test]
+    fn test_r03_invite_delivery_matrix_and_parser_sanitization() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Policy helper truth table.
+        assert!(validate_invite_delivery_policy(false, false, false).is_ok());
+        assert!(validate_invite_delivery_policy(false, true, true).is_ok());
+        assert!(validate_invite_delivery_policy(false, true, false).is_err());
+        assert!(validate_invite_delivery_policy(true, false, true).is_ok());
+        assert!(validate_invite_delivery_policy(true, false, false).is_err());
+        assert!(validate_invite_delivery_policy(true, true, false).is_err());
+        assert!(validate_invite_delivery_policy(true, true, true).is_ok());
+
+        // Non-playtest multi-room manager: open/explicit allowed non-TTY; generated refused non-TTY.
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mgr = RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                playtest: false,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        execute_console_line(&mgr, "create-room --map open_ntty", false, &mut out);
+        assert!(String::from_utf8(out).unwrap().contains("Created room_id=1"));
+
+        let mut out = Vec::new();
+        execute_console_line(
+            &mgr,
+            "create-room --map exp_ntty --access-token SYN_EXPLICIT_42",
+            false,
+            &mut out,
+        );
+        let exp_txt = String::from_utf8(out).unwrap();
+        assert!(exp_txt.contains("Created room_id=2"));
+        assert!(!exp_txt.contains("SYN_EXPLICIT_42"));
+
+        let mut out = Vec::new();
+        execute_console_line(
+            &mgr,
+            "create-room --map gen_ntty --generate-access-token",
+            false,
+            &mut out,
+        );
+        let gen_refused = String::from_utf8(out).unwrap();
+        assert!(gen_refused.contains("Refusing to emit a generated invite token"));
+        assert_eq!(mgr.list_rooms().len(), 2);
+
+        let mut out = Vec::new();
+        execute_console_line(
+            &mgr,
+            "create-room --map gen_tty --generate-access-token",
+            true,
+            &mut out,
+        );
+        let gen_ok = String::from_utf8(out).unwrap();
+        assert!(gen_ok.contains("Created room_id=3"));
+        assert_eq!(gen_ok.matches("invite (private TTY only, never logged):").count(), 1);
+
+        // Sanitized parser errors must NEVER echo synthetic secrets.
+        for bad_cmd in [
+            "create-room --access-token=SYN_LEAK_EQ",
+            "create-room --access-token",
+            "create-room --access-token --map foo",
+            "create-room --unknown-SYN_LEAK_FLAG",
+            "unknown-SYN_LEAK_CMD",
+            "metrics SYN_LEAK_ID",
+            "destroy-room SYN_LEAK_ID",
+            "default-room SYN_LEAK_ID",
+        ] {
+            let mut buf = Vec::new();
+            execute_console_line(&mgr, bad_cmd, true, &mut buf);
+            let txt = String::from_utf8(buf).unwrap();
+            assert!(!txt.contains("SYN_LEAK_"), "secret leaked for '{bad_cmd}': {txt}");
+            assert!(txt.contains("[Error]"));
+        }
+
+        mgr.shutdown_all();
+
+        // Playtest manager: refuses explicit token too when stdout is non-TTY.
+        let sock_p = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mgr_p = RoomManager::start(
+            sock_p,
+            RoomManagerConfig {
+                multi_room: true,
+                playtest: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        execute_console_line(
+            &mgr_p,
+            "create-room --map pt --access-token SYN_PT_EXP",
+            false,
+            &mut buf,
+        );
+        let pt_txt = String::from_utf8(buf).unwrap();
+        assert!(pt_txt.contains("Refusing room creation in --playtest mode"));
+        assert!(!pt_txt.contains("SYN_PT_EXP"));
+        assert!(mgr_p.list_rooms().is_empty());
+        mgr_p.shutdown_all();
     }
 
     #[test]

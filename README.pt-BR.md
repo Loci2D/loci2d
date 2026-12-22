@@ -310,7 +310,9 @@ OPÇÕES:
   --log-level <NÍVEL>          Define verbosidade: off, error, warn, info, debug, trace (ou env LOCI_LOG)
   --verbose, -v                Atalho para --log-level debug
   --quiet, -q                  Atalho para --log-level warn
-  --log-file <CAMINHO>         Grava logs estruturados e auditorias RoomOutcome (sempre persistidas independente do nível; erro de escrita/flush retorna saída 1)
+  --access-token <CODIGO>      Exige um token de acesso pré-provisionado (evite segredos em argumentos, histórico do shell ou gravação de sessão)
+  --generate-access-token      Gera e exibe um convite aleatório uma vez em TTY interativo privado (recusado com stdout redirecionado; scripts precisam adaptação ou --access-token fora do --playtest)
+  --log-file <CAMINHO>         Grava logs estruturados e auditorias RoomOutcome (sempre persistidas independente do nível; erro de escrita/flush retorna saída 1; pode coexistir com TTY privado)
   --help, -h                   Exibe esta mensagem de ajuda
 ```
 

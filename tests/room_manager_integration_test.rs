@@ -2531,3 +2531,96 @@ fn test_r08_cli_more_than_64_matches_recovered_from_log_file_at_off() {
         "every single one of 66 published matches must appear once in --log-file even after >64 eviction"
     );
 }
+
+// ============================================================================
+// R-03 — Private TTY invite policy & CLI parser sanitization subprocess tests
+// ============================================================================
+#[test]
+fn test_r03_cli_refuses_generated_invite_on_pipe_and_sanitizes_errors() {
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+
+    // 1. Initial room with --generate-access-token and piped stdout -> exit 1 before binding.
+    let gen_out = Command::new(bin)
+        .args(["--generate-access-token"])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .output()
+        .unwrap();
+    assert_eq!(gen_out.status.code(), Some(1));
+    let gen_err = String::from_utf8_lossy(&gen_out.stderr);
+    assert!(gen_err.contains("private interactive TTY"));
+
+    // 2. Unsupported --access-token=SECRET syntax, flag-as-value, unknown arg must NEVER echo secrets.
+    for args in [
+        vec!["--access-token=SYN_CLI_SECRET_EQ"],
+        vec!["--access-token", "--map", "x"],
+        vec!["--SYN_CLI_UNKNOWN_SECRET"],
+    ] {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("SYN_CLI_"),
+            "CLI leaked secret for {:?}: {combined}",
+            args
+        );
+    }
+
+    // 3. Multi-room non-playtest with piped stdout: refuses create-room --generate-access-token,
+    //    allows open/explicit token without printing explicit secret.
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("r03.log");
+    let mut child = Command::new(bin)
+        .args([
+            "--multi-room",
+            "--no-record",
+            "--no-default-room",
+            "--log-file",
+            log_path.to_str().unwrap(),
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("LOCI_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+    let sb = Arc::clone(&stdout_buf);
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("Room 1:") {
+                let _ = done_tx.send(());
+            }
+            let mut g = sb.lock().unwrap();
+            g.push_str(&line);
+            g.push('\n');
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "create-room --map g --generate-access-token --no-record").unwrap();
+        writeln!(stdin, "create-room --map e --access-token SYN_PIPE_EXPLICIT --no-record").unwrap();
+        writeln!(stdin, "rooms --history").unwrap();
+        writeln!(stdin, "metrics").unwrap();
+        stdin.flush().unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writeln!(stdin, "stop").unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = stdout_buf.lock().unwrap().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let log_txt = std::fs::read_to_string(&log_path).unwrap();
+    assert!(stdout.contains("Refusing to emit a generated invite token"));
+    assert!(stdout.contains("Created room_id=1"));
+    assert!(!stdout.contains("SYN_PIPE_EXPLICIT"));
+    assert!(!stderr.contains("SYN_PIPE_EXPLICIT"));
+    assert!(!log_txt.contains("SYN_PIPE_EXPLICIT"));
+}
