@@ -2089,3 +2089,138 @@ fn test_r06_transferred_alias_preserved_and_fatal_withdraws_before_io() {
 
     mgr.shutdown_all();
 }
+
+// ============================================================================
+// R-09 — Centralized CaptureStatus consistency across rooms, metrics, history
+// ============================================================================
+#[test]
+fn test_r09_capture_status_consistent_across_console_and_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. No capture enabled -> capture=disabled everywhere.
+    let r_none = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            no_record: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 2. --no-record + explicit healthy CSV -> capture=ok everywhere, no replay path.
+    let r_csv_ok = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            no_record: true,
+            csv_path: Some(dir.path().join("only_ok.csv")),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 3. --no-record + explicit failing CSV -> capture=FAILED immediately even if flush succeeds.
+    let failed_flag = Arc::new(AtomicBool::new(false));
+    let ff = Arc::clone(&failed_flag);
+    let r_csv_fail = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(3),
+            no_record: true,
+            tick_rate: Some(60),
+            csv_path: Some(dir.path().join("only_fail.csv")),
+            test_hooks: Some(RoomTestHooks {
+                csv_fault_hook_factory: Some(Arc::new(move || CsvFaultHook {
+                    fail_on_write: Some(Arc::new({
+                        let ff = Arc::clone(&ff);
+                        move |_| {
+                            ff.store(true, Ordering::Release);
+                            Err(io::Error::other("csv write boom"))
+                        }
+                    })),
+                    fail_on_flush: None,
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !failed_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(failed_flag.load(Ordering::Acquire));
+
+    let mut rooms_out = Vec::new();
+    execute_console_line(&mgr, "rooms", true, &mut rooms_out);
+    let rooms_txt = String::from_utf8(rooms_out).unwrap();
+    let mut metrics_out = Vec::new();
+    execute_console_line(&mgr, "metrics", true, &mut metrics_out);
+    let metrics_txt = String::from_utf8(metrics_out).unwrap();
+
+    for (id, expected) in [
+        (r_none.room_id, "capture=disabled"),
+        (r_csv_ok.room_id, "capture=ok"),
+        (r_csv_fail.room_id, "capture=FAILED"),
+    ] {
+        let r_line = rooms_txt
+            .lines()
+            .find(|l| l.starts_with(&format!("id={id} ")))
+            .expect("room line present");
+        let m_line = metrics_txt
+            .lines()
+            .find(|l| l.starts_with(&format!("Room {id}: ")))
+            .expect("metrics line present");
+        assert!(r_line.contains(expected), "rooms mismatch: {r_line}");
+        assert!(m_line.contains(expected), "metrics mismatch: {m_line}");
+    }
+
+    let o_none = mgr.destroy_room(r_none.room_id).unwrap();
+    let o_csv_ok = mgr.destroy_room(r_csv_ok.room_id).unwrap();
+    let o_csv_fail = mgr.destroy_room(r_csv_fail.room_id).unwrap();
+    assert!(o_none.format_log_line().contains("capture=disabled"));
+    assert!(o_csv_ok.format_log_line().contains("capture=ok"));
+    assert!(o_csv_ok.capture.replay.path.is_none());
+    assert!(o_csv_fail.format_log_line().contains("capture=FAILED"));
+    assert_eq!(o_csv_fail.capture.csv.final_write, FinalWriteStatus::Succeeded);
+
+    let mut hist_out = Vec::new();
+    execute_console_line(&mgr, "rooms --history", true, &mut hist_out);
+    let hist_txt = String::from_utf8(hist_out).unwrap();
+    assert!(hist_txt.contains("room_id=1"));
+    assert!(hist_txt.contains("capture=disabled"));
+    assert!(hist_txt.contains("capture=ok"));
+    assert!(hist_txt.contains("capture=FAILED"));
+
+    // 4. Panic with enabled capture and no prior failure -> capture=unavailable.
+    let r_panic = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(4),
+            record_path: Some(dir.path().join("panic_unavail.loci")),
+            test_hooks: Some(RoomTestHooks {
+                panic_after_publish: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while mgr.room_summary(r_panic.room_id).is_some() && Instant::now() < deadline2 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let panic_out = mgr
+        .finished_history()
+        .into_iter()
+        .find(|o| o.room_id == r_panic.room_id)
+        .expect("panic outcome present");
+    assert!(panic_out.has_error);
+    assert!(panic_out.format_log_line().contains("capture=unavailable"));
+
+    mgr.shutdown_all();
+}

@@ -20,7 +20,7 @@ pub use manager::{
 };
 pub use metrics::{RoomLifecycleState, RoomMetrics, RoomMetricsSnapshot};
 pub use outcome::{
-    CaptureErrorDetail, CaptureStage, CaptureSummary, FatalStage, FinalWriteStatus,
+    CaptureErrorDetail, CaptureStage, CaptureStatus, CaptureSummary, FatalStage, FinalWriteStatus,
     GameLoopOutcome, RoomCompletion, RoomOutcome, SinkCaptureSummary, TerminationReason,
     log_room_outcome, sanitize_error_cause,
 };

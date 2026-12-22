@@ -434,6 +434,9 @@ pub fn execute_console_line(
                     if let Some(ref p) = created.telemetry_path {
                         let _ = writeln!(out, "[Room] Telemetry reserved: {p}");
                     }
+                    if let Some(ref p) = created.csv_path {
+                        let _ = writeln!(out, "[Room] CSV reserved: {p}");
+                    }
                     // Private TTY invite delivery ONLY — never logged!
                     if let Some(ref tok) = created.generated_invite_token {
                         let _ = writeln!(
@@ -455,13 +458,7 @@ pub fn execute_console_line(
                 let _ = writeln!(out, "(no active rooms)");
             } else {
                 for r in rooms {
-                    let capture_label = if !r.recording_enabled {
-                        "disabled"
-                    } else if r.metrics.capture_failed {
-                        "FAILED"
-                    } else {
-                        "ok"
-                    };
+                    let capture_label = r.capture_status().as_str();
                     let _ = writeln!(
                         out,
                         "id={} seq={} default={} map={} rate={} players={}/{} (grace={}) state={} tick={} auth={} capture={} replay={}",
@@ -524,6 +521,7 @@ pub fn execute_console_line(
                 matched += 1;
                 let m = r.metrics;
                 let nd = r.network_diagnostics;
+                let capture_label = r.capture_status().as_str();
                 let _ = writeln!(
                     out,
                     "Room {}: seq={} state={} tick={} dur_us(last/avg/max)={}/{}/{} interval_max_us={} overruns={} q_drop={} ingress_wait_us(count/avg/max)={}/{}/{} pongs(queued/sent/failed/abandoned)={}/{}/{}/{} rtt_rep_us(count/min/avg/max)={}/{}/{}/{} move(rx/stale/dup)={}/{}/{} capture={}",
@@ -551,7 +549,7 @@ pub fn execute_console_line(
                     nd.movement_intents_received,
                     nd.stale_movement_dropped,
                     nd.duplicate_movement_dropped,
-                    if m.capture_failed { "FAILED" } else { "ok" }
+                    capture_label
                 );
             }
             if let Some(id) = filter_id

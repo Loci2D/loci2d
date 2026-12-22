@@ -234,10 +234,30 @@ pub struct ActiveRoomSummary {
     pub tick_rate: u32,
     pub max_players: usize,
     pub has_access_token: bool,
+    pub capture_configured: bool,
     pub recording_enabled: bool,
+    pub telemetry_enabled: bool,
+    pub csv_enabled: bool,
     pub replay_path: Option<String>,
+    pub telemetry_path: Option<String>,
+    pub csv_path: Option<String>,
     pub metrics: RoomMetricsSnapshot,
     pub network_diagnostics: NetworkDiagnosticsSnapshot,
+}
+
+impl ActiveRoomSummary {
+    pub fn any_capture_enabled(&self) -> bool {
+        self.recording_enabled || self.telemetry_enabled || self.csv_enabled
+    }
+
+    pub fn capture_status(&self) -> crate::room::outcome::CaptureStatus {
+        crate::room::outcome::CaptureStatus::from_active(
+            self.metrics.lifecycle_state,
+            self.capture_configured,
+            self.any_capture_enabled(),
+            self.metrics.capture_failed,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -276,6 +296,7 @@ struct RoomEntry {
     tick_rate: u32,
     max_players: usize,
     has_access_token: bool,
+    capture_configured: bool,
     recording_enabled: bool,
     replay_path: Option<String>,
     telemetry_path: Option<String>,
@@ -416,6 +437,8 @@ impl SharedManager {
                     }
                     _ => {
                         // Worker panicked after publication without delivering a valid completion.
+                        let known_capture_failed =
+                            entry.metrics.capture_failed.load(Ordering::Acquire);
                         let mut capture = CaptureSummary {
                             replay: entry
                                 .replay_path
@@ -430,6 +453,7 @@ impl SharedManager {
                                 .as_ref()
                                 .map_or_else(SinkCaptureSummary::disabled, SinkCaptureSummary::enabled),
                             last_persisted_checkpoint_tick: None,
+                            known_failure_without_detail: known_capture_failed,
                         };
                         if capture.replay.enabled {
                             capture.replay.final_write = FinalWriteStatus::Unavailable;
@@ -815,6 +839,7 @@ impl RoomManager {
                     tick_rate,
                     max_players,
                     has_access_token: access_token.is_some(),
+                    capture_configured: false,
                     recording_enabled: false,
                     replay_path: None,
                     telemetry_path: None,
@@ -1209,6 +1234,7 @@ impl RoomManager {
                 && entry.state == RoomLifecycleState::Starting
             {
                 entry.published = true;
+                entry.capture_configured = true;
                 entry.recording_enabled = replay_path.is_some();
                 entry.replay_path = replay_path.clone();
                 entry.telemetry_path = telemetry_path.clone();
@@ -1355,8 +1381,13 @@ impl RoomManager {
                 tick_rate: e.tick_rate,
                 max_players: e.max_players,
                 has_access_token: e.has_access_token,
+                capture_configured: e.capture_configured,
                 recording_enabled: e.recording_enabled,
+                telemetry_enabled: e.telemetry_path.is_some(),
+                csv_enabled: e.csv_path.is_some(),
                 replay_path: e.replay_path.clone(),
+                telemetry_path: e.telemetry_path.clone(),
+                csv_path: e.csv_path.clone(),
                 metrics: e.metrics.snapshot(),
                 network_diagnostics: e.network_diagnostics.snapshot(),
             })

@@ -171,6 +171,57 @@ impl SinkCaptureSummary {
     }
 }
 
+/// Centralized aggregate capture health status (R-09 Option B).
+///
+/// Exact precedence:
+/// 1. `Failed` (`capture=FAILED`) — any known failure in any sink (even if later recovered).
+/// 2. `Unavailable` (`capture=unavailable`) — destination config or required final status unknown.
+/// 3. `Disabled` (`capture=disabled`) — config known and no sink enabled.
+/// 4. `Ok` (`capture=ok`) — at least one sink enabled, zero known failures, required info known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureStatus {
+    Failed,
+    Unavailable,
+    Disabled,
+    Ok,
+}
+
+impl CaptureStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureStatus::Failed => "FAILED",
+            CaptureStatus::Unavailable => "unavailable",
+            CaptureStatus::Disabled => "disabled",
+            CaptureStatus::Ok => "ok",
+        }
+    }
+
+    pub fn from_active(
+        lifecycle_state: crate::room::metrics::RoomLifecycleState,
+        capture_configured: bool,
+        any_sink_enabled: bool,
+        capture_failed: bool,
+    ) -> Self {
+        if capture_failed {
+            CaptureStatus::Failed
+        } else if !capture_configured
+            || lifecycle_state == crate::room::metrics::RoomLifecycleState::Starting
+        {
+            CaptureStatus::Unavailable
+        } else if !any_sink_enabled {
+            CaptureStatus::Disabled
+        } else {
+            CaptureStatus::Ok
+        }
+    }
+}
+
+impl fmt::Display for CaptureStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Combined capture status across replay, session telemetry JSONL, and CSV sinks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureSummary {
@@ -178,6 +229,8 @@ pub struct CaptureSummary {
     pub session_telemetry: SinkCaptureSummary,
     pub csv: SinkCaptureSummary,
     pub last_persisted_checkpoint_tick: Option<u64>,
+    #[serde(default)]
+    pub known_failure_without_detail: bool,
 }
 
 impl Default for CaptureSummary {
@@ -187,15 +240,41 @@ impl Default for CaptureSummary {
             session_telemetry: SinkCaptureSummary::disabled(),
             csv: SinkCaptureSummary::disabled(),
             last_persisted_checkpoint_tick: None,
+            known_failure_without_detail: false,
         }
     }
 }
 
 impl CaptureSummary {
     pub fn has_any_failure(&self) -> bool {
-        self.replay.has_any_failure()
+        self.known_failure_without_detail
+            || self.replay.has_any_failure()
             || self.session_telemetry.has_any_failure()
             || self.csv.has_any_failure()
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.replay.enabled || self.session_telemetry.enabled || self.csv.enabled
+    }
+
+    pub fn has_unavailable_enabled_sink(&self) -> bool {
+        (self.replay.enabled && self.replay.final_write == FinalWriteStatus::Unavailable)
+            || (self.session_telemetry.enabled
+                && self.session_telemetry.final_write == FinalWriteStatus::Unavailable)
+            || (self.csv.enabled && self.csv.final_write == FinalWriteStatus::Unavailable)
+    }
+
+    /// Derives the finalized aggregate [`CaptureStatus`] using the R-09 precedence order.
+    pub fn aggregate_status(&self) -> CaptureStatus {
+        if self.has_any_failure() {
+            CaptureStatus::Failed
+        } else if self.has_unavailable_enabled_sink() {
+            CaptureStatus::Unavailable
+        } else if !self.any_enabled() {
+            CaptureStatus::Disabled
+        } else {
+            CaptureStatus::Ok
+        }
     }
 }
 
@@ -253,6 +332,10 @@ pub struct RoomOutcome {
 }
 
 impl RoomOutcome {
+    pub fn capture_status(&self) -> CaptureStatus {
+        self.capture.aggregate_status()
+    }
+
     pub fn format_log_line(&self) -> String {
         let ticks_executed = self
             .ticks_executed
@@ -267,11 +350,7 @@ impl RoomOutcome {
             .capture
             .last_persisted_checkpoint_tick
             .map_or_else(|| "none".to_string(), |v| v.to_string());
-        let capture_label = if self.capture.has_any_failure() {
-            "FAILED"
-        } else {
-            "ok"
-        };
+        let capture_label = self.capture_status().as_str();
 
         let mut parts = vec![
             format!("server_run_id={}", self.server_run_id),
@@ -385,4 +464,85 @@ pub(crate) fn now_utc_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::room::metrics::RoomLifecycleState;
+
+    #[test]
+    fn test_r09_capture_status_precedence_active_and_final() {
+        // Active precedence: FAILED > unavailable > disabled > ok.
+        assert_eq!(
+            CaptureStatus::from_active(RoomLifecycleState::Starting, false, false, false),
+            CaptureStatus::Unavailable
+        );
+        assert_eq!(
+            CaptureStatus::from_active(RoomLifecycleState::Starting, false, false, true),
+            CaptureStatus::Failed
+        );
+        assert_eq!(
+            CaptureStatus::from_active(RoomLifecycleState::Running, true, false, false),
+            CaptureStatus::Disabled
+        );
+        assert_eq!(
+            CaptureStatus::from_active(RoomLifecycleState::Running, true, true, false),
+            CaptureStatus::Ok
+        );
+        assert_eq!(
+            CaptureStatus::from_active(RoomLifecycleState::Stopping, true, true, false),
+            CaptureStatus::Ok
+        );
+        assert_eq!(
+            CaptureStatus::from_active(RoomLifecycleState::Running, true, true, true),
+            CaptureStatus::Failed
+        );
+
+        // Final precedence across all three sinks + panic unknown flag.
+        let disabled = CaptureSummary::default();
+        assert_eq!(disabled.aggregate_status(), CaptureStatus::Disabled);
+
+        let mut csv_ok = CaptureSummary::default();
+        csv_ok.csv = SinkCaptureSummary::enabled("only.csv");
+        csv_ok.csv.final_write = FinalWriteStatus::Succeeded;
+        assert_eq!(csv_ok.aggregate_status(), CaptureStatus::Ok);
+
+        let mut csv_failed = csv_ok.clone();
+        csv_failed
+            .csv
+            .record_failure(CaptureStage::IncrementalWrite, Some(1), "csv err");
+        assert_eq!(csv_failed.aggregate_status(), CaptureStatus::Failed);
+
+        let mut panic_unavailable = CaptureSummary::default();
+        panic_unavailable.replay = SinkCaptureSummary::enabled("r.loci");
+        assert_eq!(panic_unavailable.aggregate_status(), CaptureStatus::Unavailable);
+
+        let mut panic_known_fail = panic_unavailable.clone();
+        panic_known_fail.known_failure_without_detail = true;
+        assert_eq!(panic_known_fail.aggregate_status(), CaptureStatus::Failed);
+
+        let mut replay_ok_tel_fail = CaptureSummary::default();
+        replay_ok_tel_fail.replay = SinkCaptureSummary::enabled("r.loci");
+        replay_ok_tel_fail.replay.final_write = FinalWriteStatus::Succeeded;
+        replay_ok_tel_fail.session_telemetry = SinkCaptureSummary::enabled("r.sessions.jsonl");
+        replay_ok_tel_fail.session_telemetry.final_write = FinalWriteStatus::Failed;
+        assert_eq!(replay_ok_tel_fail.aggregate_status(), CaptureStatus::Failed);
+
+        let out = RoomOutcome {
+            server_run_id: "run".into(),
+            match_seq: 1,
+            room_id: 1,
+            map_name: "m".into(),
+            started_at_utc_ms: 0,
+            finished_at_utc_ms: 0,
+            reason: TerminationReason::OperatorDestroy,
+            ticks_executed: Some(1),
+            final_tick: Some(0),
+            no_verifiable_ticks: Some(false),
+            capture: disabled,
+            has_error: false,
+        };
+        assert!(out.format_log_line().contains("capture=disabled"));
+    }
 }
