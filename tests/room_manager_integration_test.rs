@@ -6090,15 +6090,14 @@ fn compare_decoded_replays_canonical(
                 Some(client_intent::Intent::Ping(_)) => {
                     return Err(format!("[{ctx}] {side}: frame[{fi}].entry[{ei}] unexpected PingIntent in replay"));
                 }
-                Some(client_intent::Intent::Join(j)) => {
+                Some(client_intent::Intent::Join(j))
                     if !j.session_token.is_empty()
                         || !j.access_token.is_empty()
-                        || j.client_capabilities != 0
-                    {
-                        return Err(format!(
-                            "[{ctx}] {side}: frame[{fi}].entry[{ei}] unsanitized JoinIntent"
-                        ));
-                    }
+                        || j.client_capabilities != 0 =>
+                {
+                    return Err(format!(
+                        "[{ctx}] {side}: frame[{fi}].entry[{ei}] unsanitized JoinIntent"
+                    ));
                 }
                 _ => {}
             }
