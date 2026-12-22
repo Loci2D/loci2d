@@ -71,159 +71,172 @@ fn stop_movement_entry(entity_id: u64) -> ReplayIntentEntry {
     }
 }
 
-/// One-shot fixture generator for static binary samples committed under `tests/fixtures/`.
-/// Run with: `cargo test --test replay_schema_and_record_test -- --ignored generate_static_fixtures`
-#[test]
-#[ignore]
-fn generate_static_fixtures() {
-    let dir = fixture_dir();
-    std::fs::create_dir_all(&dir).unwrap();
+fn build_v2_no_events_fixture_bytes() -> Vec<u8> {
     let script_hash = Instance::hash_script_payload(FIXTURE_SCRIPT);
+    let mut sim = Instance::new(1, 30, 60, 42);
+    sim.load_script(FIXTURE_SCRIPT).unwrap();
 
-    // 1. Static synthetic v1 control produced by the v1 ReplayRecorder
-    {
-        let mut recorder = ReplayRecorder::new(
-            1,
-            30,
-            42,
-            "fixture_v1_arena".to_string(),
-            60,
-            script_hash.clone(),
-            FIXTURE_SCRIPT.to_string(),
-        );
-        assert_eq!(recorder.header().version, 1);
+    let t0 = vec![join_entry(1, "Alice"), move_entry(1, 2.0, 0.0)];
+    for e in &t0 {
+        sim.apply_replay_entry(e).unwrap();
+    }
+    sim.tick_without_timeouts(0).unwrap();
+    let cp0 = ReplayCheckpoint {
+        tick: 0,
+        state_sha256: compute_canonical_state_hash(&sim, 0).to_vec(),
+        active_entities: sim.entities.len() as u32,
+    };
+    sim.tick_without_timeouts(1).unwrap();
+    let cp1 = ReplayCheckpoint {
+        tick: 1,
+        state_sha256: compute_canonical_state_hash(&sim, 1).to_vec(),
+        active_entities: sim.entities.len() as u32,
+    };
 
-        let mut sim = Instance::new(1, 30, 60, 42);
-        sim.load_script(FIXTURE_SCRIPT).unwrap();
+    let file = ReplayFile {
+        header: Some(ReplayHeader {
+            magic: "LOCI_REPLAY".to_string(),
+            version: 2,
+            tick_rate: 30,
+            start_timestamp: 0,
+            instance_id: 1,
+            random_seed: 42,
+            map_name: "fixture_v2_no_events".to_string(),
+            script_hash,
+            script_payload: FIXTURE_SCRIPT.to_string(),
+        }),
+        frames: vec![ReplayTickFrame { tick: 0, entries: t0 }],
+        checkpoints: vec![cp0, cp1],
+    };
+    file.encode_to_vec()
+}
 
-        let t0 = vec![join_entry(1, "Alice"), move_entry(1, 2.0, 0.0)];
-        for e in &t0 {
-            sim.apply_replay_entry(e).unwrap();
+fn build_v2_stop_movement_fixture_bytes() -> Vec<u8> {
+    let script_hash = Instance::hash_script_payload(FIXTURE_SCRIPT);
+    let mut sim = Instance::new(1, 30, 60, 42);
+    sim.load_script(FIXTURE_SCRIPT).unwrap();
+
+    let t0 = vec![join_entry(1, "Alice"), move_entry(1, 2.0, 0.0)];
+    for e in &t0 {
+        sim.apply_replay_entry(e).unwrap();
+    }
+    sim.tick_without_timeouts(0).unwrap();
+    let cp0 = ReplayCheckpoint {
+        tick: 0,
+        state_sha256: compute_canonical_state_hash(&sim, 0).to_vec(),
+        active_entities: sim.entities.len() as u32,
+    };
+
+    // Manually apply the canonical StopMovement mutation for tick 1
+    let ent = sim.entities.get_mut(&1).unwrap();
+    ent.velocity = DeterministicVector2::ZERO;
+    if let Some(ref mut nav) = ent.navigation {
+        nav.clear();
+    }
+    sim.tick_without_timeouts(1).unwrap();
+    let cp1 = ReplayCheckpoint {
+        tick: 1,
+        state_sha256: compute_canonical_state_hash(&sim, 1).to_vec(),
+        active_entities: sim.entities.len() as u32,
+    };
+
+    sim.tick_without_timeouts(2).unwrap();
+    let cp2 = ReplayCheckpoint {
+        tick: 2,
+        state_sha256: compute_canonical_state_hash(&sim, 2).to_vec(),
+        active_entities: sim.entities.len() as u32,
+    };
+
+    let file = ReplayFile {
+        header: Some(ReplayHeader {
+            magic: "LOCI_REPLAY".to_string(),
+            version: 2,
+            tick_rate: 30,
+            start_timestamp: 0,
+            instance_id: 1,
+            random_seed: 42,
+            map_name: "fixture_v2_stop".to_string(),
+            script_hash,
+            script_payload: FIXTURE_SCRIPT.to_string(),
+        }),
+        frames: vec![
+            ReplayTickFrame { tick: 0, entries: t0 },
+            ReplayTickFrame {
+                tick: 1,
+                entries: vec![stop_movement_entry(1)],
+            },
+        ],
+        checkpoints: vec![cp0, cp1, cp2],
+    };
+    file.encode_to_vec()
+}
+
+fn export_v2_fixtures_if_requested(fixtures: &[(&str, Vec<u8>)]) {
+    let Ok(out_dir_raw) = std::env::var("LOCI_EXPORT_V2_FIXTURES_DIR") else {
+        return;
+    };
+    let out_dir = PathBuf::from(&out_dir_raw);
+    let canonical_refs = std::fs::canonicalize(fixture_dir()).unwrap();
+    let resolved_out = if out_dir.exists() {
+        std::fs::canonicalize(&out_dir).unwrap()
+    } else {
+        let mut ancestor = out_dir.as_path();
+        while !ancestor.exists() {
+            ancestor = match ancestor.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => break,
+            };
         }
-        sim.tick_without_timeouts(0).unwrap();
-        recorder.record_tick(0, t0);
-        recorder.record_checkpoint(
-            0,
-            compute_canonical_state_hash(&sim, 0),
-            sim.entities.len() as u32,
-        );
+        if ancestor.exists() {
+            let base = std::fs::canonicalize(ancestor).unwrap();
+            base.join(out_dir.strip_prefix(ancestor).unwrap_or(&out_dir))
+        } else {
+            out_dir.clone()
+        }
+    };
+    assert!(
+        !resolved_out.starts_with(&canonical_refs),
+        "LOCI_EXPORT_V2_FIXTURES_DIR must point outside tests/fixtures/ (got '{}')",
+        out_dir.display()
+    );
+    std::fs::create_dir_all(&out_dir).unwrap();
+    for (name, bytes) in fixtures {
+        std::fs::write(out_dir.join(name), bytes).unwrap();
+    }
+}
 
-        sim.tick_without_timeouts(1).unwrap();
-        recorder.record_checkpoint(
-            1,
-            compute_canonical_state_hash(&sim, 1),
-            sim.entities.len() as u32,
-        );
+/// Independently reproduces the two static v2 fixtures in memory via `ReplayFile` and Prost
+/// (without depending on `ReplayRecorder::new`) and compares them byte-for-byte against
+/// the committed reference files under `tests/fixtures/`.
+/// Optionally exports the generated files to an external directory via `LOCI_EXPORT_V2_FIXTURES_DIR`.
+/// See `tests/fixtures/README.md` for the frozen v1 control provenance procedure.
+#[test]
+fn reproduce_and_compare_v2_static_fixtures() {
+    let dir = fixture_dir();
+    let generated = vec![
+        (
+            "synthetic_v2_no_events.loci",
+            build_v2_no_events_fixture_bytes(),
+        ),
+        (
+            "synthetic_v2_stop_movement.loci",
+            build_v2_stop_movement_fixture_bytes(),
+        ),
+    ];
 
-        // Pin timestamp to 0 for reproducible binary fixtures
-        let mut file = ReplayFile::decode(&recorder.to_bytes().unwrap()[..]).unwrap();
-        file.header.as_mut().unwrap().start_timestamp = 0;
-        std::fs::write(dir.join("synthetic_v1_control.loci"), file.encode_to_vec()).unwrap();
+    for (name, expected_bytes) in &generated {
+        let ref_path = dir.join(name);
+        let actual_bytes = std::fs::read(&ref_path)
+            .unwrap_or_else(|e| panic!("failed to read reference fixture '{name}': {e}"));
+        assert_eq!(
+            actual_bytes.as_slice(),
+            expected_bytes.as_slice(),
+            "generated v2 fixture '{name}' differs byte-for-byte from '{}'",
+            ref_path.display()
+        );
     }
 
-    // 2. Independently encoded v2 fixture without engine events
-    {
-        let mut sim = Instance::new(1, 30, 60, 42);
-        sim.load_script(FIXTURE_SCRIPT).unwrap();
-
-        let t0 = vec![join_entry(1, "Alice"), move_entry(1, 2.0, 0.0)];
-        for e in &t0 {
-            sim.apply_replay_entry(e).unwrap();
-        }
-        sim.tick_without_timeouts(0).unwrap();
-        let cp0 = ReplayCheckpoint {
-            tick: 0,
-            state_sha256: compute_canonical_state_hash(&sim, 0).to_vec(),
-            active_entities: sim.entities.len() as u32,
-        };
-        sim.tick_without_timeouts(1).unwrap();
-        let cp1 = ReplayCheckpoint {
-            tick: 1,
-            state_sha256: compute_canonical_state_hash(&sim, 1).to_vec(),
-            active_entities: sim.entities.len() as u32,
-        };
-
-        let file = ReplayFile {
-            header: Some(ReplayHeader {
-                magic: "LOCI_REPLAY".to_string(),
-                version: 2,
-                tick_rate: 30,
-                start_timestamp: 0,
-                instance_id: 1,
-                random_seed: 42,
-                map_name: "fixture_v2_no_events".to_string(),
-                script_hash: script_hash.clone(),
-                script_payload: FIXTURE_SCRIPT.to_string(),
-            }),
-            frames: vec![ReplayTickFrame { tick: 0, entries: t0 }],
-            checkpoints: vec![cp0, cp1],
-        };
-        std::fs::write(dir.join("synthetic_v2_no_events.loci"), file.encode_to_vec()).unwrap();
-    }
-
-    // 3. Independently encoded v2 fixture with StopMovement at tick 1
-    {
-        let mut sim = Instance::new(1, 30, 60, 42);
-        sim.load_script(FIXTURE_SCRIPT).unwrap();
-
-        let t0 = vec![join_entry(1, "Alice"), move_entry(1, 2.0, 0.0)];
-        for e in &t0 {
-            sim.apply_replay_entry(e).unwrap();
-        }
-        sim.tick_without_timeouts(0).unwrap();
-        let cp0 = ReplayCheckpoint {
-            tick: 0,
-            state_sha256: compute_canonical_state_hash(&sim, 0).to_vec(),
-            active_entities: sim.entities.len() as u32,
-        };
-
-        // Manually apply the canonical StopMovement mutation for tick 1
-        let ent = sim.entities.get_mut(&1).unwrap();
-        ent.velocity = DeterministicVector2::ZERO;
-        if let Some(ref mut nav) = ent.navigation {
-            nav.clear();
-        }
-        sim.tick_without_timeouts(1).unwrap();
-        let cp1 = ReplayCheckpoint {
-            tick: 1,
-            state_sha256: compute_canonical_state_hash(&sim, 1).to_vec(),
-            active_entities: sim.entities.len() as u32,
-        };
-
-        sim.tick_without_timeouts(2).unwrap();
-        let cp2 = ReplayCheckpoint {
-            tick: 2,
-            state_sha256: compute_canonical_state_hash(&sim, 2).to_vec(),
-            active_entities: sim.entities.len() as u32,
-        };
-
-        let file = ReplayFile {
-            header: Some(ReplayHeader {
-                magic: "LOCI_REPLAY".to_string(),
-                version: 2,
-                tick_rate: 30,
-                start_timestamp: 0,
-                instance_id: 1,
-                random_seed: 42,
-                map_name: "fixture_v2_stop".to_string(),
-                script_hash,
-                script_payload: FIXTURE_SCRIPT.to_string(),
-            }),
-            frames: vec![
-                ReplayTickFrame { tick: 0, entries: t0 },
-                ReplayTickFrame {
-                    tick: 1,
-                    entries: vec![stop_movement_entry(1)],
-                },
-            ],
-            checkpoints: vec![cp0, cp1, cp2],
-        };
-        std::fs::write(
-            dir.join("synthetic_v2_stop_movement.loci"),
-            file.encode_to_vec(),
-        )
-        .unwrap();
-    }
+    export_v2_fixtures_if_requested(&generated);
 }
 
 #[test]
