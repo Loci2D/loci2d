@@ -126,6 +126,7 @@ pub type RoomStepClockFactory =
 #[doc(hidden)]
 #[derive(Default, Clone)]
 pub struct RoomTestHooks {
+    pub before_init_ack: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
     pub after_init_ack: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
     pub panic_before_publish: bool,
     pub panic_after_publish: bool,
@@ -185,6 +186,7 @@ impl Default for RoomCreateSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomError {
     ShuttingDown,
+    ReaperUnavailable,
     SingleRoomModeLimit,
     MaxRoomsReached { max_rooms: usize },
     RoomIdInUse { room_id: u64 },
@@ -201,6 +203,9 @@ impl fmt::Display for RoomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RoomError::ShuttingDown => write!(f, "Server is shutting down; room admission closed"),
+            RoomError::ReaperUnavailable => {
+                write!(f, "Room reaper is unavailable due to an internal failure")
+            }
             RoomError::SingleRoomModeLimit => write!(
                 f,
                 "Dynamic room creation is disabled in single-room mode; restart with --multi-room to host multiple rooms"
@@ -366,6 +371,44 @@ impl SharedManager {
     fn latch_global_error(&self) {
         self.has_capture_or_fatal_error
             .store(true, Ordering::Release);
+    }
+
+    /// Serializes reaper failure strictly under `state -> routing_table` (R3-01 Option B):
+    /// - Sets `reaper_failed` independently of `has_capture_or_fatal_error` / `has_audit_error`.
+    /// - Closes admission permanently.
+    /// - Withdraws all routes and default alias BEFORE signalling active/starting workers.
+    /// - Cancels pending start gates and wakes waiters/coordinator.
+    fn enter_reaper_failure_mode(&self) {
+        self.reaper_failed.store(true, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.admission_open = false;
+        {
+            let mut rt = self.routing_table.write().unwrap_or_else(|e| e.into_inner());
+            rt.clear_all();
+        }
+        for entry in st.active_rooms.values_mut() {
+            if matches!(
+                entry.state,
+                RoomLifecycleState::Starting | RoomLifecycleState::Running
+            ) {
+                entry.state = RoomLifecycleState::Stopping;
+                entry.metrics.set_lifecycle_state(RoomLifecycleState::Stopping);
+                if let Some(gate_tx) = entry.start_gate_tx.take() {
+                    let _ = gate_tx.send(StartGateDecision::Cancel);
+                }
+                entry
+                    .stop_reason
+                    .compare_exchange(
+                        0,
+                        STOP_SERVER_SHUTDOWN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .ok();
+                entry.running.store(false, Ordering::Release);
+            }
+        }
+        self.state_cv.notify_all();
     }
 
     fn latch_audit_error(&self) {
@@ -551,6 +594,100 @@ struct TrackedWorker {
     completion: Option<RoomCompletion>,
 }
 
+struct ReaperState {
+    workers: BTreeMap<(u64, u64), TrackedWorker>,
+    shutting_down: bool,
+}
+
+impl ReaperState {
+    fn apply_msg(&mut self, shared: &SharedManager, msg: ReaperMsg, allow_panic_hook: bool) {
+        match msg {
+            ReaperMsg::RegisterWorker {
+                room_id,
+                match_seq,
+                handle,
+                join_counter,
+                registered_ack,
+            } => {
+                self.workers.insert(
+                    (room_id, match_seq),
+                    TrackedWorker {
+                        room_id,
+                        match_seq,
+                        handle,
+                        join_counter,
+                        completion: None,
+                    },
+                );
+                let _ = registered_ack.send(());
+            }
+            ReaperMsg::WorkerStopping { room_id, match_seq } => {
+                if self.workers.contains_key(&(room_id, match_seq)) {
+                    shared.transition_stopping(room_id, match_seq, 0);
+                }
+            }
+            ReaperMsg::WorkerCompleted(comp) => {
+                let key = (comp.room_id, comp.match_seq);
+                if let Some(w) = self.workers.get_mut(&key)
+                    && w.completion.is_none()
+                {
+                    w.completion = Some(*comp);
+                }
+            }
+            ReaperMsg::Shutdown => {
+                self.shutting_down = true;
+            }
+            ReaperMsg::PanicForTest => {
+                if allow_panic_hook {
+                    panic!("injected reaper panic for R3-01 test");
+                }
+            }
+        }
+    }
+
+    fn collect_finished(&mut self, shared: &SharedManager, rx: &Receiver<ReaperMsg>) {
+        let finished_keys: Vec<(u64, u64)> = self
+            .workers
+            .iter()
+            .filter(|(_, w)| w.handle.is_finished())
+            .map(|(k, _)| *k)
+            .collect();
+
+        for key in finished_keys {
+            if let Some(mut worker) = self.workers.remove(&key) {
+                let panicked = worker.handle.join().is_err();
+                if let Some(ref counter) = worker.join_counter {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                // Drain buffered messages for happens-before visibility of WorkerCompleted,
+                // including any completion arriving for `key` itself right after join.
+                while let Ok(msg) = rx.try_recv() {
+                    if let ReaperMsg::WorkerCompleted(comp) = msg {
+                        let ckey = (comp.room_id, comp.match_seq);
+                        if ckey == key {
+                            if worker.completion.is_none() {
+                                worker.completion = Some(*comp);
+                            }
+                        } else if let Some(other) = self.workers.get_mut(&ckey)
+                            && other.completion.is_none()
+                        {
+                            other.completion = Some(*comp);
+                        }
+                    } else {
+                        self.apply_msg(shared, msg, false);
+                    }
+                }
+                shared.finalize_joined_worker(
+                    worker.room_id,
+                    worker.match_seq,
+                    worker.completion,
+                    panicked,
+                );
+            }
+        }
+    }
+}
+
 struct ReaperPanicGuard {
     shared: Arc<SharedManager>,
     completed_cleanly: bool,
@@ -559,9 +696,8 @@ struct ReaperPanicGuard {
 impl Drop for ReaperPanicGuard {
     fn drop(&mut self) {
         if !self.completed_cleanly {
-            self.shared.reaper_failed.store(true, Ordering::Release);
-            self.shared.latch_global_error();
-            // Wake all pending waiters with `None` without fabricating fake `RoomOutcome`s.
+            self.shared.enter_reaper_failure_mode();
+            // Wake any remaining waiters with `None` without fabricating fake `RoomOutcome`s.
             let waiters_to_wake: Vec<Sender<Option<RoomOutcome>>> = {
                 let mut st = self
                     .shared
@@ -587,131 +723,61 @@ fn run_reaper_thread(shared: Arc<SharedManager>, rx: Receiver<ReaperMsg>) {
         shared: Arc::clone(&shared),
         completed_cleanly: false,
     };
-    let mut workers: BTreeMap<(u64, u64), TrackedWorker> = BTreeMap::new();
-    let mut shutting_down = false;
+    // R3-01 Option B: Keep ALL worker handles, pending registrations, and shutdown state
+    // outside `catch_unwind`. `AssertUnwindSafe` invariant: `ReaperState` owns only `JoinHandle`,
+    // `Option<RoomCompletion>`, `Option<Arc<AtomicUsize>>`, and `bool`; handles are moved out only
+    // immediately before `join()` and never joined twice; no manager/routing lock is held here.
+    let mut state = ReaperState {
+        workers: BTreeMap::new(),
+        shutting_down: false,
+    };
 
-    loop {
-        match rx.recv_timeout(Duration::from_millis(REAPER_POLL_INTERVAL_MS)) {
-            Ok(msg) => match msg {
-                ReaperMsg::RegisterWorker {
-                    room_id,
-                    match_seq,
-                    handle,
-                    join_counter,
-                    registered_ack,
-                } => {
-                    workers.insert(
-                        (room_id, match_seq),
-                        TrackedWorker {
-                            room_id,
-                            match_seq,
-                            handle,
-                            join_counter,
-                            completion: None,
-                        },
-                    );
-                    let _ = registered_ack.send(());
+    let normal_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(REAPER_POLL_INTERVAL_MS)) {
+                Ok(msg) => state.apply_msg(&shared, msg, true),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    state.shutting_down = true;
                 }
-                ReaperMsg::WorkerStopping { room_id, match_seq } => {
-                    if workers.contains_key(&(room_id, match_seq)) {
-                        shared.transition_stopping(room_id, match_seq, 0);
-                    }
-                }
-                ReaperMsg::WorkerCompleted(comp) => {
-                    let key = (comp.room_id, comp.match_seq);
-                    if let Some(w) = workers.get_mut(&key)
-                        && w.completion.is_none()
-                    {
-                        w.completion = Some(*comp);
-                    }
-                }
-                ReaperMsg::Shutdown => {
-                    shutting_down = true;
-                }
-                ReaperMsg::PanicForTest => {
-                    panic!("injected reaper panic for R2-03 test");
-                }
-            },
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                shutting_down = true;
+            }
+            state.collect_finished(&shared, &rx);
+            if state.shutting_down && state.workers.is_empty() {
+                break;
             }
         }
+    }));
 
-        // Poll all workers with is_finished() so a slow final flush never blocks reaping siblings.
-        let finished_keys: Vec<(u64, u64)> = workers
-            .iter()
-            .filter(|(_, w)| w.handle.is_finished())
-            .map(|(k, _)| *k)
-            .collect();
-
-        for key in finished_keys {
-            if let Some(mut worker) = workers.remove(&key) {
-                let panicked = worker.handle.join().is_err();
-                if let Some(ref counter) = worker.join_counter {
-                    counter.fetch_add(1, Ordering::Relaxed);
+    if normal_res.is_err() {
+        // Switch exclusively to emergency collection on the SAME reaper thread.
+        // Never restart normal operation; close admission, withdraw routes/alias, cancel starts.
+        shared.enter_reaper_failure_mode();
+        while !(state.shutting_down && state.workers.is_empty()) {
+            match rx.recv_timeout(Duration::from_millis(REAPER_POLL_INTERVAL_MS)) {
+                Ok(msg) => state.apply_msg(&shared, msg, false),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    state.shutting_down = true;
                 }
-                // Drain any buffered messages for happens-before visibility of WorkerCompleted.
-                while let Ok(msg) = rx.try_recv() {
-                    match msg {
-                        ReaperMsg::RegisterWorker {
-                            room_id,
-                            match_seq,
-                            handle,
-                            join_counter,
-                            registered_ack,
-                        } => {
-                            workers.insert(
-                                (room_id, match_seq),
-                                TrackedWorker {
-                                    room_id,
-                                    match_seq,
-                                    handle,
-                                    join_counter,
-                                    completion: None,
-                                },
-                            );
-                            let _ = registered_ack.send(());
-                        }
-                        ReaperMsg::WorkerStopping { room_id, match_seq } => {
-                            if workers.contains_key(&(room_id, match_seq)) {
-                                shared.transition_stopping(room_id, match_seq, 0);
-                            }
-                        }
-                        ReaperMsg::WorkerCompleted(comp) => {
-                            let ckey = (comp.room_id, comp.match_seq);
-                            if ckey == key {
-                                if worker.completion.is_none() {
-                                    worker.completion = Some(*comp);
-                                }
-                            } else if let Some(other) = workers.get_mut(&ckey)
-                                && other.completion.is_none()
-                            {
-                                other.completion = Some(*comp);
-                            }
-                        }
-                        ReaperMsg::Shutdown => {
-                            shutting_down = true;
-                        }
-                        ReaperMsg::PanicForTest => {
-                            panic!("injected reaper panic for R2-03 test");
-                        }
-                    }
-                }
-                shared.finalize_joined_worker(
-                    worker.room_id,
-                    worker.match_seq,
-                    worker.completion,
-                    panicked,
-                );
             }
+            state.collect_finished(&shared, &rx);
         }
-
-        if shutting_down && workers.is_empty() {
-            panic_guard.completed_cleanly = true;
-            break;
+        // Any remaining waiters after all spawned workers were joined receive `None`.
+        let waiters_to_wake: Vec<Sender<Option<RoomOutcome>>> = {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = Vec::new();
+            for entry in st.active_rooms.values_mut() {
+                all.append(&mut entry.waiters);
+            }
+            shared.state_cv.notify_all();
+            all
+        };
+        for waiter in waiters_to_wake {
+            let _ = waiter.send(None);
         }
     }
+
+    panic_guard.completed_cleanly = true;
 }
 
 /// Multi-room coordinator managing generation-isolated rooms, shared-port routing,
@@ -822,7 +888,7 @@ impl RoomManager {
 
     /// Returns whether the process must exit with code `1` on shutdown.
     pub fn should_exit_nonzero(&self) -> bool {
-        self.has_capture_or_fatal_error() || self.has_audit_error()
+        self.has_capture_or_fatal_error() || self.has_audit_error() || self.is_reaper_failed()
     }
 
     pub fn edge_metrics_snapshot(&self) -> EdgeMetricsSnapshot {
@@ -900,6 +966,9 @@ impl RoomManager {
         // Reserve slot, non-zero room_id, and monotonic match_seq in Starting state.
         let (room_id, match_seq, metrics, net_diag, running, stop_reason, start_gate_tx, start_gate_rx, rollback_wait_rx) = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.shared.reaper_failed.load(Ordering::Acquire) {
+                return Err(RoomError::ReaperUnavailable);
+            }
             if !st.admission_open {
                 return Err(RoomError::ShuttingDown);
             }
@@ -1245,6 +1314,10 @@ impl RoomManager {
                         panic!("injected panic before publish");
                     }
 
+                    if let Some(ref cb) = hooks_worker.before_init_ack {
+                        cb(room_id, match_seq);
+                    }
+
                     // Signal InitAck::Ok and wait at the first-tick gate.
                     if init_ack_tx
                         .send((
@@ -1306,25 +1379,40 @@ impl RoomManager {
             }
         };
 
-        // Register JoinHandle with dedicated reaper BEFORE releasing worker initialization.
+        // Register JoinHandle with dedicated reaper BEFORE releasing worker initialization (R3-01).
         let (reg_ack_tx, reg_ack_rx) = mpsc::channel();
-        let _ = self.shared.reaper_tx.send(ReaperMsg::RegisterWorker {
+        let send_res = self.shared.reaper_tx.send(ReaperMsg::RegisterWorker {
             room_id,
             match_seq,
             handle: worker_handle,
             join_counter,
             registered_ack: reg_ack_tx,
         });
-        let _ = reg_ack_rx.recv();
+        let reg_ok = send_res.is_ok() && reg_ack_rx.recv().is_ok();
 
         {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.in_flight_spawns = st.in_flight_spawns.saturating_sub(1);
+            if !reg_ok || self.shared.reaper_failed.load(Ordering::Acquire) {
+                if let Some(entry) = st.active_rooms.get_mut(&room_id)
+                    && entry.match_seq == match_seq
+                    && let Some(gate_tx) = entry.start_gate_tx.take()
+                {
+                    let _ = gate_tx.send(StartGateDecision::Cancel);
+                }
+                self.shared.state_cv.notify_all();
+                drop(init_release_tx);
+                return Err(RoomError::ReaperUnavailable);
+            }
             self.shared.state_cv.notify_all();
         }
 
         // Release worker to initialize VM, script bundle, and capture files.
-        let _ = init_release_tx.send(());
+        if init_release_tx.send(()).is_err() {
+            return Err(RoomError::InitFailed(
+                "room worker exited before initialization release".to_string(),
+            ));
+        }
 
         let (ack, replay_path, telemetry_path, csv_path) = match init_ack_rx.recv() {
             Ok(res) => res,
@@ -1356,10 +1444,10 @@ impl RoomManager {
             cb(room_id, match_seq);
         }
 
-        // Serialize publication strictly with global shutdown (R4-03 §4.1).
+        // Serialize publication strictly with global shutdown and reaper failure (R4-03 / R3-01).
         let publish_ok = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.admission_open {
+            if !st.admission_open || self.shared.reaper_failed.load(Ordering::Acquire) {
                 let _ = start_gate_tx.send(StartGateDecision::Cancel);
                 false
             } else if let Some(entry) = st.active_rooms.get_mut(&room_id)
@@ -1439,9 +1527,7 @@ impl RoomManager {
                 return Err(RoomError::RoomNotRunning(room_id));
             }
             if self.shared.reaper_failed.load(Ordering::Acquire) {
-                return Err(RoomError::InitFailed(
-                    "reaper terminated unexpectedly".to_string(),
-                ));
+                return Err(RoomError::ReaperUnavailable);
             }
             let (tx, rx) = mpsc::channel();
             entry.waiters.push(tx);
@@ -1453,9 +1539,9 @@ impl RoomManager {
 
         match wait_rx.recv() {
             Ok(Some(outcome)) => Ok(outcome),
-            _ if self.shared.reaper_failed.load(Ordering::Acquire) => Err(RoomError::InitFailed(
-                "reaper terminated unexpectedly".to_string(),
-            )),
+            _ if self.shared.reaper_failed.load(Ordering::Acquire) => {
+                Err(RoomError::ReaperUnavailable)
+            }
             _ => Err(RoomError::NotFound(room_id)),
         }
     }
@@ -1740,8 +1826,7 @@ impl RoomManager {
             .take()
             && handle.join().is_err()
         {
-            self.shared.reaper_failed.store(true, Ordering::Release);
-            self.shared.latch_global_error();
+            self.shared.enter_reaper_failure_mode();
         }
 
         {

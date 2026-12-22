@@ -1080,15 +1080,17 @@ fn main() {
 
     let has_capture_or_fatal = manager.has_capture_or_fatal_error();
     let has_audit_error = manager.has_audit_error();
+    let reaper_failed = manager.is_reaper_failed();
     let has_error = startup_failed || manager.should_exit_nonzero();
     let exit_code = if has_error { 1 } else { 0 };
     if has_error {
         log_error!(
             "Server",
-            "Shutdown complete with error(s) (startup_failed={}, capture_or_fatal={}, audit_error={}). Exit code: 1",
+            "Shutdown complete with error(s) (startup_failed={}, capture_or_fatal={}, audit_error={}, reaper_failed={}). Exit code: 1",
             startup_failed,
             has_capture_or_fatal,
-            has_audit_error
+            has_audit_error,
+            reaper_failed
         );
     } else {
         log_info!("Server", "Shutdown complete (0 errors). Exit code: 0");

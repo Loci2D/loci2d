@@ -5361,7 +5361,8 @@ fn test_r2_03_broken_pipes_audit_persistence_and_reaper_panic() {
     let txt5 = std::fs::read_to_string(&log5).unwrap();
     assert_eq!(txt5.lines().filter(|l| l.contains("[RoomOutcome]")).count(), 1);
 
-    // 6. Controlled reaper panic -> detected without hanging, no fabricated RoomOutcome, exit nonzero.
+    // 6. Controlled reaper panic -> emergency collection reaps Room 1 cleanly once,
+    //    rejects further admission with ReaperUnavailable, and keeps capture flag independent.
     let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
     let mgr = RoomManager::start(
         sock,
@@ -5371,10 +5372,15 @@ fn test_r2_03_broken_pipes_audit_persistence_and_reaper_panic() {
         },
     )
     .unwrap();
+    let j1 = Arc::new(AtomicUsize::new(0));
     let _r = mgr
         .create_room(RoomCreateSpec {
             explicit_room_id: Some(1),
             no_record: true,
+            test_hooks: Some(RoomTestHooks {
+                join_counter: Some(Arc::clone(&j1)),
+                ..Default::default()
+            }),
             ..Default::default()
         })
         .unwrap();
@@ -5384,11 +5390,238 @@ fn test_r2_03_broken_pipes_audit_persistence_and_reaper_panic() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(mgr.is_reaper_failed());
+    assert!(!mgr.has_capture_or_fatal_error(), "isolated reaper panic must not set capture/fatal flag");
     assert!(mgr.should_exit_nonzero());
-    let d_res = mgr.destroy_room(1);
-    assert!(d_res.is_err(), "destroy_room after reaper panic must not report false success");
-    assert!(mgr.finished_history().is_empty(), "must not fabricate RoomOutcome after reaper panic");
+    let create_after = mgr.create_room(RoomCreateSpec {
+        explicit_room_id: Some(2),
+        no_record: true,
+        ..Default::default()
+    });
+    assert_eq!(create_after.unwrap_err(), RoomError::ReaperUnavailable);
     mgr.finish_shutdown();
+    assert_eq!(j1.load(Ordering::Acquire), 1, "worker 1 must be joined exactly once");
+    assert_eq!(mgr.finished_history().len(), 1);
+    assert!(mgr.list_rooms().is_empty());
+}
+
+#[test]
+fn test_r3_01_reaper_panic_emergency_collection_and_flag_separation() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Panic with zero rooms -> admission closed, independent flag, exit nonzero.
+    {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mgr = RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        mgr.inject_reaper_panic_for_test();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !mgr.is_reaper_failed() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(mgr.is_reaper_failed());
+        assert!(!mgr.has_capture_or_fatal_error());
+        assert!(!mgr.has_audit_error());
+        assert!(mgr.should_exit_nonzero());
+        assert_eq!(
+            mgr.create_room(RoomCreateSpec {
+                no_record: true,
+                ..Default::default()
+            })
+            .unwrap_err(),
+            RoomError::ReaperUnavailable
+        );
+        mgr.finish_shutdown();
+    }
+
+    // 2. Active A (blocked at final flush) + Active B + Pending C (held at after_init_ack).
+    //    Inject reaper panic: routes/alias withdrawn, B reaped while A waits, C cancelled without
+    //    publishing route/outcome/replay, post-panic create (valid + missing script) refused with
+    //    ReaperUnavailable, and after releasing A all 3 spawned workers are joined EXACTLY ONCE.
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr = Arc::new(
+        RoomManager::start(
+            sock,
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let j_a = Arc::new(AtomicUsize::new(0));
+    let j_b = Arc::new(AtomicUsize::new(0));
+    let j_c = Arc::new(AtomicUsize::new(0));
+    let (a_flush_hit_tx, a_flush_hit_rx) = mpsc::channel();
+    let (a_flush_rel_tx, a_flush_rel_rx) = mpsc::channel();
+    let a_flush_rel_rx = Arc::new(Mutex::new(a_flush_rel_rx));
+    let _ra = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: "a_slow".into(),
+            set_default: true,
+            test_hooks: Some(RoomTestHooks {
+                join_counter: Some(Arc::clone(&j_a)),
+                before_final_flush: Some(Arc::new(move |_, _| {
+                    let _ = a_flush_hit_tx.send(());
+                    let _ = a_flush_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let _rb = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            map_name: "b_fast".into(),
+            test_hooks: Some(RoomTestHooks {
+                join_counter: Some(Arc::clone(&j_b)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Start pending room C and hold it at after_init_ack (before publication).
+    let (c_ack_tx, c_ack_rx) = mpsc::channel();
+    let (c_rel_tx, c_rel_rx) = mpsc::channel();
+    let c_rel_rx = Arc::new(Mutex::new(c_rel_rx));
+    let mgr_c = Arc::clone(&mgr);
+    let j_c_clone = Arc::clone(&j_c);
+    let c_replay = dir.path().join("c_must_rollback.loci");
+    let c_replay_c = c_replay.clone();
+    let c_thread = thread::spawn(move || {
+        mgr_c.create_room(RoomCreateSpec {
+            explicit_room_id: Some(3),
+            map_name: "c_unpub".into(),
+            record_path: Some(c_replay_c),
+            test_hooks: Some(RoomTestHooks {
+                join_counter: Some(j_c_clone),
+                after_init_ack: Some(Arc::new(move |_, _| {
+                    let _ = c_ack_tx.send(());
+                    let _ = c_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    });
+    r2_wait_recv(&c_ack_rx, "r301:c_after_init_ack");
+
+    // Start destroy-room(1) in helper thread so A is genuinely blocked in final flush.
+    let mgr_d = Arc::clone(&mgr);
+    let d_thread = thread::spawn(move || mgr_d.destroy_room(1));
+    r2_wait_recv(&a_flush_hit_rx, "r301:a_final_flush");
+
+    // Inject reaper panic while A is blocked in flush, B is running, and C is at after_init_ack!
+    mgr.inject_reaper_panic_for_test();
+    let dl = Instant::now() + Duration::from_secs(3);
+    while (!mgr.is_reaper_failed() || mgr.is_routed(1) || mgr.is_routed(2)) && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(mgr.is_reaper_failed());
+    assert!(!mgr.is_routed(1));
+    assert!(!mgr.is_routed(2));
+    assert_eq!(mgr.default_room_id(), None);
+
+    // B must be reaped WHILE A is still blocked in final flush!
+    let dl_b = Instant::now() + Duration::from_secs(3);
+    while j_b.load(Ordering::Acquire) < 1 && Instant::now() < dl_b {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(j_b.load(Ordering::Acquire), 1, "B must be reaped while A is blocked");
+    assert_eq!(j_a.load(Ordering::Acquire), 0, "A must still be blocked");
+
+    // Release pending C -> must NOT publish, must roll back replay file, must return error.
+    c_rel_tx.send(()).unwrap();
+    let c_res = c_thread.join().unwrap();
+    assert!(
+        matches!(c_res, Err(RoomError::Cancelled | RoomError::ReaperUnavailable | RoomError::ShuttingDown)),
+        "C must not publish after reaper failure, got: {c_res:?}"
+    );
+    assert!(!c_replay.exists(), "cancelled C replay must be rolled back");
+    assert!(!mgr.is_routed(3));
+
+    // Subsequent valid and missing-script creates must immediately return ReaperUnavailable.
+    assert_eq!(
+        mgr.create_room(RoomCreateSpec {
+            explicit_room_id: Some(4),
+            no_record: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        RoomError::ReaperUnavailable
+    );
+    assert_eq!(
+        mgr.create_room(RoomCreateSpec {
+            explicit_room_id: Some(5),
+            script_path: Some(dir.path().join("missing.lua").to_str().unwrap().to_string()),
+            no_record: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        RoomError::ReaperUnavailable
+    );
+
+    // Release A and finish shutdown.
+    a_flush_rel_tx.send(()).unwrap();
+    let a_out = d_thread.join().unwrap().unwrap();
+    assert_eq!(a_out.room_id, 1);
+    mgr.finish_shutdown();
+
+    assert_eq!(j_a.load(Ordering::Acquire), 1);
+    assert_eq!(j_b.load(Ordering::Acquire), 1);
+    assert_eq!(j_c.load(Ordering::Acquire), 1);
+    assert!(mgr.list_rooms().is_empty());
+    let hist = mgr.finished_history();
+    assert_eq!(hist.iter().filter(|o| o.room_id == 1).count(), 1);
+    assert_eq!(hist.iter().filter(|o| o.room_id == 2).count(), 1);
+    assert_eq!(hist.iter().filter(|o| o.room_id == 3).count(), 0, "unpublished C must emit no RoomOutcome");
+    assert!(!mgr.has_capture_or_fatal_error(), "healthy A & B + reaper panic must keep capture flag false");
+    assert!(mgr.should_exit_nonzero());
+
+    // 3. Worker panic with healthy reaper leaves sibling B running and reaper_failed == false.
+    let sock_w = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let mgr_w = RoomManager::start(
+        sock_w,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _rp = mgr_w
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            test_hooks: Some(RoomTestHooks {
+                panic_after_publish: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let _rs = mgr_w
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    let dl_w = Instant::now() + Duration::from_secs(3);
+    while mgr_w.room_summary(1).is_some() && Instant::now() < dl_w {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!mgr_w.is_reaper_failed());
+    assert!(mgr_w.has_capture_or_fatal_error());
+    assert!(mgr_w.is_routed(2), "healthy sibling B must keep running");
+    mgr_w.shutdown_all();
 }
 
 #[test]
