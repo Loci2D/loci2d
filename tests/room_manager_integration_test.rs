@@ -5505,3 +5505,650 @@ fn test_r2_02_option_value_sanitization_and_ambiguity_matrix() {
     );
     assert!(hyphen_replay.exists());
 }
+
+// ============================================================================
+// R2-04 & R2-05 — Strict barrier overlap for saturated B (3 UDP observation
+// points) + full 42-live / 42-replay FIFO boundary 4-way canonical parity matrix
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FifoBoundaryCase {
+    ValidPingAtN,
+    ValidPingAtNPlus1,
+    InvalidEpochAtNValidAtNPlus1,
+}
+
+impl FifoBoundaryCase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ValidPingAtN => "valid_at_N",
+            Self::ValidPingAtNPlus1 => "valid_at_N+1",
+            Self::InvalidEpochAtNValidAtNPlus1 => "stale_at_N_valid_at_N+1",
+        }
+    }
+
+    fn expects_grace_on_boundary_tick(self) -> bool {
+        !matches!(self, Self::ValidPingAtN)
+    }
+}
+
+/// Strictly waits for a barrier notification; never silently succeeds on timeout/disconnect.
+fn r2_wait_recv<T>(rx: &mpsc::Receiver<T>, ctx: &str) -> T {
+    rx.recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|e| panic!("barrier failed at [{ctx}]: {e}"))
+}
+
+/// Sends one real UDP probe to Room B (room_id=2) and verifies fresh increments on BOTH
+/// Room B's `ingress_queue_dropped` and global `queue_full_dropped`, with `rate_limited_dropped`
+/// strictly unchanged (R2-04 Option B).
+fn r2_probe_saturated_b(
+    mgr: &RoomManager,
+    server_addr: SocketAddr,
+    probe_seq: u64,
+    ctx: &str,
+) {
+    let b_before = mgr
+        .room_summary(2)
+        .unwrap_or_else(|| panic!("[{ctx}] Room B missing"))
+        .metrics
+        .ingress_queue_dropped;
+    let em_before = mgr.edge_metrics_snapshot();
+    let probe_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pkt = encode_game_packet(probe_seq, 2, 0, ping_intent(0));
+    probe_sock.send_to(&pkt, server_addr).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let b_now = mgr
+            .room_summary(2)
+            .unwrap_or_else(|| panic!("[{ctx}] Room B disappeared"))
+            .metrics
+            .ingress_queue_dropped;
+        let em_now = mgr.edge_metrics_snapshot();
+        if b_now > b_before && em_now.queue_full_dropped > em_before.queue_full_dropped {
+            assert_eq!(
+                em_now.rate_limited_dropped, em_before.rate_limited_dropped,
+                "[{ctx}] drop must NOT be caused by IP rate limiter"
+            );
+            assert_eq!(
+                mgr.room_summary(2).unwrap().metrics.ticks_executed,
+                0,
+                "[{ctx}] Room B must still have consumed zero ticks"
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    panic!(
+        "[{ctx}] expected fresh UDP queue-full drop on B (b_before={b_before}, g_before={})",
+        em_before.queue_full_dropped
+    );
+}
+
+#[derive(Clone)]
+struct R2RunResult {
+    hashes: Vec<(u64, [u8; 32])>,
+    replay_path: String,
+    final_tick: u64,
+    stop_movement_ticks: Vec<u64>,
+    checkpoint_ticks: Vec<u64>,
+}
+
+fn r2_replay_and_inspect(path: &str, tick_rate: u32, final_tick: u64) -> (Vec<(u64, [u8; 32])>, Vec<u64>, Vec<u64>) {
+    let player = ReplayPlayer::load_from_file(Path::new(path)).unwrap();
+    let mut inst = Instance::new(1, tick_rate, 60, 42);
+    inst.load_script(&player.header().script_payload).unwrap();
+    let mut hashes = Vec::new();
+    let mut stop_ticks = Vec::new();
+    for tick in 0..=final_tick {
+        for frame in player.frames().iter().filter(|f| f.tick == tick) {
+            for e in &frame.entries {
+                if matches!(
+                    e.engine_event.as_ref().and_then(|ev| ev.event.as_ref()),
+                    Some(loci2d::network::packets::engine_event::Event::StopMovement(_))
+                ) {
+                    stop_ticks.push(tick);
+                }
+                inst.apply_replay_entry(e).unwrap();
+            }
+        }
+        inst.tick_without_timeouts(tick).unwrap();
+        hashes.push((tick, compute_canonical_state_hash(&inst, tick)));
+    }
+    let cp_ticks: Vec<u64> = player.checkpoints().iter().map(|c| c.tick).collect();
+    (hashes, stop_ticks, cp_ticks)
+}
+
+fn r2_run_room_a_scenario(
+    dir: &Path,
+    budget: usize,
+    case: FifoBoundaryCase,
+    with_sibling: Option<&str>,
+) -> R2RunResult {
+    let scenario = format!(
+        "N={budget}/{}/{}",
+        case.label(),
+        with_sibling.unwrap_or("isolated")
+    );
+    let script_a = r#"
+        function on_move_intent(id, dx, dy)
+            Loci.Commands.set_velocity(id, { x = dx, y = dy })
+        end
+    "#;
+    let script_a_path = dir.join(format!("parity_a_{budget}_{}.lua", case.label().replace('+', "p")));
+    std::fs::write(&script_a_path, script_a).unwrap();
+
+    // Ensure Room A's queue fits N+1 boundary entries + extra headroom.
+    let queue_cap = budget + 16;
+    let cfg = RoomManagerConfig {
+        multi_room: true,
+        max_packets_per_tick: budget,
+        client_timeout_secs: 5,
+        grace_period_secs: 10,
+        checkpoint_interval: 10, // non-periodic at boundary tick 1 so grace checkpoint stands out
+        room_queue_capacity: queue_cap,
+        rate_limit_pps: 100_000,
+        rate_limit_burst: 100_000,
+        replays_dir: Some(dir.to_path_buf()),
+        ..Default::default()
+    };
+    let effective_queue_cap = cfg.room_queue_capacity;
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = Arc::new(RoomManager::start(sock, cfg).unwrap());
+
+    // Optional sibling Room B setup.
+    let (b_at_tx, b_at_rx) = mpsc::channel::<()>();
+    let (b_rel_tx, b_rel_rx) = mpsc::channel::<()>();
+    let b_rel_rx = Arc::new(Mutex::new(b_rel_rx));
+    let b_barrier_failed = Arc::new(AtomicBool::new(false));
+    let b_autosave_fails = Arc::new(AtomicUsize::new(0));
+    let mut b_created = None;
+
+    if let Some(var) = with_sibling {
+        let b_script = match var {
+            "fatal_lua_b" => {
+                let p = dir.join(format!("b_fatal_{budget}_{}.lua", case.label().replace('+', "p")));
+                std::fs::write(&p, "function on_tick(t) if t == 1 then error(\"b boom\") end end\n").unwrap();
+                Some(p.to_str().unwrap().to_string())
+            }
+            "different_map_b" => {
+                let p = dir.join(format!("b_map_{budget}_{}.lua", case.label().replace('+', "p")));
+                std::fs::write(
+                    &p,
+                    "function on_init() Loci.Commands.set_global(\"b\", \"1\") Loci.Commands.spawn_static_obstacle({ blueprint = \"b_wall\", position = { x = 5, y = 5 }, width = 2, height = 2, is_solid = true }) end\n",
+                )
+                .unwrap();
+                Some(p.to_str().unwrap().to_string())
+            }
+            _ => None,
+        };
+        let b_hooks = RoomTestHooks {
+            before_tick: (var == "saturated_queue_b").then(|| {
+                let tx = b_at_tx.clone();
+                let rx = Arc::clone(&b_rel_rx);
+                let failed = Arc::clone(&b_barrier_failed);
+                let once = Arc::new(AtomicBool::new(false));
+                Arc::new(move |_rid: u64, tick: u64| {
+                    if tick == 0 && !once.swap(true, Ordering::AcqRel) {
+                        let _ = tx.send(());
+                        if rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
+                    }
+                }) as loci2d::room::manager::RoomBeforeTickCallback
+            }),
+            replay_fault_hook: (var == "autosave_fail_b").then(|| {
+                let ctr = Arc::clone(&b_autosave_fails);
+                Arc::new(move |is_final: bool, _tick: Option<u64>| {
+                    if !is_final {
+                        ctr.fetch_add(1, Ordering::AcqRel);
+                        Err(ReplayRecordError::Io(io::Error::other("b autosave fail")))
+                    } else {
+                        Ok(())
+                    }
+                }) as loci2d::room::ReplayWriteFaultHook
+            }),
+            ..Default::default()
+        };
+        let rb = mgr
+            .create_room(RoomCreateSpec {
+                explicit_room_id: Some(2),
+                map_name: var.into(),
+                script_path: b_script,
+                tick_rate: Some(60),
+                test_hooks: Some(b_hooks),
+                ..Default::default()
+            })
+            .unwrap();
+        b_created = Some(rb);
+    }
+
+    // R2-04 Observation Point 1: For saturated_queue_b, pause B at tick 0, fill exact configured
+    // capacity, and verify first real UDP drop BEFORE Room A executes tick 0!
+    if with_sibling == Some("saturated_queue_b") {
+        r2_wait_recv(&b_at_rx, &format!("{scenario}:B_paused_tick_0"));
+        let fill_addr: SocketAddr = "127.0.0.1:49800".parse().unwrap();
+        for seq in 1..=(effective_queue_cap as u64) {
+            mgr.send_inbound_for_test(
+                2,
+                make_inbound(fill_addr, seq, 2, 0, Instant::now(), ping_intent(0)),
+            )
+            .unwrap_or_else(|e| panic!("[{scenario}] fill slot {seq}/{effective_queue_cap} failed: {e}"));
+        }
+        r2_probe_saturated_b(&mgr, server_addr, 9001, &format!("{scenario}:obs1_before_tick0"));
+    }
+
+    // Deterministic per-dequeue and per-sweep monotonic clock schedule (R-01 / R2-05).
+    let t0 = Instant::now();
+    let sample_schedule = Arc::new(Mutex::new(std::collections::VecDeque::<Instant>::new()));
+    let push_schedule = |sched: &Arc<Mutex<std::collections::VecDeque<Instant>>>, items: Vec<Instant>| {
+        let mut g = sched.lock().unwrap();
+        g.clear();
+        g.extend(items);
+    };
+    let (at_tx, at_rx) = mpsc::channel::<u64>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let a_barrier_failed = Arc::new(AtomicBool::new(false));
+    let hashes = Arc::new(Mutex::new(Vec::<(u64, [u8; 32])>::new()));
+
+    let a_hooks = RoomTestHooks {
+        before_tick: Some({
+            let tx = at_tx.clone();
+            let rx = Arc::clone(&go_rx);
+            let failed = Arc::clone(&a_barrier_failed);
+            Arc::new(move |_rid: u64, tick: u64| {
+                if matches!(tick, 0..=5) {
+                    let _ = tx.send(tick);
+                    if rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                }
+            })
+        }),
+        after_tick_hash: Some({
+            let h = Arc::clone(&hashes);
+            Arc::new(move |_rid: u64, tick: u64, hash: [u8; 32]| {
+                h.lock().unwrap().push((tick, hash));
+            })
+        }),
+        step_clock_factory: Some({
+            let sched = Arc::clone(&sample_schedule);
+            Arc::new(move |_rid: u64, _seq: u64| {
+                let s = Arc::clone(&sched);
+                Box::new(move || {
+                    s.lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| panic!("step_clock_factory exhausted unexpectedly"))
+                })
+            })
+        }),
+        ..Default::default()
+    };
+
+    let alice_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let alice_addr = alice_sock.local_addr().unwrap();
+    let ra = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: format!("r205_{budget}_{}", case.label().replace('+', "p")),
+            script_path: Some(script_a_path.to_str().unwrap().to_string()),
+            tick_rate: Some(60),
+            test_hooks: Some(a_hooks),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Tick 0: Join Alice + Move(2.0, 0.0) at t0 (2 dequeues + 1 sweep).
+    assert_eq!(r2_wait_recv(&at_rx, &format!("{scenario}:tick0")), 0);
+    push_schedule(&sample_schedule, vec![t0, t0, t0]);
+    mgr.send_inbound_for_test(1, make_inbound(alice_addr, 1, 1, 0, t0, join_intent("Alice", "", 0, ""))).unwrap();
+    mgr.send_inbound_for_test(1, make_inbound(alice_addr, 2, 1, 0, t0, move_intent(2.0, 0.0))).unwrap();
+    go_tx.send(()).unwrap();
+
+    // Tick 1: Boundary tick crossing timeout=5.000s during drain!
+    assert_eq!(r2_wait_recv(&at_rx, &format!("{scenario}:tick1")), 1);
+    let resp0 = wait_for_response(&alice_sock, Duration::from_secs(2))
+        .unwrap_or_else(|| panic!("[{scenario}] missing joined response"));
+    let (alice_token, epoch_1) = match resp0.payload.unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.status, "joined");
+            (r.session_token, r.session_epoch)
+        }
+        _ => panic!("[{scenario}] expected joined response"),
+    };
+    let stale_ep = epoch_1.wrapping_add(777);
+    let recv_at = t0 + Duration::from_millis(4_800);
+    let drain_start = t0 + Duration::from_millis(4_900);
+    let mut tick1_samples = Vec::with_capacity(budget + 1);
+    for idx in 0..budget {
+        // Strictly monotonic dequeue samples ending at 5.010s on the N-th dequeue.
+        let dt_ms = if idx + 1 == budget {
+            5_010
+        } else {
+            4_900 + ((idx as u64) * 100) / (budget.max(1) as u64)
+        };
+        tick1_samples.push(t0 + Duration::from_millis(dt_ms));
+    }
+    tick1_samples.push(t0 + Duration::from_millis(5_020)); // sweep sample at 5.020s
+    let _ = drain_start;
+    push_schedule(&sample_schedule, tick1_samples);
+
+    let total_enqueued = match case {
+        FifoBoundaryCase::ValidPingAtN => {
+            for k in 0..(budget - 1) {
+                mgr.send_inbound_for_test(
+                    1,
+                    make_inbound(alice_addr, 10 + k as u64, 1, stale_ep, recv_at, ping_intent(0)),
+                )
+                .unwrap();
+            }
+            mgr.send_inbound_for_test(
+                1,
+                make_inbound(alice_addr, 10 + budget as u64, 1, epoch_1, recv_at, ping_intent(0)),
+            )
+            .unwrap();
+            budget
+        }
+        FifoBoundaryCase::ValidPingAtNPlus1 => {
+            for k in 0..budget {
+                mgr.send_inbound_for_test(
+                    1,
+                    make_inbound(alice_addr, 10 + k as u64, 1, stale_ep, recv_at, ping_intent(0)),
+                )
+                .unwrap();
+            }
+            mgr.send_inbound_for_test(
+                1,
+                make_inbound(alice_addr, 10 + budget as u64, 1, epoch_1, recv_at, ping_intent(0)),
+            )
+            .unwrap();
+            budget + 1
+        }
+        FifoBoundaryCase::InvalidEpochAtNValidAtNPlus1 => {
+            for k in 0..(budget - 1) {
+                mgr.send_inbound_for_test(
+                    1,
+                    make_inbound(alice_addr, 10 + k as u64, 1, stale_ep, recv_at, ping_intent(0)),
+                )
+                .unwrap();
+            }
+            // Explicit stale-epoch MoveIntent at slot N consumes budget #N without renewing.
+            mgr.send_inbound_for_test(
+                1,
+                make_inbound(alice_addr, 999, 1, stale_ep, recv_at, move_intent(9.0, 9.0)),
+            )
+            .unwrap();
+            // Valid ping at slot N+1 deferred to tick 2.
+            mgr.send_inbound_for_test(
+                1,
+                make_inbound(alice_addr, 1000, 1, epoch_1, recv_at, ping_intent(0)),
+            )
+            .unwrap();
+            budget + 1
+        }
+    };
+    assert!(total_enqueued <= effective_queue_cap);
+    go_tx.send(()).unwrap();
+
+    // Tick 2: deferred ping (if N+1) is drained here without resuming grace!
+    assert_eq!(r2_wait_recv(&at_rx, &format!("{scenario}:tick2")), 2);
+    assert!(
+        sample_schedule.lock().unwrap().is_empty(),
+        "[{scenario}] tick 1 left unused clock samples"
+    );
+    let tick2_samples = if case.expects_grace_on_boundary_tick() {
+        vec![t0 + Duration::from_millis(5_100), t0 + Duration::from_millis(5_110)]
+    } else {
+        vec![t0 + Duration::from_millis(5_110)]
+    };
+    push_schedule(&sample_schedule, tick2_samples);
+    go_tx.send(()).unwrap();
+
+    // Tick 3: R2-04 Observation Point 2 (mid-window) + recreate_b mid-match.
+    assert_eq!(r2_wait_recv(&at_rx, &format!("{scenario}:tick3")), 3);
+    if with_sibling == Some("saturated_queue_b") {
+        assert!(hashes.lock().unwrap().len() >= 3);
+        r2_probe_saturated_b(&mgr, server_addr, 9002, &format!("{scenario}:obs2_after_tick2"));
+    } else if with_sibling == Some("recreate_b") {
+        let old_b = b_created.as_ref().unwrap();
+        let _ = mgr.destroy_room(2).unwrap();
+        let new_b = mgr
+            .create_room(RoomCreateSpec {
+                explicit_room_id: Some(2),
+                map_name: "recreated_b".into(),
+                tick_rate: Some(60),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(new_b.match_seq, old_b.match_seq);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            if mgr.room_summary(2).is_some_and(|s| s.metrics.ticks_executed >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(mgr.room_summary(2).unwrap().metrics.ticks_executed >= 2);
+    }
+    if case.expects_grace_on_boundary_tick() {
+        // Confirm still in grace before resuming!
+        let s = mgr.room_summary(1).unwrap();
+        assert_eq!(s.metrics.active_players, 0, "[{scenario}] expected 0 active before resume");
+        assert_eq!(s.metrics.grace_players, 1, "[{scenario}] expected 1 in grace before resume");
+        push_schedule(&sample_schedule, vec![t0 + Duration::from_millis(5_200), t0 + Duration::from_millis(5_210)]);
+        mgr.send_inbound_for_test(
+            1,
+            make_inbound(
+                alice_addr,
+                2000,
+                1,
+                0,
+                t0 + Duration::from_millis(5_200),
+                join_intent("Alice", &alice_token, 0, ""),
+            ),
+        )
+        .unwrap();
+    } else {
+        // Active session stays active!
+        let s = mgr.room_summary(1).unwrap();
+        assert_eq!(s.metrics.active_players, 1, "[{scenario}] expected 1 active (valid@N)");
+        assert_eq!(s.metrics.grace_players, 0, "[{scenario}] expected 0 in grace (valid@N)");
+        push_schedule(&sample_schedule, vec![t0 + Duration::from_millis(5_210)]);
+    }
+    go_tx.send(()).unwrap();
+
+    // Tick 4: verify resumed response with new epoch for grace cases, then idle tail tick.
+    assert_eq!(r2_wait_recv(&at_rx, &format!("{scenario}:tick4")), 4);
+    if case.expects_grace_on_boundary_tick() {
+        let resp_res = wait_for_response(&alice_sock, Duration::from_secs(2))
+            .unwrap_or_else(|| panic!("[{scenario}] missing resumed response"));
+        match resp_res.payload.unwrap() {
+            server_packet::Payload::Response(r) => {
+                assert_eq!(r.status, "resumed", "[{scenario}] expected resumed");
+                assert_ne!(r.session_epoch, epoch_1, "[{scenario}] resume must renew epoch");
+            }
+            _ => panic!("[{scenario}] expected resumed response"),
+        }
+    }
+    push_schedule(&sample_schedule, vec![t0 + Duration::from_millis(5_310)]);
+    go_tx.send(()).unwrap();
+
+    // Tick 5 latch: verify sibling condition & R2-04 Observation Point 3 BEFORE destroying A!
+    assert_eq!(r2_wait_recv(&at_rx, &format!("{scenario}:tick5")), 5);
+    if let Some(var) = with_sibling {
+        let dl = Instant::now() + Duration::from_secs(4);
+        match var {
+            "normal_b" | "different_map_b" => {
+                while Instant::now() < dl {
+                    if mgr.room_summary(2).is_some_and(|s| s.metrics.ticks_executed >= 2) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(mgr.room_summary(2).unwrap().metrics.ticks_executed >= 2);
+            }
+            "saturated_queue_b" => {
+                r2_probe_saturated_b(&mgr, server_addr, 9003, &format!("{scenario}:obs3_after_tick4"));
+            }
+            "autosave_fail_b" => {
+                while Instant::now() < dl {
+                    if b_autosave_fails.load(Ordering::Acquire) >= 1
+                        && mgr.room_summary(2).is_some_and(|s| s.metrics.capture_failed)
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(b_autosave_fails.load(Ordering::Acquire) >= 1);
+                assert!(mgr.room_summary(2).unwrap().metrics.capture_failed);
+            }
+            "fatal_lua_b" => {
+                while Instant::now() < dl {
+                    if mgr.finished_history().iter().any(|o| o.room_id == 2 && o.reason.is_fatal()) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(mgr.finished_history().iter().any(|o| o.room_id == 2 && o.reason.is_fatal()));
+            }
+            _ => {}
+        }
+    }
+
+    // Verify Room A itself had ZERO queue drops and ZERO capture failures.
+    let s_a = mgr.room_summary(1).unwrap();
+    assert_eq!(s_a.metrics.ingress_queue_dropped, 0, "[{scenario}] A must have 0 drops");
+    assert!(!s_a.metrics.capture_failed, "[{scenario}] A must have healthy capture");
+
+    // Destroy Room A synchronously while paused at tick 5 so final_tick == Some(4).
+    let mgr_d = Arc::clone(&mgr);
+    let destroy_th = thread::spawn(move || mgr_d.destroy_room(1));
+    let w_dl = Instant::now() + Duration::from_secs(3);
+    while mgr.is_routed(1) && Instant::now() < w_dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!mgr.is_routed(1), "[{scenario}] A route must be withdrawn before release");
+    let _ = go_tx.send(());
+    let o_a = destroy_th.join().unwrap().unwrap();
+    let _ = b_rel_tx.send(());
+    mgr.shutdown_all();
+
+    assert!(!a_barrier_failed.load(Ordering::Acquire), "[{scenario}] Room A barrier timed out");
+    assert!(!b_barrier_failed.load(Ordering::Acquire), "[{scenario}] Room B barrier timed out");
+    assert_eq!(o_a.final_tick, Some(4), "[{scenario}] unexpected final_tick");
+    assert!(!o_a.has_error, "[{scenario}] Room A outcome must be error-free");
+
+    let replay_path = ra.replay_path.unwrap();
+    let ver = run_verify_cli(&[
+        "--replay",
+        &replay_path,
+        "--embedded-only",
+        "--verify",
+        "--expect-final-tick",
+        "4",
+    ]);
+    assert!(
+        ver.status.success(),
+        "[{scenario}] verify failed: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+
+    let (_, stop_movement_ticks, checkpoint_ticks) = r2_replay_and_inspect(&replay_path, 60, 4);
+    if case.expects_grace_on_boundary_tick() {
+        assert_eq!(stop_movement_ticks, vec![1], "[{scenario}] expected 1 StopMovement at tick 1");
+        assert!(checkpoint_ticks.contains(&1), "[{scenario}] expected grace checkpoint at tick 1");
+    } else {
+        assert!(stop_movement_ticks.is_empty(), "[{scenario}] unexpected StopMovement: {stop_movement_ticks:?}");
+        assert!(!checkpoint_ticks.contains(&1), "[{scenario}] unexpected grace checkpoint at tick 1");
+    }
+
+    R2RunResult {
+        hashes: hashes.lock().unwrap().clone(),
+        replay_path,
+        final_tick: 4,
+        stop_movement_ticks,
+        checkpoint_ticks,
+    }
+}
+
+#[test]
+fn test_r2_04_saturated_b_overlap_three_observation_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = r2_run_room_a_scenario(dir.path(), 4, FifoBoundaryCase::ValidPingAtNPlus1, None);
+    let (iso_rep, _, _) = r2_replay_and_inspect(&iso.replay_path, 60, iso.final_tick);
+    assert_eq!(iso.hashes, iso_rep);
+
+    let acc = r2_run_room_a_scenario(
+        dir.path(),
+        4,
+        FifoBoundaryCase::ValidPingAtNPlus1,
+        Some("saturated_queue_b"),
+    );
+    let (acc_rep, _, _) = r2_replay_and_inspect(&acc.replay_path, 60, acc.final_tick);
+    assert_eq!(iso.hashes, acc.hashes);
+    assert_eq!(iso.hashes, acc_rep);
+    assert_eq!(iso.stop_movement_ticks, acc.stop_movement_ticks);
+    assert_eq!(iso.checkpoint_ticks, acc.checkpoint_ticks);
+}
+
+#[test]
+fn test_r2_05_full_42_run_fifo_boundary_four_way_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let variations = [
+        "normal_b",
+        "saturated_queue_b",
+        "different_map_b",
+        "autosave_fail_b",
+        "recreate_b",
+        "fatal_lua_b",
+    ];
+    let cases = [
+        FifoBoundaryCase::ValidPingAtN,
+        FifoBoundaryCase::ValidPingAtNPlus1,
+        FifoBoundaryCase::InvalidEpochAtNValidAtNPlus1,
+    ];
+
+    let mut live_runs = 0usize;
+    let mut four_way_comparisons = 0usize;
+
+    for budget in [256usize, 4usize] {
+        for case in cases {
+            let iso = r2_run_room_a_scenario(dir.path(), budget, case, None);
+            let (iso_rep, iso_stops, iso_cps) = r2_replay_and_inspect(&iso.replay_path, 60, iso.final_tick);
+            assert_eq!(
+                iso.hashes, iso_rep,
+                "N={budget} case={} isolated live vs replay mismatch",
+                case.label()
+            );
+            live_runs += 1;
+
+            for var in variations {
+                let acc = r2_run_room_a_scenario(dir.path(), budget, case, Some(var));
+                let (acc_rep, acc_stops, acc_cps) = r2_replay_and_inspect(&acc.replay_path, 60, acc.final_tick);
+                assert_eq!(iso.hashes.len(), acc.hashes.len());
+                for t in 0..iso.hashes.len() {
+                    assert_eq!(
+                        iso.hashes[t], acc.hashes[t],
+                        "N={budget} case={} var={var} tick={t}: iso live vs acc live",
+                        case.label()
+                    );
+                    assert_eq!(
+                        iso.hashes[t], acc_rep[t],
+                        "N={budget} case={} var={var} tick={t}: iso live vs acc replay",
+                        case.label()
+                    );
+                }
+                assert_eq!(iso_stops, acc_stops, "N={budget} case={} var={var}: StopMovement mismatch", case.label());
+                assert_eq!(iso_cps, acc_cps, "N={budget} case={} var={var}: checkpoint ticks mismatch", case.label());
+                live_runs += 1;
+                four_way_comparisons += 1;
+            }
+        }
+    }
+
+    assert_eq!(live_runs, 42, "expected 42 live runs (6 isolated + 36 accompanied)");
+    assert_eq!(four_way_comparisons, 36, "expected 36 four-way comparisons");
+}
