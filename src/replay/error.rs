@@ -143,6 +143,16 @@ pub enum ReplayError {
         message: String,
     },
     Unverifiable(String),
+    DuplicateCheckpoint {
+        tick: u64,
+        occurrences: usize,
+    },
+    CoverageMismatch {
+        expected_final_tick: u64,
+        max_checkpoint_tick: u64,
+        has_expected_checkpoint: bool,
+        max_frame_tick: Option<u64>,
+    },
     ScriptMismatch {
         source: String,
         expected_hash: String,
@@ -185,6 +195,25 @@ impl fmt::Display for ReplayError {
                 _ => write!(f, "{message}"),
             },
             ReplayError::Unverifiable(msg) => write!(f, "{msg}"),
+            ReplayError::DuplicateCheckpoint { tick, occurrences } => write!(
+                f,
+                "Duplicate checkpoint at tick {tick} ({occurrences} occurrences)"
+            ),
+            ReplayError::CoverageMismatch {
+                expected_final_tick,
+                max_checkpoint_tick,
+                has_expected_checkpoint,
+                max_frame_tick,
+            } => {
+                let frame_info = match max_frame_tick {
+                    Some(ft) => format!(", max_frame_tick={ft}"),
+                    None => String::new(),
+                };
+                write!(
+                    f,
+                    "Coverage mismatch: expected_final_tick={expected_final_tick}, max_checkpoint_tick={max_checkpoint_tick}, has_expected_checkpoint={has_expected_checkpoint}{frame_info}"
+                )
+            }
             ReplayError::ScriptMismatch {
                 source,
                 expected_hash,

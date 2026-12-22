@@ -38,6 +38,7 @@ fn print_help() {
     println!("  --record-csv <FILE>          Capture per-tick/per-entity CSV telemetry during live match");
     println!("  --replay <FILE>              Load and execute a .loci replay file");
     println!("  --verify                     Run headless deterministic replay verification");
+    println!("  --expect-final-tick <N>      Require terminal checkpoint coverage at zero-based tick N (requires --replay and --verify)");
     println!("  --export-csv <FILE>          Export per-tick/per-entity CSV telemetry from a --replay file");
     println!("  --checkpoint-interval <N>    Checkpoint frequency in ticks (default: 60)");
     println!("  --seed <N>                   Random PRNG seed for match instance (default: 42)");
@@ -105,6 +106,28 @@ fn parse_positive_u32(raw: &str, flag: &str) -> u32 {
             process::exit(1);
         }
     }
+}
+
+fn parse_expected_final_tick(raw: &str) -> Result<u64, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "--expect-final-tick requires a non-negative decimal integer (got '{raw}')"
+        ));
+    }
+    raw.parse::<u64>().map_err(|_| {
+        format!("--expect-final-tick value '{raw}' overflows u64")
+    })
+}
+
+fn validate_expect_final_tick_args(
+    expect_final_tick: Option<u64>,
+    has_replay: bool,
+    verify_mode: bool,
+) -> Result<(), String> {
+    if expect_final_tick.is_some() && (!has_replay || !verify_mode) {
+        return Err("--expect-final-tick requires both --replay <FILE> and --verify".to_string());
+    }
+    Ok(())
 }
 
 fn validate_replay_script_args(
@@ -299,6 +322,7 @@ fn main() {
     let mut record_csv_file: Option<String> = None;
     let mut replay_file: Option<String> = None;
     let mut verify_mode = false;
+    let mut expect_final_tick: Option<u64> = None;
     let mut export_csv_file: Option<String> = None;
     let mut checkpoint_interval: u64 = 60;
     let mut seed: u64 = 42;
@@ -399,6 +423,21 @@ fn main() {
             "--verify" => {
                 verify_mode = true;
                 i += 1;
+            }
+            "--expect-final-tick" => {
+                if expect_final_tick.is_some() {
+                    eprintln!("Error: --expect-final-tick may only be specified once");
+                    process::exit(1);
+                }
+                let raw = next_arg(&args, i, "--expect-final-tick");
+                match parse_expected_final_tick(raw) {
+                    Ok(v) => expect_final_tick = Some(v),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    }
+                }
+                i += 2;
             }
             "--export-csv" => {
                 export_csv_file = Some(next_arg(&args, i, "--export-csv").to_string());
@@ -520,7 +559,16 @@ fn main() {
             }
         };
 
-    // 1. Validation for --verify / --export-csv
+    // 1. Validation for --verify / --expect-final-tick / --export-csv
+    if let Err(e) = validate_expect_final_tick_args(
+        expect_final_tick,
+        replay_file.is_some(),
+        verify_mode,
+    ) {
+        log_error!("CLI", "{e}");
+        logging::flush();
+        process::exit(1);
+    }
     if verify_mode && replay_file.is_none() {
         log_error!(
             "CLI",
@@ -574,6 +622,13 @@ fn main() {
                     logging::flush();
                     process::exit(1);
                 }
+                if let Some(expected_tick) = expect_final_tick
+                    && let Err(e) = player.validate_terminal_coverage(expected_tick)
+                {
+                    log_error!("Verify", "❌ {}", e);
+                    logging::flush();
+                    process::exit(1);
+                }
                 let mut instance = match build_replay_instance(
                     &player,
                     &custom_scripts_dir,
@@ -589,7 +644,16 @@ fn main() {
                 };
                 match player.verify_determinism_with_instance(&mut instance) {
                     Ok(report) => {
-                        log_info!("Verify", "✅ {}", report);
+                        if let Some(expected_tick) = expect_final_tick {
+                            log_info!(
+                                "Verify",
+                                "✅ {} (terminal coverage verified at tick {})",
+                                report,
+                                expected_tick
+                            );
+                        } else {
+                            log_info!("Verify", "✅ {}", report);
+                        }
                     }
                     Err(err) => {
                         log_error!("Verify", "❌ {}", err);
@@ -975,7 +1039,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_access_token, validate_replay_script_args, validate_startup_cli};
+    use super::{
+        parse_expected_final_tick, resolve_access_token, validate_expect_final_tick_args,
+        validate_replay_script_args, validate_startup_cli,
+    };
     use loci2d::config::ServerConfig;
 
     #[test]
@@ -1041,5 +1108,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_r406_expect_final_tick_cli_parsing_and_guards() {
+        assert_eq!(parse_expected_final_tick("0").unwrap(), 0);
+        assert_eq!(parse_expected_final_tick("5400").unwrap(), 5400);
+        assert!(parse_expected_final_tick("").is_err());
+        assert!(parse_expected_final_tick("-1").is_err());
+        assert!(parse_expected_final_tick("+1").is_err());
+        assert!(parse_expected_final_tick("12a").is_err());
+        assert!(parse_expected_final_tick("99999999999999999999999999999").is_err());
+
+        assert!(validate_expect_final_tick_args(None, false, false).is_ok());
+        assert!(validate_expect_final_tick_args(Some(2), true, true).is_ok());
+        assert!(validate_expect_final_tick_args(Some(2), false, true).is_err());
+        assert!(validate_expect_final_tick_args(Some(2), true, false).is_err());
+        assert!(validate_expect_final_tick_args(Some(2), false, false).is_err());
     }
 }
