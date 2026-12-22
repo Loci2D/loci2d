@@ -60,6 +60,9 @@ fn print_help() {
     println!("  --quiet, -q                  Shortcut for --log-level warn");
     println!("  --log-file <PATH>            Write structured logs and RoomOutcome audits (always persisted regardless of log level; write/flush error exits 1)");
     println!("  --help, -h                   Show this help message");
+    println!();
+    println!("Note: surrounding whitespace is ignored when checking whether a value matches a reserved option.");
+    println!("Accepted paths retain original spaces (use e.g. --record ./--no-record for option-like filenames).");
 }
 
 fn resolve_access_token(
@@ -525,7 +528,7 @@ fn main() {
                 print_help();
                 return;
             }
-            arg if arg.starts_with("--access-token=") => {
+            arg if arg.trim().starts_with("--access-token=") => {
                 eprintln!(
                     "Error: Unsupported syntax for --access-token: use '--access-token <CODE>'"
                 );
@@ -551,47 +554,40 @@ fn main() {
         process::exit(1);
     }
 
-    if let Some(ref path) = log_file_path
-        && let Err(e) = logging::set_log_file(path)
-    {
-        eprintln!("Error: Failed to open log file '{}': {}", path, e);
-        process::exit(1);
-    }
-
     let resolved_access_token =
         match resolve_access_token(access_token_opt.clone(), generate_access_token) {
             Ok(val) => val,
             Err(e) => {
                 eprintln!("Error: {}", e);
-                logging::flush();
                 process::exit(1);
             }
         };
 
-    // 1. Validation for --verify / --expect-final-tick / --export-csv
+    // 1. Validation for --verify / --expect-final-tick / --export-csv (before opening --log-file).
     if let Err(e) = validate_expect_final_tick_args(
         expect_final_tick,
         replay_file.is_some(),
         verify_mode,
     ) {
-        log_error!("CLI", "{e}");
-        logging::flush();
+        eprintln!("Error: {e}");
         process::exit(1);
     }
     if verify_mode && replay_file.is_none() {
-        log_error!(
-            "CLI",
-            "--verify requires a replay file specified via --replay <FILE>"
-        );
-        logging::flush();
+        eprintln!("Error: --verify requires a replay file specified via --replay <FILE>");
         process::exit(1);
     }
     if export_csv_file.is_some() && replay_file.is_none() {
-        log_error!(
-            "CLI",
-            "--export-csv requires a replay file specified via --replay <FILE>"
-        );
-        logging::flush();
+        eprintln!("Error: --export-csv requires a replay file specified via --replay <FILE>");
+        process::exit(1);
+    }
+
+    // For offline replay modes, open log file now that offline args are validated.
+    let is_offline_mode = replay_file.is_some() || verify_mode || export_csv_file.is_some();
+    if is_offline_mode
+        && let Some(ref path) = log_file_path
+        && let Err(e) = logging::set_log_file(path)
+    {
+        eprintln!("Error: Failed to open log file '{}': {}", path, e);
         process::exit(1);
     }
 
@@ -865,7 +861,14 @@ fn main() {
         std::io::stdout().is_terminal(),
     ) {
         eprintln!("Error: {e}");
-        logging::flush();
+        process::exit(1);
+    }
+
+    // R3-02: Open --log-file ONLY AFTER all live startup validations pass.
+    if let Some(ref path) = log_file_path
+        && let Err(e) = logging::set_log_file(path)
+    {
+        eprintln!("Error: Failed to open log file '{}': {}", path, e);
         process::exit(1);
     }
 

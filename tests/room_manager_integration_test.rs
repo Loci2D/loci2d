@@ -5655,6 +5655,36 @@ fn test_r2_02_option_value_sanitization_and_ambiguity_matrix() {
         ("tick_rate_tok", vec!["--tick-rate".into(), "--access-token".into(), marker.into()]),
         ("expect_raw", vec!["--replay".into(), "x.loci".into(), "--verify".into(), "--expect-final-tick".into(), marker.into()]),
         ("replays_dir_eq", vec!["--replays-dir".into(), eq_tok.clone()]),
+        // R3-02: surrounding ASCII / tab / Unicode U+00A0 whitespace around reserved options.
+        ("map_sp_eq", vec!["--map".into(), format!(" {eq_tok}")]),
+        ("map_tab_eq", vec!["--map".into(), format!("\t{eq_tok}\t")]),
+        ("map_nbsp_eq", vec!["--map".into(), format!("\u{00a0}{eq_tok}\u{00a0}")]),
+        ("map_sp_gen", vec!["--map".into(), " --generate-access-token ".into()]),
+        ("tok_sp_gen", vec!["--access-token".into(), "  --generate-access-token".into()]),
+        ("tok_sp_map", vec!["--access-token".into(), "  --map  ".into()]),
+        ("tok_ws_only", vec!["--access-token".into(), "   \t  ".into()]),
+        ("log_file_sp_eq", vec!["--log-file".into(), format!(" {eq_tok}")]),
+        // R3-02: auth conflict with --log-file in both orders must NOT create log file or dir!
+        (
+            "log_conflict_1",
+            vec![
+                "--log-file".into(),
+                dir.path().join("must_not_create_log_1/s.log").to_str().unwrap().to_string(),
+                "--access-token".into(),
+                marker.into(),
+                "--generate-access-token".into(),
+            ],
+        ),
+        (
+            "log_conflict_2",
+            vec![
+                "--generate-access-token".into(),
+                "--access-token".into(),
+                marker.into(),
+                "--log-file".into(),
+                dir.path().join("must_not_create_log_2/s.log").to_str().unwrap().to_string(),
+            ],
+        ),
     ];
     for (label, args) in cli_cases {
         let out = Command::new(bin)
@@ -5739,6 +5769,41 @@ fn test_r2_02_option_value_sanitization_and_ambiguity_matrix() {
         String::from_utf8_lossy(&ok_out.stderr)
     );
     assert!(hyphen_replay.exists());
+
+    // 4. R3-02 positive controls: spaced `--record ' partida.loci '` preserves exact filename,
+    //    `--map ' arena '` trims map name, and `--record ./--no-record` accepts option-like filename.
+    let spaced_replay = dir.path().join(" partida.loci ");
+    let literal_opt_replay = dir.path().join("--no-record");
+    for target in [&spaced_replay, &literal_opt_replay] {
+        let arg = if target == &literal_opt_replay {
+            "./--no-record".to_string()
+        } else {
+            " partida.loci ".to_string()
+        };
+        let out = Command::new(bin)
+            .args([
+                "--map",
+                " arena ",
+                "--script-path",
+                "./--teste.lua",
+                "--record",
+                &arg,
+            ])
+            .current_dir(dir.path())
+            .env("BIND_ADDR", "127.0.0.1:0")
+            .env("LOCI_LOG", "error")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "R3-02 positive control '{arg}' failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(target.exists(), "expected exact filename preserved for '{arg}'");
+        let player = ReplayPlayer::load_from_file(target).unwrap();
+        assert_eq!(player.header().map_name, "arena");
+    }
 }
 
 // ============================================================================

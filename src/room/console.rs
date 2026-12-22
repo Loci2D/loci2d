@@ -425,31 +425,39 @@ pub fn extract_option_value<'a>(
     let Some(val) = next else {
         return Err(format!("{flag} requires a value"));
     };
-    if val.starts_with("--access-token=") {
+    let candidate = val.trim();
+    if candidate.starts_with("--access-token=") {
         return Err(
             "Unsupported syntax for --access-token: use '--access-token <CODE>'".to_string(),
         );
     }
-    if reserved_options.contains(&val) {
-        return Err(format!("{flag} requires a value, not option '{val}'"));
+    if reserved_options.contains(&candidate) {
+        return Err(format!("{flag} requires a value, not a reserved option"));
     }
+    // Preserve the original raw value (including leading/trailing/internal spaces for paths).
     Ok(val)
 }
 
 /// Validates a `--access-token` value without ever echoing the secret or raw value.
+/// Trims surrounding whitespace BEFORE checking empty and leading-hyphen/option syntax (R3-02).
 pub fn validate_access_token_value(raw: Option<&str>) -> Result<String, String> {
     let Some(val) = raw else {
         return Err("--access-token requires a non-empty value".to_string());
     };
-    if val.starts_with('-') {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err("--access-token cannot be empty or whitespace-only".to_string());
+    }
+    if trimmed.starts_with("--access-token=") {
+        return Err(
+            "Unsupported syntax for --access-token: use '--access-token <CODE>'".to_string(),
+        );
+    }
+    if trimmed.starts_with('-') {
         return Err(
             "--access-token requires a value, not another flag (use '--access-token <CODE>')"
                 .to_string(),
         );
-    }
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return Err("--access-token cannot be empty or whitespace-only".to_string());
     }
     Ok(trimmed.to_string())
 }

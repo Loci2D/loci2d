@@ -320,6 +320,8 @@ OPTIONS:
   --help, -h                   Show this help message
 ```
 
+The CLI ignores surrounding whitespace when checking whether a value matches a reserved option. Accepted paths retain their original spaces. If a filename matches an option, use an explicit path such as `--record ./--no-record`.
+
 ---
 
 ## AI-Assisted Development

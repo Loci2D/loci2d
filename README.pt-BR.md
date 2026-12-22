@@ -320,6 +320,8 @@ OPÇÕES:
   --help, -h                   Exibe esta mensagem de ajuda
 ```
 
+Ao verificar se um valor coincide com uma opção reservada, a CLI desconsidera espaços nas extremidades. Os caminhos aceitos preservam os espaços originais. Para usar um arquivo cujo nome coincide com uma opção, informe um caminho explícito, como `--record ./--no-record`.
+
 ---
 
 ## Desenvolvimento Assistido por IA
