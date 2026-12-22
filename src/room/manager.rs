@@ -16,7 +16,8 @@ use crate::room::capture::{
 use crate::room::metrics::{RoomLifecycleState, RoomMetrics, RoomMetricsSnapshot};
 use crate::room::outcome::{
     CaptureSummary, FatalStage, FinalWriteStatus, GameLoopOutcome, RoomCompletion, RoomOutcome,
-    SinkCaptureSummary, TerminationReason, log_room_outcome, now_utc_ms,
+    SinkCaptureSummary, TerminationReason, emit_audit_failure_stderr, log_room_outcome,
+    now_utc_ms,
 };
 use crate::room::telemetry::{
     SessionTelemetryTracker, SessionTelemetryWriter, TelemetryFaultHook,
@@ -323,6 +324,10 @@ struct ManagerState {
     finished_history: VecDeque<RoomOutcome>,
 }
 
+/// Optional custom sink for persisting `RoomOutcome` audit records in tests (R-08).
+#[doc(hidden)]
+pub type AuditSink = Arc<dyn Fn(&RoomOutcome) -> Result<(), String> + Send + Sync>;
+
 struct SharedManager {
     config: RoomManagerConfig,
     server_run_id: String,
@@ -330,6 +335,8 @@ struct SharedManager {
     routing_table: Arc<RwLock<RoutingTable>>,
     edge_metrics: Arc<EdgeMetrics>,
     has_capture_or_fatal_error: Arc<AtomicBool>,
+    has_audit_error: Arc<AtomicBool>,
+    audit_sink: AuditSink,
     state: Mutex<ManagerState>,
     state_cv: Condvar,
     reaper_tx: Sender<ReaperMsg>,
@@ -339,6 +346,10 @@ impl SharedManager {
     fn latch_global_error(&self) {
         self.has_capture_or_fatal_error
             .store(true, Ordering::Release);
+    }
+
+    fn latch_audit_error(&self) {
+        self.has_audit_error.store(true, Ordering::Release);
     }
 
     fn withdraw_route(&self, room_id: u64, match_seq: u64) {
@@ -497,9 +508,12 @@ impl SharedManager {
             }
         };
 
-        // Log and wake waiters strictly outside locks.
-        if let Some(ref outcome) = outcome_opt {
-            log_room_outcome(outcome);
+        // Audit persistence, logging, and waiter wakeup strictly outside locks (R-08 Option B).
+        if let Some(ref outcome) = outcome_opt
+            && let Err(cause) = (self.audit_sink)(outcome)
+        {
+            emit_audit_failure_stderr(outcome, &cause);
+            self.latch_audit_error();
         }
         for waiter in waiters {
             let _ = waiter.send(outcome_opt.clone());
@@ -648,6 +662,15 @@ pub struct RoomManager {
 
 impl RoomManager {
     pub fn start(socket: Arc<UdpSocket>, config: RoomManagerConfig) -> Result<Self, String> {
+        Self::start_with_audit_sink(socket, config, Arc::new(log_room_outcome))
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_audit_sink(
+        socket: Arc<UdpSocket>,
+        config: RoomManagerConfig,
+        audit_sink: AuditSink,
+    ) -> Result<Self, String> {
         config.validate()?;
         let rate_limiter = IpRateLimiter::new(
             config.rate_limit_pps,
@@ -665,6 +688,8 @@ impl RoomManager {
             routing_table: Arc::clone(&routing_table),
             edge_metrics: Arc::clone(&edge_metrics),
             has_capture_or_fatal_error: Arc::new(AtomicBool::new(false)),
+            has_audit_error: Arc::new(AtomicBool::new(false)),
+            audit_sink,
             state: Mutex::new(ManagerState {
                 admission_open: true,
                 shutdown_in_progress: false,
@@ -718,6 +743,17 @@ impl RoomManager {
 
     pub fn has_capture_or_fatal_error(&self) -> bool {
         self.shared.has_capture_or_fatal_error.load(Ordering::Acquire)
+    }
+
+    /// Returns whether persisting any configured `RoomOutcome` audit line failed (R-08).
+    /// Kept distinct from capture failures and match termination reasons.
+    pub fn has_audit_error(&self) -> bool {
+        self.shared.has_audit_error.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the process must exit with code `1` on shutdown.
+    pub fn should_exit_nonzero(&self) -> bool {
+        self.has_capture_or_fatal_error() || self.has_audit_error()
     }
 
     pub fn edge_metrics_snapshot(&self) -> EdgeMetricsSnapshot {
@@ -1317,23 +1353,19 @@ impl RoomManager {
     }
 
     pub fn set_default_room(&self, room_id: u64) -> Result<(), RoomError> {
-        let (match_seq, has_token) = {
-            let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = st.active_rooms.get(&room_id) else {
-                return Err(RoomError::NotFound(room_id));
-            };
-            if entry.state != RoomLifecycleState::Running {
-                return Err(RoomError::RoomNotRunning(room_id));
-            }
-            (entry.match_seq, entry.has_access_token)
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = st.active_rooms.get(&room_id) else {
+            return Err(RoomError::NotFound(room_id));
         };
-
-        if self.shared.config.playtest && !has_token {
+        if entry.state != RoomLifecycleState::Running {
+            return Err(RoomError::RoomNotRunning(room_id));
+        }
+        if self.shared.config.playtest && !entry.has_access_token {
             return Err(RoomError::PlaytestPolicyViolation(format!(
                 "Room {room_id} has no access_token configured"
             )));
         }
-
+        let match_seq = entry.match_seq;
         let mut rt = self
             .shared
             .routing_table
@@ -1364,13 +1396,13 @@ impl RoomManager {
     }
 
     pub fn list_rooms(&self) -> Vec<ActiveRoomSummary> {
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let default_gen = self
             .shared
             .routing_table
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .default_generation();
-        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.active_rooms
             .values()
             .map(|e| ActiveRoomSummary {

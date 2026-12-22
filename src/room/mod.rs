@@ -15,14 +15,14 @@ pub use console::{
     execute_console_line,
 };
 pub use manager::{
-    ActiveRoomSummary, CreatedRoom, MAX_FINISHED_HISTORY, RoomCreateSpec, RoomError,
+    ActiveRoomSummary, AuditSink, CreatedRoom, MAX_FINISHED_HISTORY, RoomCreateSpec, RoomError,
     RoomManager, RoomManagerConfig, RoomTestHooks,
 };
 pub use metrics::{RoomLifecycleState, RoomMetrics, RoomMetricsSnapshot};
 pub use outcome::{
     CaptureErrorDetail, CaptureStage, CaptureStatus, CaptureSummary, FatalStage, FinalWriteStatus,
     GameLoopOutcome, RoomCompletion, RoomOutcome, SinkCaptureSummary, TerminationReason,
-    log_room_outcome, sanitize_error_cause,
+    emit_audit_failure_stderr, log_room_outcome, sanitize_error_cause,
 };
 pub use telemetry::{
     PongOutcome, SessionEpochSummary, SessionTelemetryTracker, SessionTelemetryWriter,

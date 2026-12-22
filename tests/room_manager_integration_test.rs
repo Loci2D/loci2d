@@ -2224,3 +2224,310 @@ fn test_r09_capture_status_consistent_across_console_and_outcome() {
 
     mgr.shutdown_all();
 }
+
+// ============================================================================
+// R-08 — Level-independent RoomOutcome audit persistence & failure handling
+// ============================================================================
+#[test]
+fn test_r08_audit_sink_failure_keeps_capture_ok_and_exits_nonzero() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let sink_calls = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&sink_calls);
+    let audit_sink: loci2d::room::AuditSink = Arc::new(move |outcome| {
+        sc.fetch_add(1, Ordering::Relaxed);
+        if outcome.room_id == 1 {
+            Err("simulated audit write/flush error".to_string())
+        } else {
+            Ok(())
+        }
+    });
+
+    let mgr = RoomManager::start_with_audit_sink(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+        audit_sink,
+    )
+    .unwrap();
+
+    let r1 = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: "audit_fail".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let r2 = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(2),
+            map_name: "audit_ok".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let o1 = mgr.destroy_room(r1.room_id).unwrap();
+    assert!(!o1.has_error);
+    assert!(o1.format_log_line().contains("capture=ok"));
+    assert!(mgr.has_audit_error());
+    assert!(!mgr.has_capture_or_fatal_error());
+    assert!(mgr.should_exit_nonzero());
+
+    // Sibling room stays completely healthy and still runs to completion.
+    let o2 = mgr.destroy_room(r2.room_id).unwrap();
+    assert!(!o2.has_error);
+    assert!(o2.format_log_line().contains("capture=ok"));
+    assert_eq!(sink_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(mgr.finished_history().len(), 2);
+
+    mgr.shutdown_all();
+}
+
+#[test]
+fn test_r08_cli_log_levels_append_and_startup_log_open_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let healthy_script = dir.path().join("end_tick0.lua");
+    std::fs::write(
+        &healthy_script,
+        "function on_tick(tick) if tick == 0 then Loci.Commands.end_match(\"ok\") end end\n",
+    )
+    .unwrap();
+    let fatal_script = dir.path().join("fatal_tick0.lua");
+    std::fs::write(
+        &fatal_script,
+        "function on_tick(tick) if tick == 0 then error(\"fatal_audit\") end end\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+
+    // 1. Startup error when --log-file points to a directory -> exit 1.
+    let bad_log_out = Command::new(bin)
+        .args(["--log-file", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_log_out.status.code(), Some(1));
+
+    // 2. All console log levels persist RoomOutcome to --log-file while respecting console gating.
+    let shared_append_log = dir.path().join("append.log");
+    let cases: Vec<(&[&str], bool, bool)> = vec![
+        (&["--log-level", "trace"], true, true),
+        (&["--log-level", "debug"], true, true),
+        (&["--log-level", "info"], true, true),
+        (&["--log-level", "warn"], false, true),
+        (&["--quiet"], false, true),
+        (&["--log-level", "error"], false, true),
+        (&["--log-level", "off"], false, false),
+    ];
+
+    for (idx, (level_args, healthy_console, fatal_console)) in cases.iter().enumerate() {
+        let log_h = dir.path().join(format!("healthy_{idx}.log"));
+        let out_h = Command::new(bin)
+            .args(*level_args)
+            .args([
+                "--script-path",
+                healthy_script.to_str().unwrap(),
+                "--tick-rate",
+                "60",
+                "--log-file",
+                log_h.to_str().unwrap(),
+            ])
+            .env("BIND_ADDR", "127.0.0.1:0")
+            .env_remove("LOCI_LOG")
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap();
+        assert_eq!(out_h.status.code(), Some(0));
+        let h_file = std::fs::read_to_string(&log_h).unwrap();
+        assert_eq!(
+            h_file.matches("[RoomOutcome]").count(),
+            1,
+            "healthy {:?} must persist exactly 1 RoomOutcome in log file",
+            level_args
+        );
+        let h_console = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out_h.stdout),
+            String::from_utf8_lossy(&out_h.stderr)
+        );
+        assert_eq!(
+            h_console.contains("[RoomOutcome]"),
+            *healthy_console,
+            "healthy {:?} console gating mismatch",
+            level_args
+        );
+
+        let log_f = dir.path().join(format!("fatal_{idx}.log"));
+        let out_f = Command::new(bin)
+            .args(*level_args)
+            .args([
+                "--script-path",
+                fatal_script.to_str().unwrap(),
+                "--tick-rate",
+                "60",
+                "--log-file",
+                log_f.to_str().unwrap(),
+            ])
+            .env("BIND_ADDR", "127.0.0.1:0")
+            .env_remove("LOCI_LOG")
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap();
+        assert_eq!(out_f.status.code(), Some(1));
+        let f_file = std::fs::read_to_string(&log_f).unwrap();
+        assert_eq!(
+            f_file.matches("[RoomOutcome]").count(),
+            1,
+            "fatal {:?} must persist exactly 1 RoomOutcome in log file",
+            level_args
+        );
+        let f_console = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out_f.stdout),
+            String::from_utf8_lossy(&out_f.stderr)
+        );
+        assert_eq!(
+            f_console.contains("[RoomOutcome]"),
+            *fatal_console,
+            "fatal {:?} console gating mismatch",
+            level_args
+        );
+    }
+
+    // 3. Restarting with the same --log-file appends outcomes from both runs.
+    for _ in 0..2 {
+        let out = Command::new(bin)
+            .args([
+                "--log-level",
+                "off",
+                "--script-path",
+                healthy_script.to_str().unwrap(),
+                "--tick-rate",
+                "60",
+                "--log-file",
+                shared_append_log.to_str().unwrap(),
+            ])
+            .env("BIND_ADDR", "127.0.0.1:0")
+            .env_remove("LOCI_LOG")
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+    }
+    let appended = std::fs::read_to_string(&shared_append_log).unwrap();
+    assert_eq!(appended.matches("[RoomOutcome]").count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_r08_cli_dev_full_audit_failure_at_off_emits_stderr_and_exits_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let healthy_script = dir.path().join("end_tick0.lua");
+    std::fs::write(
+        &healthy_script,
+        "function on_tick(tick) if tick == 0 then Loci.Commands.end_match(\"ok\") end end\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+    let out = Command::new(bin)
+        .args([
+            "--log-level",
+            "off",
+            "--script-path",
+            healthy_script.to_str().unwrap(),
+            "--tick-rate",
+            "60",
+            "--log-file",
+            "/dev/full",
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env_remove("LOCI_LOG")
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[AuditError]"),
+        "expected direct [AuditError] on stderr even at --log-level off, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_r08_cli_more_than_64_matches_recovered_from_log_file_at_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let end_script = dir.path().join("end_fast.lua");
+    std::fs::write(
+        &end_script,
+        "function on_tick(tick) if tick == 0 then Loci.Commands.end_match(\"ok\") end end\n",
+    )
+    .unwrap();
+    let log_path = dir.path().join("many_matches.log");
+    let bin = env!("CARGO_BIN_EXE_loci2d");
+    let mut child = Command::new(bin)
+        .args([
+            "--multi-room",
+            "--no-record",
+            "--no-default-room",
+            "--max-rooms",
+            "70",
+            "--tick-rate",
+            "120",
+            "--log-level",
+            "off",
+            "--log-file",
+            log_path.to_str().unwrap(),
+        ])
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env_remove("LOCI_LOG")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (created_tx, created_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("[Room] Created room_id=") {
+                let _ = created_tx.send(());
+            }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for i in 0..66 {
+            writeln!(
+                stdin,
+                "create-room --script-path {} --no-record",
+                end_script.to_str().unwrap()
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+            created_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("timed out waiting for room {i} creation"));
+        }
+        // Repeated history queries must NOT duplicate audit lines in --log-file.
+        writeln!(stdin, "rooms --history").unwrap();
+        writeln!(stdin, "rooms --history").unwrap();
+        writeln!(stdin, "stop").unwrap();
+        stdin.flush().unwrap();
+    }
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    let outcome_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("[RoomOutcome]"))
+        .collect();
+    assert_eq!(
+        outcome_lines.len(),
+        66,
+        "every single one of 66 published matches must appear once in --log-file even after >64 eviction"
+    );
+}

@@ -310,7 +310,7 @@ OPÇÕES:
   --log-level <NÍVEL>          Define verbosidade: off, error, warn, info, debug, trace (ou env LOCI_LOG)
   --verbose, -v                Atalho para --log-level debug
   --quiet, -q                  Atalho para --log-level warn
-  --log-file <CAMINHO>         Grava logs estruturados do servidor em arquivo no disco
+  --log-file <CAMINHO>         Grava logs estruturados e auditorias RoomOutcome (sempre persistidas independente do nível; erro de escrita/flush retorna saída 1)
   --help, -h                   Exibe esta mensagem de ajuda
 ```
 

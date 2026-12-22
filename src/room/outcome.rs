@@ -431,14 +431,30 @@ impl RoomOutcome {
     }
 }
 
-/// Emits the final `RoomOutcome` once to the structured operational log without credentials.
-pub fn log_room_outcome(outcome: &RoomOutcome) {
+/// Emits the final `RoomOutcome` once through the dedicated audit path (R-08 Option B):
+/// - Console emission respects the active log level (`INFO` healthy, `ERROR` with error).
+/// - Configured `--log-file` always receives the line and flushes regardless of log level (`off` included).
+pub fn log_room_outcome(outcome: &RoomOutcome) -> Result<(), String> {
     let line = outcome.format_log_line();
-    if outcome.has_error {
-        crate::log_error!("RoomOutcome", "{line}");
+    let console_level = if outcome.has_error {
+        crate::logging::LogLevel::Error
     } else {
-        crate::log_info!("RoomOutcome", "{line}");
-    }
+        crate::logging::LogLevel::Info
+    };
+    crate::logging::emit_audit(console_level, "RoomOutcome", &line)
+}
+
+/// Emits a sanitized audit-persistence failure directly to `stderr` without going through
+/// the logger (works even at `LogLevel::Off`, avoids recursion, never prints secrets).
+pub fn emit_audit_failure_stderr(outcome: &RoomOutcome, cause: &str) {
+    let safe_cause = sanitize_error_cause(cause);
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "[AuditError] server_run_id={} match_seq={} room_id={} cause=\"{}\"\n",
+            outcome.server_run_id, outcome.match_seq, outcome.room_id, safe_cause
+        ),
+    );
 }
 
 /// Strips control characters, newlines, and quotes so operational log lines stay single-line and safe.

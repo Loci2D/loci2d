@@ -310,7 +310,7 @@ OPTIONS:
   --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)
   --verbose, -v                Shortcut for --log-level debug
   --quiet, -q                  Shortcut for --log-level warn
-  --log-file <PATH>            Write structured server logs to a file on disk
+  --log-file <PATH>            Write structured logs and RoomOutcome audits (always persisted regardless of log level; write/flush error exits 1)
   --help, -h                   Show this help message
 ```
 
