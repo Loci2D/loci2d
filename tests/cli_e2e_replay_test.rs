@@ -753,17 +753,15 @@ fn run_verify_forced_embedded(replay_path: &Path) -> std::process::Output {
     let bin = env!("CARGO_BIN_EXE_loci2d");
     Command::new(bin)
         .env("LOCI_LOG", "info")
-        .env("SCRIPT_PATH", "")
         .env_remove("RUST_LOG")
         .args([
             "--replay",
             replay_path.to_str().unwrap(),
-            "--scripts-dir",
-            "/nonexistent",
+            "--embedded-only",
             "--verify",
         ])
         .output()
-        .expect("run loci2d --replay --scripts-dir /nonexistent --verify")
+        .expect("run loci2d --replay --embedded-only --verify")
 }
 
 /// Separate live UDP integration test for grace-period entry (`StopMovement`) and session resume.

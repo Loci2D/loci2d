@@ -12,8 +12,9 @@ use crate::network::packets::{
 use crate::world::instance::{Instance, ReplayEntryError};
 use prost::Message;
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -27,8 +28,9 @@ pub enum ReplayScriptSelection<'a> {
     Embedded,
     /// Use an explicit local script path (file or directory) with no fallback on failure or mismatch.
     ExplicitPath(&'a Path),
-    /// Check `{dir}/{map_name}/main.lua`; if absent, fall back to the embedded payload.
-    /// If the local script exists, never fall back on failure or mismatch.
+    /// Check `{dir}/{map_name}/main.lua` strictly contained under `dir`; if absent or ineligible
+    /// (empty, `.`, absolute, `..`, or symlink escaping `dir`), fall back to the embedded payload.
+    /// If an eligible local script exists or fails access checks, never fall back on failure or mismatch.
     LocalDirOrEmbedded(&'a Path),
 }
 
@@ -211,6 +213,169 @@ impl ReplayPlayer {
         Ok(())
     }
 
+    /// Parses `header.map_name` as a relative logical path strictly under a scripts root.
+    /// Returns `None` for empty strings, `.`, drive/root prefixes, or `..` traversal components.
+    /// Callers must NOT reject the replay file itself based on this helper; ineligible names
+    /// remain valid metadata and simply skip local auto-discovery.
+    fn parse_relative_map_path(map_name: &str) -> Option<PathBuf> {
+        let mut rel = PathBuf::new();
+        for comp in Path::new(map_name).components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
+                Component::CurDir => {}
+                Component::Normal(seg) => rel.push(seg),
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            None
+        } else {
+            Some(rel)
+        }
+    }
+
+    fn symlink_target_escapes_root(link_path: &Path, canonical_root: &Path) -> bool {
+        let Ok(target) = std::fs::read_link(link_path) else {
+            return false;
+        };
+        if target.is_absolute() {
+            return !target.starts_with(canonical_root);
+        }
+        if target
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Resolves `{dir}/{map_name}/main.lua` strictly contained within `dir` by canonical
+    /// path components. Returns `Ok(None)` when `map_name` is ineligible, `dir` does not
+    /// exist, no eligible `main.lua` is present, or a symlink escapes `dir`. Returns `Err`
+    /// for real access errors (such as `PermissionDenied`) on the root or an eligible entry.
+    fn resolve_local_map_script(dir: &Path, map_name: &str) -> Result<Option<PathBuf>, ReplayError> {
+        let Some(rel_map) = Self::parse_relative_map_path(map_name) else {
+            return Ok(None);
+        };
+
+        let canonical_root = match std::fs::canonicalize(dir) {
+            Ok(root) => root,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(ReplayError::ScriptInitialization {
+                    source: format!("scripts directory '{}'", dir.display()),
+                    message: format!("Failed to access scripts directory '{}': {e}", dir.display()),
+                });
+            }
+        };
+
+        let mut cur = canonical_root.clone();
+        for seg in rel_map.components() {
+            let next = cur.join(seg);
+            let meta = match std::fs::symlink_metadata(&next) {
+                Ok(m) => m,
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    return Ok(None);
+                }
+                Err(e) => {
+                    return Err(ReplayError::ScriptInitialization {
+                        source: format!("local script directory '{}'", next.display()),
+                        message: format!(
+                            "Failed to access local script directory '{}': {e}",
+                            next.display()
+                        ),
+                    });
+                }
+            };
+            if meta.file_type().is_symlink() {
+                match std::fs::canonicalize(&next) {
+                    Ok(resolved) => {
+                        if !resolved.starts_with(&canonical_root) {
+                            return Ok(None);
+                        }
+                        cur = resolved;
+                    }
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        if Self::symlink_target_escapes_root(&next, &canonical_root) {
+                            return Ok(None);
+                        }
+                        return Err(ReplayError::ScriptInitialization {
+                            source: format!("local script directory '{}'", next.display()),
+                            message: format!(
+                                "Failed to access local script directory '{}': {e}",
+                                next.display()
+                            ),
+                        });
+                    }
+                }
+            } else {
+                cur = next;
+            }
+        }
+
+        if !cur.starts_with(&canonical_root) || cur == canonical_root {
+            return Ok(None);
+        }
+
+        let candidate = cur.join("main.lua");
+        let meta = match std::fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(ReplayError::ScriptInitialization {
+                    source: format!("local script '{}'", candidate.display()),
+                    message: format!("Failed to access local script '{}': {e}", candidate.display()),
+                });
+            }
+        };
+
+        let canonical_candidate = match std::fs::canonicalize(&candidate) {
+            Ok(c) => c,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => {
+                if meta.file_type().is_symlink()
+                    && Self::symlink_target_escapes_root(&candidate, &canonical_root)
+                {
+                    return Ok(None);
+                }
+                return Err(ReplayError::ScriptInitialization {
+                    source: format!("local script '{}'", candidate.display()),
+                    message: format!("Failed to access local script '{}': {e}", candidate.display()),
+                });
+            }
+        };
+
+        if !canonical_candidate.starts_with(&canonical_root) {
+            return Ok(None);
+        }
+
+        match std::fs::metadata(&canonical_candidate) {
+            Ok(m) if m.is_file() => Ok(Some(canonical_candidate)),
+            Ok(_) => Ok(None),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(None)
+            }
+            Err(e) => Err(ReplayError::ScriptInitialization {
+                source: format!("local script '{}'", canonical_candidate.display()),
+                message: format!(
+                    "Failed to access local script '{}': {e}",
+                    canonical_candidate.display()
+                ),
+            }),
+        }
+    }
+
     /// Validates the recording and the selected script source before initializing Lua,
     /// then constructs a fresh `Instance` and runs `on_init` at most once (ADR-0024, F-01).
     pub fn prepare_instance(
@@ -224,7 +389,7 @@ impl ReplayPlayer {
         let header = self.header();
         enum ChosenSource<'a> {
             Local(&'a Path),
-            LocalOwned(std::path::PathBuf),
+            LocalOwned(PathBuf),
             Embedded,
             None,
         }
@@ -232,8 +397,7 @@ impl ReplayPlayer {
         let chosen = match selection {
             ReplayScriptSelection::ExplicitPath(path) => ChosenSource::Local(path),
             ReplayScriptSelection::LocalDirOrEmbedded(dir) => {
-                let candidate = dir.join(&header.map_name).join("main.lua");
-                if candidate.exists() {
+                if let Some(candidate) = Self::resolve_local_map_script(dir, &header.map_name)? {
                     ChosenSource::LocalOwned(candidate)
                 } else if !header.script_payload.is_empty() {
                     ChosenSource::Embedded
@@ -273,12 +437,16 @@ impl ReplayPlayer {
             }
             ChosenSource::None => {
                 if !header.script_hash.is_empty() {
+                    let reason = if matches!(selection, ReplayScriptSelection::Embedded) {
+                        "Replay requires a script, but no embedded script payload is present"
+                    } else {
+                        "Replay requires a script, but no embedded or local script is available"
+                    };
                     return Err(ReplayError::ScriptMismatch {
                         source: "no script available".to_string(),
                         expected_hash: header.script_hash.clone(),
                         actual_hash: None,
-                        reason: "Replay requires a script, but no embedded or local script is available"
-                            .to_string(),
+                        reason: reason.to_string(),
                     });
                 }
                 return Ok(instance);
@@ -287,13 +455,25 @@ impl ReplayPlayer {
 
         let local_path = local_path_opt.unwrap();
         let source_label = format!("local script '{}'", local_path.display());
-        if !local_path.exists() {
-            return Err(ReplayError::ScriptMismatch {
-                source: source_label,
-                expected_hash: header.script_hash.clone(),
-                actual_hash: None,
-                reason: "Selected local script path does not exist".to_string(),
-            });
+        match std::fs::metadata(&local_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(ReplayError::ScriptMismatch {
+                    source: source_label,
+                    expected_hash: header.script_hash.clone(),
+                    actual_hash: None,
+                    reason: "Selected local script path does not exist".to_string(),
+                });
+            }
+            Err(e) => {
+                return Err(ReplayError::ScriptInitialization {
+                    source: source_label,
+                    message: format!(
+                        "Failed to access local script '{}': {e}",
+                        local_path.display()
+                    ),
+                });
+            }
         }
 
         let payload = Instance::prepare_script_payload_from_file(&local_path).map_err(|message| {

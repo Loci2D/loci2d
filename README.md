@@ -239,6 +239,9 @@ cargo run --bin loci2d -- --record match_01.loci --checkpoint-interval 120
 # 3. Headless Determinism Verification (CI-Ready, max CPU speed)
 cargo run --bin loci2d -- --replay match_01.loci --verify
 
+# 3b. Verify Strictly Using the Embedded Script (ignores SCRIPT_PATH / SCRIPTS_DIR / .env)
+cargo run --bin loci2d -- --replay match_01.loci --embedded-only --verify
+
 # 4. Live Spectator Broadcast Server (Broadcasts to Godot, Love2D, Python, CLI)
 cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --speed 1.0
 
@@ -250,6 +253,10 @@ cargo run --bin loci2d -- --replay match_01.loci --export-csv match_01.csv
 ```
 
 Graceful shutdown records the last completed tick, even before the first periodic checkpoint. `--verify` requires at least one checkpoint and exits with code 1 if none are present. Older replays remain verifiable up to their last recorded checkpoint.
+
+During replay playback (`--verify`, `--export-csv`, `--broadcast`), script selection follows this precedence:
+- `--embedded-only` uses only `header.script_payload` embedded in the `.loci` file, ignoring `SCRIPT_PATH` and `SCRIPTS_DIR` (including values loaded from `.env`). It requires `--replay` and conflicts with `--script-path` and `--scripts-dir` on the command line. A legacy `v1` replay with `script_hash` only (empty payload) is rejected under `--embedded-only`.
+- Without `--embedded-only`, an explicit `--script-path` (or `SCRIPT_PATH`) takes precedence; otherwise auto-discovery looks for `{scripts_dir}/{map_name}/main.lua` strictly contained under the scripts root (absolute paths, `..`, and escaping symlinks are ineligible and fall back to the embedded payload without rejecting the replay metadata). If an eligible local script fails to load or mismatches `header.script_hash`, playback stops with exit code `1` without falling back.
 
 ### E2E & Cross-Architecture Replay Verification
 
@@ -289,6 +296,7 @@ loci2d [OPTIONS]
 OPTIONS:
   --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)
   --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)
+  --embedded-only              Use only the script embedded in the --replay file (ignores SCRIPT_PATH/SCRIPTS_DIR)
   --map <NAME>                 Map arena identifier (default: default_arena)
   --record <FILE>              Enable live match recording to a .loci file
   --record-csv <FILE>          Capture per-tick/per-entity CSV telemetry during live match

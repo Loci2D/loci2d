@@ -239,6 +239,9 @@ cargo run --bin loci2d -- --record match_01.loci --checkpoint-interval 120
 # 3. Verificação Determinística Headless (Ideal para CI, velocidade máxima)
 cargo run --bin loci2d -- --replay match_01.loci --verify
 
+# 3b. Verificar Usando Somente o Script Embarcado (ignora SCRIPT_PATH / SCRIPTS_DIR / .env)
+cargo run --bin loci2d -- --replay match_01.loci --embedded-only --verify
+
 # 4. Servidor de Transmissão para Espectadores (Transmite para Godot, Love2D, Python, CLI)
 cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --speed 1.0
 
@@ -250,6 +253,10 @@ cargo run --bin loci2d -- --replay match_01.loci --export-csv match_01.csv
 ```
 
 O encerramento normal grava um checkpoint no último tick concluído, mesmo antes do primeiro checkpoint periódico. O `--verify` exige pelo menos um checkpoint e retorna código 1 se não houver nenhum. Replays antigos continuam verificáveis até o último checkpoint gravado.
+
+Na reprodução (`--verify`, `--export-csv`, `--broadcast`), a seleção do script segue esta precedência:
+- `--embedded-only` usa somente `header.script_payload` embarcado no `.loci`, ignorando `SCRIPT_PATH` e `SCRIPTS_DIR` (inclusive valores do `.env`). Exige `--replay` e entra em conflito com `--script-path` e `--scripts-dir` na linha de comando. Um replay `v1` legado contendo apenas `script_hash` (sem payload) é rejeitado em `--embedded-only`.
+- Sem `--embedded-only`, `--script-path` (ou `SCRIPT_PATH`) tem precedência; caso contrário, a descoberta automática procura `{scripts_dir}/{map_name}/main.lua` estritamente contido sob a raiz de scripts (caminhos absolutos, `..` e links simbólicos que escapem da raiz são inelegíveis e usam o payload embarcado sem rejeitar os metadados do arquivo). Se um script local elegível falhar ao carregar ou divergir de `header.script_hash`, a reprodução encerra com código `1` sem fallback.
 
 ### Verificação E2E e Cross-Architecture de Replays
 
@@ -289,6 +296,7 @@ loci2d [OPÇÕES]
 OPÇÕES:
   --scripts-dir <DIR>          Diretório base contendo os scripts de mapas (padrão: scripts)
   --script-path <ARQUIVO>      Caminho explícito para o script Lua (sobrescreve --scripts-dir e --map)
+  --embedded-only              Usa somente o script embarcado no arquivo --replay (ignora SCRIPT_PATH/SCRIPTS_DIR)
   --map <NOME>                 Identificador do mapa da arena (padrão: default_arena)
   --record <ARQUIVO>           Habilita gravação de partida ao vivo para um arquivo .loci
   --record-csv <ARQUIVO>       Captura telemetria CSV (por tick/entidade) durante a partida ao vivo

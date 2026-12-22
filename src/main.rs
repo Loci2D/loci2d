@@ -33,6 +33,7 @@ fn print_help() {
     );
     println!("  --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)");
     println!("  --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)");
+    println!("  --embedded-only              Use only the script embedded in the --replay file (ignores SCRIPT_PATH/SCRIPTS_DIR)");
     println!("  --access-token <CODE>        Require a room invite/access token on JoinIntent");
     println!("  --generate-access-token      Generate and print a random room access token on startup");
     println!("  --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)");
@@ -71,11 +72,40 @@ fn next_arg<'a>(args: &'a [String], index: usize, flag: &str) -> &'a str {
     }
 }
 
+fn validate_replay_script_args(
+    has_replay: bool,
+    embedded_only: bool,
+    has_scripts_dir_flag: bool,
+    has_script_path_flag: bool,
+) -> Result<(), String> {
+    if !embedded_only {
+        return Ok(());
+    }
+    if !has_replay {
+        return Err("--embedded-only requires a replay file specified via --replay <FILE>".to_string());
+    }
+    if has_script_path_flag && has_scripts_dir_flag {
+        return Err("--embedded-only cannot be combined with --script-path or --scripts-dir".to_string());
+    }
+    if has_script_path_flag {
+        return Err("--embedded-only cannot be combined with --script-path".to_string());
+    }
+    if has_scripts_dir_flag {
+        return Err("--embedded-only cannot be combined with --scripts-dir".to_string());
+    }
+    Ok(())
+}
+
 fn build_replay_instance(
     player: &ReplayPlayer,
     custom_scripts_dir: &Option<String>,
     custom_script_path: &Option<String>,
+    embedded_only: bool,
 ) -> Result<Instance, ReplayError> {
+    if embedded_only {
+        return player.prepare_instance(ReplayScriptSelection::Embedded, true);
+    }
+
     let mut cfg = ServerConfig::from_env();
     if let Some(dir) = custom_scripts_dir {
         cfg.scripts_dir = dir.clone();
@@ -143,6 +173,7 @@ fn main() {
     let mut broadcast_addr: Option<String> = None;
     let mut custom_scripts_dir: Option<String> = None;
     let mut custom_script_path: Option<String> = None;
+    let mut embedded_only = false;
     let mut access_token_opt: Option<String> = None;
     let mut generate_access_token = false;
     let mut log_file_path: Option<String> = None;
@@ -212,6 +243,10 @@ fn main() {
                 custom_script_path = Some(next_arg(&args, i, "--script-path").to_string());
                 i += 2;
             }
+            "--embedded-only" => {
+                embedded_only = true;
+                i += 1;
+            }
             "--access-token" => {
                 access_token_opt = Some(next_arg(&args, i, "--access-token").to_string());
                 i += 2;
@@ -254,6 +289,17 @@ fn main() {
         }
     }
 
+    if let Err(e) = validate_replay_script_args(
+        replay_file.is_some(),
+        embedded_only,
+        custom_scripts_dir.is_some(),
+        custom_script_path.is_some(),
+    ) {
+        eprintln!("Error: {}", e);
+        logging::flush();
+        process::exit(1);
+    }
+
     if let Some(ref path) = log_file_path
         && let Err(e) = logging::set_log_file(path)
     {
@@ -273,6 +319,7 @@ fn main() {
     // 1. Validation for --verify / --export-csv
     if verify_mode && replay_file.is_none() {
         log_error!("CLI", "--verify requires a replay file specified via --replay <FILE>");
+        logging::flush();
         process::exit(1);
     }
     if export_csv_file.is_some() && replay_file.is_none() {
@@ -280,6 +327,7 @@ fn main() {
             "CLI",
             "--export-csv requires a replay file specified via --replay <FILE>"
         );
+        logging::flush();
         process::exit(1);
     }
 
@@ -319,9 +367,12 @@ fn main() {
                     logging::flush();
                     process::exit(1);
                 }
-                let mut instance =
-                    match build_replay_instance(&player, &custom_scripts_dir, &custom_script_path)
-                    {
+                let mut instance = match build_replay_instance(
+                    &player,
+                    &custom_scripts_dir,
+                    &custom_script_path,
+                    embedded_only,
+                ) {
                         Ok(inst) => inst,
                         Err(e) => {
                             log_error!("Verify", "{}", e);
@@ -342,9 +393,12 @@ fn main() {
             }
 
             if let Some(ref csv_path) = export_csv_file {
-                let mut instance =
-                    match build_replay_instance(&player, &custom_scripts_dir, &custom_script_path)
-                    {
+                let mut instance = match build_replay_instance(
+                    &player,
+                    &custom_scripts_dir,
+                    &custom_script_path,
+                    embedded_only,
+                ) {
                         Ok(inst) => inst,
                         Err(e) => {
                             log_error!("CSV", "{}", e);
@@ -397,8 +451,12 @@ fn main() {
                 }
             };
 
-            let mut instance =
-                match build_replay_instance(&player, &custom_scripts_dir, &custom_script_path) {
+            let mut instance = match build_replay_instance(
+                &player,
+                &custom_scripts_dir,
+                &custom_script_path,
+                embedded_only,
+            ) {
                     Ok(inst) => inst,
                     Err(e) => {
                         log_error!("Spectator", "{}", e);
@@ -627,7 +685,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_access_token;
+    use super::{resolve_access_token, validate_replay_script_args};
 
     #[test]
     fn test_p23_resolve_access_token_validation_and_conflicts() {
@@ -642,5 +700,15 @@ mod tests {
         assert!(generated.1);
         assert_eq!(generated.0.len(), 16);
         assert!(resolve_access_token(Some("invite_42".to_string()), true).is_err());
+    }
+
+    #[test]
+    fn test_r01_validate_replay_script_args() {
+        assert!(validate_replay_script_args(false, false, false, false).is_ok());
+        assert!(validate_replay_script_args(true, true, false, false).is_ok());
+        assert!(validate_replay_script_args(false, true, false, false).is_err());
+        assert!(validate_replay_script_args(true, true, true, false).is_err());
+        assert!(validate_replay_script_args(true, true, false, true).is_err());
+        assert!(validate_replay_script_args(true, true, true, true).is_err());
     }
 }

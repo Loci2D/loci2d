@@ -39,7 +39,7 @@ jobs:
         test -s grace_x86_64.loci
         test -x target/debug/loci2d
         echo "Pre-upload native check: grace_x86_64.loci on x86_64 (embedded script)"
-        out="$(SCRIPT_PATH='' LOCI_LOG=info ./target/debug/loci2d --replay grace_x86_64.loci --scripts-dir /nonexistent --verify 2>&1)" || {
+        out="$(LOCI_LOG=info ./target/debug/loci2d --replay grace_x86_64.loci --embedded-only --verify 2>&1)" || {
           printf '%s\n' "$out"
           exit 1
         }
@@ -86,7 +86,7 @@ jobs:
         test -s grace_arm64.loci
         test -x target/debug/loci2d
         echo "Pre-upload native check: grace_arm64.loci on arm64 (embedded script)"
-        out="$(SCRIPT_PATH='' LOCI_LOG=info ./target/debug/loci2d --replay grace_arm64.loci --scripts-dir /nonexistent --verify 2>&1)" || {
+        out="$(LOCI_LOG=info ./target/debug/loci2d --replay grace_arm64.loci --embedded-only --verify 2>&1)" || {
           printf '%s\n' "$out"
           exit 1
         }
@@ -126,7 +126,7 @@ jobs:
         echo "Cross-verify [shutdown E2E]: producer=x86_64 consumer=arm64"
         ./arm64/loci2d --replay x86_64/e2e_x86_64.loci --verify
         echo "Cross-verify [grace StopMovement]: producer=x86_64 consumer=arm64 (embedded script)"
-        out="$(SCRIPT_PATH='' LOCI_LOG=info ./arm64/loci2d --replay x86_64/grace_x86_64.loci --scripts-dir /nonexistent --verify 2>&1)" || {
+        out="$(LOCI_LOG=info ./arm64/loci2d --replay x86_64/grace_x86_64.loci --embedded-only --verify 2>&1)" || {
           printf '%s\n' "$out"
           exit 1
         }
@@ -156,7 +156,7 @@ jobs:
         echo "Cross-verify [shutdown E2E]: producer=arm64 consumer=x86_64"
         ./x86_64/loci2d --replay arm64/e2e_arm64.loci --verify
         echo "Cross-verify [grace StopMovement]: producer=arm64 consumer=x86_64 (embedded script)"
-        out="$(SCRIPT_PATH='' LOCI_LOG=info ./x86_64/loci2d --replay arm64/grace_arm64.loci --scripts-dir /nonexistent --verify 2>&1)" || {
+        out="$(LOCI_LOG=info ./x86_64/loci2d --replay arm64/grace_arm64.loci --embedded-only --verify 2>&1)" || {
           printf '%s\n' "$out"
           exit 1
         }

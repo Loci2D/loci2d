@@ -748,3 +748,566 @@ fn p11_fatal_entry_and_simulation_errors_vs_pr63_rejection() {
         Some("1")
     );
 }
+
+fn build_replay_with_version(
+    version: u32,
+    map_name: &str,
+    script_hash: String,
+    script_payload: String,
+    frames: Vec<ReplayTickFrame>,
+    checkpoints: Vec<ReplayCheckpoint>,
+) -> ReplayFile {
+    ReplayFile {
+        header: Some(ReplayHeader {
+            magic: "LOCI_REPLAY".to_string(),
+            version,
+            tick_rate: 30,
+            start_timestamp: 0,
+            instance_id: 1,
+            random_seed: 42,
+            map_name: map_name.to_string(),
+            script_hash,
+            script_payload,
+        }),
+        frames,
+        checkpoints,
+    }
+}
+
+fn run_cli_in_dir(cwd: &std::path::Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_loci2d"));
+    cmd.current_dir(cwd)
+        .env("LOCI_LOG", "info")
+        .env_remove("RUST_LOG")
+        .env_remove("SCRIPT_PATH")
+        .env_remove("SCRIPTS_DIR")
+        .args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run loci2d CLI")
+}
+
+#[cfg(unix)]
+struct RestoreModeGuard {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[test]
+fn r01_local_autodiscovery_containment_and_embedded_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("clean_cwd");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let script = r#"
+        function on_init()
+            Loci.Commands.set_global("r01_mode", "ok")
+        end
+    "#;
+    let divergent_script = r#"
+        function on_init()
+            Loci.Commands.set_global("r01_mode", "divergent")
+        end
+    "#;
+    let bad_lua = "function on_init( broken";
+
+    let frames = vec![ReplayTickFrame {
+        tick: 0,
+        entries: vec![join_entry(1, "Alice")],
+    }];
+
+    // Prepare a real VFS bundle for simple and nested relative map tests
+    let scripts_root = dir.path().join("scripts");
+    let simple_dir = scripts_root.join("simple_map");
+    let nested_dir = scripts_root.join("season1").join("nested_map");
+    std::fs::create_dir_all(&simple_dir).unwrap();
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::write(simple_dir.join("main.lua"), script).unwrap();
+    std::fs::write(nested_dir.join("main.lua"), script).unwrap();
+    let bundle_payload =
+        Instance::prepare_script_payload_from_file(simple_dir.join("main.lua")).unwrap();
+    let bundle_hash = Instance::hash_script_payload(&bundle_payload);
+    let bundle_cps = compute_scripted_checkpoints(&bundle_payload, &frames, &[0, 1]);
+
+    // External dir holding a divergent main.lua (outside scripts_root)
+    let external_dir = dir.path().join("external_abs");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    std::fs::write(external_dir.join("main.lua"), divergent_script).unwrap();
+
+    // Exact review repro: copy synthetic_v1_control.loci, change only header.map_name to external_dir
+    let orig_v1_bytes = std::fs::read(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/synthetic_v1_control.loci"),
+    )
+    .unwrap();
+    let mut abs_v1 = ReplayFile::decode(&orig_v1_bytes[..]).unwrap();
+    abs_v1.header.as_mut().unwrap().map_name = external_dir.to_str().unwrap().to_string();
+    let abs_v1_path = dir.path().join("abs_map_v1.loci");
+    std::fs::write(&abs_v1_path, abs_v1.encode_to_vec()).unwrap();
+
+    // Must ignore absolute map_name in --verify, --export-csv, and --broadcast
+    for extra in [
+        vec!["--scripts-dir", "/nonexistent"],
+        vec!["--scripts-dir", scripts_root.to_str().unwrap()],
+        vec!["--embedded-only"],
+    ] {
+        let mut v_args = vec!["--replay", abs_v1_path.to_str().unwrap()];
+        v_args.extend_from_slice(&extra);
+        v_args.push("--verify");
+        let out = run_cli_in_dir(&workdir, &[], &v_args);
+        assert!(out.status.success(), "verify {extra:?}: {}", combined_logs(&out));
+        assert!(combined_logs(&out).contains("Loading embedded script payload from replay header"));
+
+        let csv_out = dir.path().join("abs_out.csv");
+        let mut c_args = vec!["--replay", abs_v1_path.to_str().unwrap()];
+        c_args.extend_from_slice(&extra);
+        c_args.extend_from_slice(&["--export-csv", csv_out.to_str().unwrap()]);
+        let out = run_cli_in_dir(&workdir, &[], &c_args);
+        assert!(out.status.success(), "csv {extra:?}: {}", combined_logs(&out));
+        assert!(csv_out.exists());
+
+        let mut b_args = vec!["--replay", abs_v1_path.to_str().unwrap()];
+        b_args.extend_from_slice(&extra);
+        b_args.extend_from_slice(&["--broadcast", "127.0.0.1:0", "--speed", "10.0"]);
+        let out = run_cli_in_dir(&workdir, &[], &b_args);
+        assert!(out.status.success(), "broadcast {extra:?}: {}", combined_logs(&out));
+        assert!(combined_logs(&out).contains("Loading embedded script payload from replay header"));
+    }
+
+    // Exercise both v1 and v2 across ineligible map names, simple/nested, divergent local, and env/.env
+    for version in [1u32, 2u32] {
+        // Simple & nested relative resolve locally when present and fall back when absent
+        for map_name in ["simple_map", "season1/nested_map"] {
+            let rf = build_replay_with_version(
+                version,
+                map_name,
+                bundle_hash.clone(),
+                bundle_payload.clone(),
+                frames.clone(),
+                bundle_cps.clone(),
+            );
+            let player = ReplayPlayer::from_bytes(&rf.encode_to_vec()).unwrap();
+            assert!(player
+                .prepare_instance(ReplayScriptSelection::LocalDirOrEmbedded(&scripts_root), false)
+                .is_ok());
+            assert!(player
+                .prepare_instance(
+                    ReplayScriptSelection::LocalDirOrEmbedded(&dir.path().join("empty_root")),
+                    false
+                )
+                .is_ok());
+        }
+
+        // Ineligible metadata names remain valid in from_bytes and skip local auto-discovery
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("main.lua"), divergent_script).unwrap();
+        for ineligible in [
+            external_dir.to_str().unwrap(),
+            "../outside",
+            "simple_map/../../outside",
+            "",
+            ".",
+        ] {
+            let rf = build_replay_with_version(
+                version,
+                ineligible,
+                bundle_hash.clone(),
+                bundle_payload.clone(),
+                frames.clone(),
+                bundle_cps.clone(),
+            );
+            let player = ReplayPlayer::from_bytes(&rf.encode_to_vec()).unwrap();
+            player
+                .prepare_instance(ReplayScriptSelection::LocalDirOrEmbedded(&scripts_root), false)
+                .unwrap_or_else(|e| panic!("v{version} map_name='{ineligible}' failed: {e}"));
+        }
+
+        // Unix symlink escaping tests (both map directory symlink and main.lua symlink)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_root = dir.path().join(format!("sym_root_v{version}"));
+            std::fs::create_dir_all(&sym_root).unwrap();
+            symlink(&external_dir, sym_root.join("linked_dir")).unwrap();
+
+            let linked_file_dir = sym_root.join("linked_file_map");
+            std::fs::create_dir_all(&linked_file_dir).unwrap();
+            symlink(
+                external_dir.join("main.lua"),
+                linked_file_dir.join("main.lua"),
+            )
+            .unwrap();
+
+            for sym_map in ["linked_dir", "linked_file_map"] {
+                let rf = build_replay_with_version(
+                    version,
+                    sym_map,
+                    bundle_hash.clone(),
+                    bundle_payload.clone(),
+                    frames.clone(),
+                    bundle_cps.clone(),
+                );
+                let player = ReplayPlayer::from_bytes(&rf.encode_to_vec()).unwrap();
+                player
+                    .prepare_instance(ReplayScriptSelection::LocalDirOrEmbedded(&sym_root), false)
+                    .unwrap_or_else(|e| panic!("v{version} symlink '{sym_map}' escaped root: {e}"));
+            }
+        }
+
+        // Eligible divergent local script fails default mode, passes --embedded-only (even with env + .env)
+        let div_root = dir.path().join(format!("div_root_v{version}"));
+        let div_map_dir = div_root.join("simple_map");
+        std::fs::create_dir_all(&div_map_dir).unwrap();
+        let div_main = div_map_dir.join("main.lua");
+        std::fs::write(&div_main, divergent_script).unwrap();
+
+        let rf = build_replay_with_version(
+            version,
+            "simple_map",
+            bundle_hash.clone(),
+            bundle_payload.clone(),
+            frames.clone(),
+            bundle_cps.clone(),
+        );
+        let rf_path = dir.path().join(format!("valid_bundle_v{version}.loci"));
+        std::fs::write(&rf_path, rf.encode_to_vec()).unwrap();
+
+        let csv_guard = dir.path().join(format!("guard_v{version}.csv"));
+        std::fs::write(&csv_guard, "KEEP_ME").unwrap();
+
+        // Default mode selects eligible divergent local script -> fails cleanly
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--scripts-dir",
+                div_root.to_str().unwrap(),
+                "--verify",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!combined_logs(&out).contains("Desync Tick:"));
+        assert!(!combined_logs(&out).contains("✅"));
+
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--scripts-dir",
+                div_root.to_str().unwrap(),
+                "--export-csv",
+                csv_guard.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(std::fs::read_to_string(&csv_guard).unwrap(), "KEEP_ME");
+
+        // --embedded-only passes in verify, csv, and broadcast even with SCRIPT_PATH, SCRIPTS_DIR, AND .env
+        let env_workdir = dir.path().join(format!("env_cwd_v{version}"));
+        std::fs::create_dir_all(&env_workdir).unwrap();
+        std::fs::write(
+            env_workdir.join(".env"),
+            format!(
+                "SCRIPT_PATH={}\nSCRIPTS_DIR={}\n",
+                div_main.display(),
+                div_root.display()
+            ),
+        )
+        .unwrap();
+        let envs = [
+            ("SCRIPT_PATH", div_main.to_str().unwrap()),
+            ("SCRIPTS_DIR", div_root.to_str().unwrap()),
+        ];
+
+        let out = run_cli_in_dir(
+            &env_workdir,
+            &envs,
+            &["--replay", rf_path.to_str().unwrap(), "--embedded-only", "--verify"],
+        );
+        assert!(out.status.success(), "v{version} embedded-only verify: {}", combined_logs(&out));
+        assert!(combined_logs(&out).contains("Loading embedded script payload from replay header"));
+
+        let csv_emb = dir.path().join(format!("emb_v{version}.csv"));
+        let out = run_cli_in_dir(
+            &env_workdir,
+            &envs,
+            &[
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--embedded-only",
+                "--export-csv",
+                csv_emb.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success(), "v{version} embedded-only csv: {}", combined_logs(&out));
+        assert!(combined_logs(&out).contains("Loading embedded script payload from replay header"));
+        assert!(csv_emb.exists());
+
+        let out = run_cli_in_dir(
+            &env_workdir,
+            &envs,
+            &[
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--embedded-only",
+                "--broadcast",
+                "127.0.0.1:0",
+                "--speed",
+                "10.0",
+            ],
+        );
+        assert!(out.status.success(), "v{version} embedded-only broadcast: {}", combined_logs(&out));
+        assert!(combined_logs(&out).contains("Loading embedded script payload from replay header"));
+
+        // Corrupted embedded payload + matching valid local script -> fails preserving CSV
+        let corrupt_rf = build_replay_with_version(
+            version,
+            "simple_map",
+            bundle_hash.clone(),
+            format!("{bundle_payload} "),
+            frames.clone(),
+            bundle_cps.clone(),
+        );
+        let corrupt_path = dir.path().join(format!("corrupt_v{version}.loci"));
+        std::fs::write(&corrupt_path, corrupt_rf.encode_to_vec()).unwrap();
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                corrupt_path.to_str().unwrap(),
+                "--scripts-dir",
+                scripts_root.to_str().unwrap(),
+                "--export-csv",
+                csv_guard.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(std::fs::read_to_string(&csv_guard).unwrap(), "KEEP_ME");
+
+        // Missing explicit script -> fails without fallback, preserves CSV
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--script-path",
+                dir.path().join("nope.lua").to_str().unwrap(),
+                "--export-csv",
+                csv_guard.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(std::fs::read_to_string(&csv_guard).unwrap(), "KEEP_ME");
+
+        // Syntax error in selected local script -> fails preserving CSV
+        let bad_lua_path = dir.path().join(format!("bad_v{version}.lua"));
+        std::fs::write(&bad_lua_path, bad_lua).unwrap();
+        let bad_lua_rf = build_replay_with_version(
+            version,
+            "simple_map",
+            Instance::hash_script_payload(bad_lua),
+            bad_lua.to_string(),
+            frames.clone(),
+            bundle_cps.clone(),
+        );
+        let bad_lua_rf_path = dir.path().join(format!("bad_lua_v{version}.loci"));
+        std::fs::write(&bad_lua_rf_path, bad_lua_rf.encode_to_vec()).unwrap();
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &[
+                "--replay",
+                bad_lua_rf_path.to_str().unwrap(),
+                "--script-path",
+                bad_lua_path.to_str().unwrap(),
+                "--export-csv",
+                csv_guard.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(std::fs::read_to_string(&csv_guard).unwrap(), "KEEP_ME");
+
+        // Unreadable eligible local script / dir (Unix non-root only) -> fails without fallback
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unrd_root = dir.path().join(format!("unrd_root_v{version}"));
+            let unrd_map = unrd_root.join("simple_map");
+            std::fs::create_dir_all(&unrd_map).unwrap();
+            let unrd_main = unrd_map.join("main.lua");
+            std::fs::write(&unrd_main, script).unwrap();
+
+            // Check whether chmod 0o000 actually blocks reads (skipped if running as root)
+            std::fs::set_permissions(&unrd_main, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let file_guard = RestoreModeGuard {
+                path: unrd_main.clone(),
+                mode: 0o644,
+            };
+            if std::fs::read_to_string(&unrd_main).is_err() {
+                let out = run_cli_in_dir(
+                    &workdir,
+                    &[],
+                    &[
+                        "--replay",
+                        rf_path.to_str().unwrap(),
+                        "--scripts-dir",
+                        unrd_root.to_str().unwrap(),
+                        "--export-csv",
+                        csv_guard.to_str().unwrap(),
+                    ],
+                );
+                assert_eq!(out.status.code(), Some(1), "unreadable local main.lua must fail without fallback");
+                assert_eq!(std::fs::read_to_string(&csv_guard).unwrap(), "KEEP_ME");
+            }
+            drop(file_guard);
+
+            std::fs::set_permissions(&unrd_map, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let dir_guard = RestoreModeGuard {
+                path: unrd_map.clone(),
+                mode: 0o755,
+            };
+            if std::fs::read_dir(&unrd_map).is_err() {
+                let out = run_cli_in_dir(
+                    &workdir,
+                    &[],
+                    &[
+                        "--replay",
+                        rf_path.to_str().unwrap(),
+                        "--scripts-dir",
+                        unrd_root.to_str().unwrap(),
+                        "--verify",
+                    ],
+                );
+                assert_eq!(out.status.code(), Some(1), "unreadable eligible map dir must fail without fallback");
+                assert!(!combined_logs(&out).contains("✅"));
+            }
+            drop(dir_guard);
+        }
+
+        // Script-free (empty hash & empty payload) passes with --embedded-only
+        let free_cps = compute_script_free_checkpoints(&frames, &[0]);
+        let free_rf = build_replay_with_version(
+            version,
+            "script_free_map",
+            String::new(),
+            String::new(),
+            frames.clone(),
+            free_cps,
+        );
+        let free_path = dir.path().join(format!("free_v{version}.loci"));
+        std::fs::write(&free_path, free_rf.encode_to_vec()).unwrap();
+        let out = run_cli_in_dir(
+            &workdir,
+            &[],
+            &["--replay", free_path.to_str().unwrap(), "--embedded-only", "--verify"],
+        );
+        assert!(out.status.success(), "v{version} script-free embedded-only: {}", combined_logs(&out));
+
+        // CLI argument conflicts in both orders
+        for conflict_args in [
+            vec![
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--embedded-only",
+                "--script-path",
+                div_main.to_str().unwrap(),
+                "--export-csv",
+                csv_guard.to_str().unwrap(),
+            ],
+            vec![
+                "--script-path",
+                div_main.to_str().unwrap(),
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--embedded-only",
+                "--export-csv",
+                csv_guard.to_str().unwrap(),
+            ],
+            vec![
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--embedded-only",
+                "--scripts-dir",
+                div_root.to_str().unwrap(),
+                "--verify",
+            ],
+            vec![
+                "--scripts-dir",
+                div_root.to_str().unwrap(),
+                "--replay",
+                rf_path.to_str().unwrap(),
+                "--embedded-only",
+                "--verify",
+            ],
+        ] {
+            let out = run_cli_in_dir(&workdir, &[], &conflict_args);
+            assert_eq!(out.status.code(), Some(1), "expected conflict for {conflict_args:?}");
+            let logs = combined_logs(&out);
+            assert!(logs.contains("cannot be combined"), "got: {logs}");
+            assert_eq!(std::fs::read_to_string(&csv_guard).unwrap(), "KEEP_ME");
+        }
+    }
+
+    // Legacy v1 hash-only: passes with local source, fails under --embedded-only
+    let hash_only_v1 = build_replay_with_version(
+        1,
+        "simple_map",
+        bundle_hash,
+        String::new(),
+        frames,
+        bundle_cps,
+    );
+    let hash_only_path = dir.path().join("hash_only_v1.loci");
+    std::fs::write(&hash_only_path, hash_only_v1.encode_to_vec()).unwrap();
+    let out = run_cli_in_dir(
+        &workdir,
+        &[],
+        &[
+            "--replay",
+            hash_only_path.to_str().unwrap(),
+            "--scripts-dir",
+            scripts_root.to_str().unwrap(),
+            "--verify",
+        ],
+    );
+    assert!(out.status.success(), "{}", combined_logs(&out));
+
+    let out = run_cli_in_dir(
+        &workdir,
+        &[],
+        &[
+            "--replay",
+            hash_only_path.to_str().unwrap(),
+            "--embedded-only",
+            "--verify",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!combined_logs(&out).contains("Desync Tick:"));
+
+    // --embedded-only without --replay -> usage error
+    for missing_replay in [
+        vec!["--embedded-only"],
+        vec!["--embedded-only", "--verify"],
+    ] {
+        let out = run_cli_in_dir(&workdir, &[], &missing_replay);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(combined_logs(&out).contains("--embedded-only requires a replay file"));
+    }
+}
