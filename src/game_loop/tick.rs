@@ -65,7 +65,7 @@ impl PongSender for UdpPongSender {
             ack_movement_sequence_id: 0,
             room_id,
             session_epoch: pending.session_epoch,
-            payload: Some(server_packet::Payload::Pong(pending.pong.clone())),
+            payload: Some(server_packet::Payload::Pong(pending.pong)),
         };
         if packet.encode(out_buf).is_err() {
             return PongOutcome::Abandoned;
@@ -442,6 +442,7 @@ impl GameLoop {
     ///
     /// Returns `Ok(Some(TerminationReason::MatchEnded { .. }))` if the match ended cleanly,
     /// `Ok(None)` to continue, or `Err(TerminationReason::FatalError { .. })` on fatal failure.
+    #[allow(clippy::too_many_arguments)]
     pub fn step_single_tick_at(
         &mut self,
         instance: &mut Instance,

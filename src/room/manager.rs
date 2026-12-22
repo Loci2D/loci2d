@@ -264,7 +264,7 @@ enum ReaperMsg {
         room_id: u64,
         match_seq: u64,
     },
-    WorkerCompleted(RoomCompletion),
+    WorkerCompleted(Box<RoomCompletion>),
     Shutdown,
 }
 
@@ -514,10 +514,10 @@ fn run_reaper_thread(shared: Arc<SharedManager>, rx: Receiver<ReaperMsg>) {
                 }
                 ReaperMsg::WorkerCompleted(comp) => {
                     let key = (comp.room_id, comp.match_seq);
-                    if let Some(w) = workers.get_mut(&key) {
-                        if w.completion.is_none() {
-                            w.completion = Some(comp);
-                        }
+                    if let Some(w) = workers.get_mut(&key)
+                        && w.completion.is_none()
+                    {
+                        w.completion = Some(*comp);
                     }
                 }
                 ReaperMsg::Shutdown => {
@@ -574,12 +574,12 @@ fn run_reaper_thread(shared: Arc<SharedManager>, rx: Receiver<ReaperMsg>) {
                             let ckey = (comp.room_id, comp.match_seq);
                             if ckey == key {
                                 if worker.completion.is_none() {
-                                    worker.completion = Some(comp);
+                                    worker.completion = Some(*comp);
                                 }
                             } else if let Some(other) = workers.get_mut(&ckey)
                                 && other.completion.is_none()
                             {
-                                other.completion = Some(comp);
+                                other.completion = Some(*comp);
                             }
                         }
                         ReaperMsg::Shutdown => {
@@ -1109,11 +1109,11 @@ impl RoomManager {
                         intent_rx,
                         Arc::clone(&shared_worker.socket),
                     );
-                    let _ = shared_worker.reaper_tx.send(ReaperMsg::WorkerCompleted(RoomCompletion {
+                    let _ = shared_worker.reaper_tx.send(ReaperMsg::WorkerCompleted(Box::new(RoomCompletion {
                         room_id,
                         match_seq,
                         outcome,
-                    }));
+                    })));
                 })
         };
 
@@ -1471,7 +1471,7 @@ impl RoomManager {
         let _ = self
             .shared
             .reaper_tx
-            .send(ReaperMsg::WorkerCompleted(RoomCompletion {
+            .send(ReaperMsg::WorkerCompleted(Box::new(RoomCompletion {
                 room_id,
                 match_seq: stale_match_seq,
                 outcome: GameLoopOutcome::new(
@@ -1479,7 +1479,7 @@ impl RoomManager {
                     0,
                     CaptureSummary::default(),
                 ),
-            }));
+            })));
     }
 
     /// Records a synthetic finished outcome to exercise history-ring eviction (test helper).
@@ -1509,9 +1509,11 @@ mod tests {
     #[test]
     fn test_room_manager_rejects_zero_rate_and_recycles_id_safely() {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-        let mut cfg = RoomManagerConfig::default();
-        cfg.multi_room = true;
-        cfg.max_rooms = 2;
+        let cfg = RoomManagerConfig {
+            multi_room: true,
+            max_rooms: 2,
+            ..Default::default()
+        };
         let mgr = RoomManager::start(sock, cfg).unwrap();
 
         // Zero tick rate rejected upfront without occupying slot or latching global error.

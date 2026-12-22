@@ -222,36 +222,69 @@ mod tests {
     fn test_validate_live_rejects_zero_limits() {
         assert!(ServerConfig::default().validate_live().is_ok());
 
-        let mut cfg = ServerConfig::default();
-        cfg.tick_rate = 0;
-        assert!(cfg.validate_live().is_err());
-
-        let mut cfg = ServerConfig::default();
-        cfg.max_rooms = 0;
-        assert!(cfg.validate_live().is_err());
-
-        let mut cfg = ServerConfig::default();
-        cfg.max_players_per_room = 0;
-        assert!(cfg.validate_live().is_err());
-
-        let mut cfg = ServerConfig::default();
-        cfg.room_queue_capacity = 0;
-        assert!(cfg.validate_live().is_err());
-
-        let mut cfg = ServerConfig::default();
-        cfg.max_packets_per_tick = 0;
-        assert!(cfg.validate_live().is_err());
-
-        let mut cfg = ServerConfig::default();
-        cfg.rate_limit_pps = 0;
-        assert!(cfg.validate_live().is_err());
-
-        let mut cfg = ServerConfig::default();
-        cfg.rate_limit_burst = 0;
-        assert!(cfg.validate_live().is_err());
-
-        let mut cfg = ServerConfig::default();
-        cfg.max_tracked_ips = 0;
-        assert!(cfg.validate_live().is_err());
+        assert!(
+            (ServerConfig {
+                tick_rate: 0,
+                ..Default::default()
+            })
+            .validate_live()
+            .is_err()
+        );
+        assert!(
+            (ServerConfig {
+                max_rooms: 0,
+                ..Default::default()
+            })
+            .validate_live()
+            .is_err()
+        );
+        assert!(
+            (ServerConfig {
+                max_players_per_room: 0,
+                ..Default::default()
+            })
+            .validate_live()
+            .is_err()
+        );
+        assert!(
+            (ServerConfig {
+                room_queue_capacity: 0,
+                ..Default::default()
+            })
+            .validate_live()
+            .is_err()
+        );
+        assert!(
+            (ServerConfig {
+                max_packets_per_tick: 0,
+                ..Default::default()
+            })
+            .validate_live()
+            .is_err()
+        );
+        assert!(
+            (ServerConfig {
+                rate_limit_pps: 0,
+                ..Default::default()
+            })
+            .validate_live()
+            .is_err()
+        );
+        assert!(
+            (ServerConfig {
+                rate_limit_burst: 0,
+                ..Default::default()
+            })
+            .validate_live()
+            .is_err()
+        );
+        assert!(
+            (ServerConfig {
+                max_tracked_ips: 0,
+                ..Default::default()
+            })
+            .validate_live()
+            .is_err()
+        );
     }
 }
