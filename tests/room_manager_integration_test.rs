@@ -3164,10 +3164,10 @@ fn test_r05_matrix_2_independent_vfs_bundles_and_obstacle_sync() {
                             saw_ws = true;
                         }
                     }
-                    Some(server_packet::Payload::ObstacleSync(chunk)) => {
-                        if chunk.obstacles.iter().any(|o| o.blueprint == expected_bp) {
-                            saw_obstacle = true;
-                        }
+                    Some(server_packet::Payload::ObstacleSync(chunk))
+                        if chunk.obstacles.iter().any(|o| o.blueprint == expected_bp) =>
+                    {
+                        saw_obstacle = true;
                     }
                     _ => {}
                 }
@@ -3352,7 +3352,7 @@ fn test_r05_matrix_5_four_way_canonical_parity_across_sibling_variations() {
                 let rx = Arc::clone(&go_rx);
                 Arc::new(move |_rid: u64, tick: u64| {
                     idx.store(tick as usize, Ordering::Release);
-                    if matches!(tick, 0 | 1 | 2 | 3 | 4 | 5 | 6) {
+                    if matches!(tick, 0..=6) {
                         let _ = tx.send(tick);
                         let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
                     }
@@ -4005,7 +4005,7 @@ fn test_r05_p1_2a_d_epoch_close_reasons_pongs_and_rtt() {
                     _ => t0,
                 };
                 *tn_cb.lock().unwrap() = ts;
-                if matches!(tick, 0 | 1 | 2 | 3 | 4) {
+                if matches!(tick, 0..=4) {
                     let _ = at_tx.send(tick);
                     let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
                 }
@@ -4112,7 +4112,7 @@ fn test_r05_p1_2a_d_epoch_close_reasons_pongs_and_rtt() {
         )))
         .with_pong_sender(Arc::new(FixedPongSender(PongOutcome::Sent)))
         .with_before_tick_callback(Arc::new(move |tick| {
-            if matches!(tick, 0 | 1 | 2) {
+            if matches!(tick, 0..=2) {
                 let _ = at_tx.send(tick);
                 let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
             }
