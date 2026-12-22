@@ -6922,25 +6922,40 @@ fn test_r2_05_full_42_run_fifo_boundary_four_way_parity() {
 }
 
 // ============================================================================
-// R2-06 — Control vs injected stale-epoch observation after room recycling
-// (Matrix #1): real UDP, before_tick barriers, ingress_wait_count proofs,
-// correlated room_id/epoch/tick filtering, controlled-clock last_seen timeline,
-// Lua on_move_intent counter, B isolation, and room_id=0 alias switch.
+// R2-06 / R3-06 — Control vs injected stale-epoch observation after room
+// recycling (Matrix #1): BOTH A2 and B instrumented with strict barriers and
+// strict clocks (no silent fallback), real UDP routing proofs, active-A2 alias
+// switch window, controlled-clock last_seen timeline, and R3-05 full canonical
+// replay comparison for BOTH A2 and B.
 // ============================================================================
 
 #[test]
 fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
     #[derive(Debug)]
-    struct R206VariantResult {
+    struct R306VariantResult {
         a2_hashes: Vec<(u64, [u8; 32])>,
+        b_hashes: Vec<(u64, [u8; 32])>,
+        a2_decoded: ReplayFile,
+        b_decoded: ReplayFile,
         a2_stop_ticks: Vec<u64>,
         a2_move_count_in_replay: usize,
         a2_dequeue_delta_at_k: u64,
-        b_hashes_verified: bool,
+        b_dequeue_delta_at_k: u64,
+        alias_a2_dq: u64,
+        alias_b_dq: u64,
         a2_final_tick: u64,
+        b_final_tick: u64,
     }
 
-    let run_variant = |inject_stale: bool| -> R206VariantResult {
+    let wait_routed = |mgr: &RoomManager, target: u64, ctx: &str| {
+        let dl = Instant::now() + Duration::from_secs(2);
+        while mgr.edge_metrics_snapshot().packets_routed < target {
+            assert!(Instant::now() < dl, "[{ctx}] timed out waiting for packets_routed >= {target}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    let run_variant = |inject_stale: bool| -> R306VariantResult {
         let label = if inject_stale { "injected" } else { "control" };
         let dir = tempfile::tempdir().unwrap();
         let script_a = dir.path().join("r206_a.lua");
@@ -7007,12 +7022,61 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
                 ..Default::default()
             })
             .unwrap();
+
+        // R3-06: Instrument Room B independently from creation with strict barriers & clocks.
+        let t0 = Instant::now();
+        let b_sched = Arc::new(Mutex::new(std::collections::VecDeque::<Instant>::new()));
+        let set_b_sched = |items: Vec<Instant>| {
+            let mut g = b_sched.lock().unwrap();
+            assert!(g.is_empty(), "[{label}/B] previous clock schedule had unconsumed samples");
+            g.extend(items);
+        };
+        let (b_at_tx, b_at_rx) = mpsc::channel::<u64>();
+        let (b_go_tx, b_go_rx) = mpsc::channel::<()>();
+        let b_go_rx = Arc::new(Mutex::new(b_go_rx));
+        let b_hashes = Arc::new(Mutex::new(Vec::<(u64, [u8; 32])>::new()));
+        let b_barrier_failed = Arc::new(AtomicBool::new(false));
+        let b_hooks = RoomTestHooks {
+            before_tick: Some({
+                let tx = b_at_tx.clone();
+                let rx = Arc::clone(&b_go_rx);
+                let failed = Arc::clone(&b_barrier_failed);
+                Arc::new(move |_rid: u64, tick: u64| {
+                    if matches!(tick, 0..=4) {
+                        let _ = tx.send(tick);
+                        if rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
+                    }
+                })
+            }),
+            after_tick_hash: Some({
+                let h = Arc::clone(&b_hashes);
+                Arc::new(move |_rid: u64, tick: u64, hash: [u8; 32]| {
+                    h.lock().unwrap().push((tick, hash));
+                })
+            }),
+            step_clock_factory: Some({
+                let s = Arc::clone(&b_sched);
+                Arc::new(move |_rid: u64, _seq: u64| {
+                    let s2 = Arc::clone(&s);
+                    Box::new(move || {
+                        s2.lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_else(|| panic!("R3-06 B clock schedule exhausted"))
+                    })
+                })
+            }),
+            ..Default::default()
+        };
         let r_b = mgr
             .create_room(RoomCreateSpec {
                 explicit_room_id: Some(2),
                 map_name: "r206_b".into(),
                 script_path: Some(script_b.to_str().unwrap().to_string()),
                 tick_rate: Some(60),
+                test_hooks: Some(b_hooks),
                 ..Default::default()
             })
             .unwrap();
@@ -7062,7 +7126,10 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
             _ => panic!("expected response"),
         };
 
-        // Leave A1 cleanly -> join B on the SAME SocketAddr.
+        // Leave A1 cleanly -> join B on the SAME SocketAddr (at B tick 0).
+        assert_eq!(r2_wait_recv(&b_at_rx, &format!("{label}:B_tick0")), 0);
+        set_b_sched(vec![t0, t0]);
+        let r_join_b = mgr.edge_metrics_snapshot().packets_routed;
         client
             .send_to(
                 &encode_game_packet(2, 1, epoch_a1, disconnect_intent("switch")),
@@ -7075,6 +7142,8 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
                 server_addr,
             )
             .unwrap();
+        wait_routed(&mgr, r_join_b + 2, &format!("{label}:leave_a1_join_b"));
+        b_go_tx.send(()).unwrap();
         let resp_b = recv_resp_for_seq(&client, 3, "join_b");
         let epoch_b = match resp_b.payload.unwrap() {
             server_packet::Payload::Response(r) => {
@@ -7084,32 +7153,35 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
             }
             _ => panic!("expected joined B"),
         };
+        assert_eq!(r2_wait_recv(&b_at_rx, &format!("{label}:B_tick1")), 1);
 
         // Destroy and collect A1; confirm default alias withdrawn.
         let _ = mgr.destroy_room(r_a1.room_id).unwrap();
         assert_eq!(mgr.default_room_id(), None);
 
-        // Prepare A2 with controlled clock & barriers on ticks 0..=6.
-        let t0 = Instant::now();
+        // Prepare A2 with strict controlled clock & barriers on ticks 0..=6.
         let a2_sched = Arc::new(Mutex::new(std::collections::VecDeque::<Instant>::new()));
-        let set_sched = |items: Vec<Instant>| {
+        let set_a2_sched = |items: Vec<Instant>| {
             let mut g = a2_sched.lock().unwrap();
-            g.clear();
+            assert!(g.is_empty(), "[{label}/A2] previous clock schedule had unconsumed samples");
             g.extend(items);
         };
         let (a2_at_tx, a2_at_rx) = mpsc::channel::<u64>();
         let (a2_go_tx, a2_go_rx) = mpsc::channel::<()>();
         let a2_go_rx = Arc::new(Mutex::new(a2_go_rx));
         let a2_hashes = Arc::new(Mutex::new(Vec::<(u64, [u8; 32])>::new()));
-
+        let a2_barrier_failed = Arc::new(AtomicBool::new(false));
         let a2_hooks = RoomTestHooks {
             before_tick: Some({
                 let tx = a2_at_tx.clone();
                 let rx = Arc::clone(&a2_go_rx);
+                let failed = Arc::clone(&a2_barrier_failed);
                 Arc::new(move |_rid: u64, tick: u64| {
                     if matches!(tick, 0..=6) {
                         let _ = tx.send(tick);
-                        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                        if rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
                     }
                 })
             }),
@@ -7123,7 +7195,12 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
                 let s = Arc::clone(&a2_sched);
                 Arc::new(move |_rid: u64, _seq: u64| {
                     let s2 = Arc::clone(&s);
-                    Box::new(move || s2.lock().unwrap().pop_front().unwrap_or(t0))
+                    Box::new(move || {
+                        s2.lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_else(|| panic!("R3-06 A2 clock schedule exhausted"))
+                    })
                 })
             }),
             ..Default::default()
@@ -7144,10 +7221,10 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         assert_ne!(r_a2.match_seq, r_a1.match_seq);
         assert_eq!(mgr.default_room_id(), None, "recycled A2 must NOT inherit old alias");
 
-        // Tick 0: old invite rejected (unlinked zero room/epoch) + new invite accepted.
-        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:tick0")), 0);
-        set_sched(vec![t0, t0, t0]);
-        let routed_0 = mgr.edge_metrics_snapshot().packets_routed;
+        // A2 tick 0: old invite rejected (zero room/epoch) + new invite accepted.
+        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick0")), 0);
+        set_a2_sched(vec![t0, t0, t0]);
+        let r0 = mgr.edge_metrics_snapshot().packets_routed;
         client
             .send_to(
                 &encode_game_packet(4, 1, 0, join_intent("Stale", "", 0, "invite_gen1")),
@@ -7160,10 +7237,7 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
                 server_addr,
             )
             .unwrap();
-        let dl = Instant::now() + Duration::from_secs(2);
-        while mgr.edge_metrics_snapshot().packets_routed < routed_0 + 2 && Instant::now() < dl {
-            thread::sleep(Duration::from_millis(2));
-        }
+        wait_routed(&mgr, r0 + 2, &format!("{label}:a2_invites"));
         a2_go_tx.send(()).unwrap();
 
         let rej = recv_resp_for_seq(&client, 4, "old_invite");
@@ -7180,125 +7254,138 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         };
         assert_ne!(epoch_a2, epoch_a1);
 
-        // Tick 1 (0.0s): legitimate MoveIntent seq=10 -> ACK 10, move_calls=1.
-        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:tick1")), 1);
-        set_sched(vec![t0, t0]);
-        let routed_1 = mgr.edge_metrics_snapshot().packets_routed;
+        // A2 tick 1 (0.0s): legitimate MoveIntent seq=10 -> ACK 10, move_calls=1.
+        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick1")), 1);
+        set_a2_sched(vec![t0, t0]);
+        let r1 = mgr.edge_metrics_snapshot().packets_routed;
         client
             .send_to(
                 &encode_game_packet(10, 1, epoch_a2, move_intent(2.0, 0.0)),
                 server_addr,
             )
             .unwrap();
-        let dl = Instant::now() + Duration::from_secs(2);
-        while mgr.edge_metrics_snapshot().packets_routed < routed_1 + 1 && Instant::now() < dl {
-            thread::sleep(Duration::from_millis(2));
-        }
+        wait_routed(&mgr, r1 + 1, &format!("{label}:a2_legit_move"));
         a2_go_tx.send(()).unwrap();
 
-        // Tick 2 (4.0s): K — inject stale MoveIntent(seq=99, epoch=epoch_a1) ONLY in injected variant!
-        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:tick2")), 2);
+        // Advance B tick 1 cleanly (no input) so B pauses at tick 2 alongside A2 tick 2 (window K).
+        set_b_sched(vec![t0 + Duration::from_millis(1_000)]);
+        b_go_tx.send(()).unwrap();
+        assert_eq!(r2_wait_recv(&b_at_rx, &format!("{label}:B_tick2")), 2);
+
+        // Window K (A2 tick 2 at 4.0s, B tick 2): inject stale MoveIntent(seq=99, epoch=epoch_a1)
+        // ONLY in injected variant, release BOTH workers, and confirm BOTH complete tick 2!
+        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick2")), 2);
         let (ws_pkt_1, ws_1) = recv_ws_correlated(&client, 1, epoch_a2, 1, "after_legit_move");
         assert_eq!(ws_pkt_1.ack_movement_sequence_id, 10);
         assert!(ws_1.globals.iter().any(|g| g.key == "move_calls" && g.value == "1"));
 
-        let a2_wait_before = mgr.room_summary(1).unwrap().metrics.ingress_wait_count;
-        let b_wait_before = mgr.room_summary(2).unwrap().metrics.ingress_wait_count;
+        let a2_wait_before_k = mgr.room_summary(1).unwrap().metrics.ingress_wait_count;
+        let b_wait_before_k = mgr.room_summary(2).unwrap().metrics.ingress_wait_count;
         let t_4s = t0 + Duration::from_millis(4_000);
         if inject_stale {
-            set_sched(vec![t_4s, t_4s]);
-            let routed_k = mgr.edge_metrics_snapshot().packets_routed;
+            set_a2_sched(vec![t_4s, t_4s]);
+            let rk = mgr.edge_metrics_snapshot().packets_routed;
             client
                 .send_to(
                     &encode_game_packet(99, 1, epoch_a1, move_intent(9.0, 9.0)),
                     server_addr,
                 )
                 .unwrap();
-            let dl = Instant::now() + Duration::from_secs(2);
-            while mgr.edge_metrics_snapshot().packets_routed < routed_k + 1 && Instant::now() < dl {
-                thread::sleep(Duration::from_millis(2));
-            }
+            wait_routed(&mgr, rk + 1, &format!("{label}:stale_move_k"));
         } else {
-            set_sched(vec![t_4s]);
+            set_a2_sched(vec![t_4s]);
         }
+        set_b_sched(vec![t0 + Duration::from_millis(2_000)]);
         a2_go_tx.send(()).unwrap();
+        b_go_tx.send(()).unwrap();
 
-        // Tick 3 (4.9s): prove K completed, check dequeue delta, check ACK still 10, still active.
-        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:tick3")), 3);
-        let a2_wait_after = mgr.room_summary(1).unwrap().metrics.ingress_wait_count;
-        let b_wait_after = mgr.room_summary(2).unwrap().metrics.ingress_wait_count;
-        let dequeue_delta = a2_wait_after - a2_wait_before;
-        assert_eq!(dequeue_delta, u64::from(inject_stale), "[{label}] unexpected A2 dequeue delta");
-        assert_eq!(b_wait_after, b_wait_before, "[{label}] B must not see A2's stale packet");
+        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick3")), 3);
+        assert_eq!(r2_wait_recv(&b_at_rx, &format!("{label}:B_tick3")), 3);
+        let a2_dq_k = mgr.room_summary(1).unwrap().metrics.ingress_wait_count - a2_wait_before_k;
+        let b_dq_k = mgr.room_summary(2).unwrap().metrics.ingress_wait_count - b_wait_before_k;
+        assert_eq!(a2_dq_k, u64::from(inject_stale), "[{label}] unexpected A2 dequeue delta at K");
+        assert_eq!(b_dq_k, 0, "[{label}] B must see 0 dequeues from stale A1 packet");
         let (ws_pkt_k, ws_k) = recv_ws_correlated(&client, 1, epoch_a2, 2, "after_tick_k");
         assert_eq!(ws_pkt_k.ack_movement_sequence_id, 10, "[{label}] stale packet must not advance ACK");
         assert!(ws_k.globals.iter().any(|g| g.key == "move_calls" && g.value == "1"));
         assert!(ws_k.globals.iter().any(|g| g.key == "join_count" && g.value == "1"));
 
-        set_sched(vec![t0 + Duration::from_millis(4_900)]);
-        a2_go_tx.send(()).unwrap();
-
-        // Tick 4 (5.0s exact deadline): verify 4.9s left session active, now sweep at 5.0s enters grace!
-        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:tick4")), 4);
-        assert_eq!(mgr.room_summary(1).unwrap().metrics.active_players, 1, "[{label}] must be active at 4.9s");
-        assert_eq!(mgr.room_summary(1).unwrap().metrics.grace_players, 0, "[{label}] must not be in grace at 4.9s");
-        set_sched(vec![t0 + Duration::from_millis(5_000)]);
-        a2_go_tx.send(()).unwrap();
-
-        // Tick 5 (5.1s): verify 5.0s entered grace (last_seen was NOT refreshed by stale packet!).
-        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:tick5")), 5);
-        assert_eq!(mgr.room_summary(1).unwrap().metrics.active_players, 0, "[{label}] must enter grace at 5.0s");
-        assert_eq!(mgr.room_summary(1).unwrap().metrics.grace_players, 1, "[{label}] must be in grace at 5.0s");
-        set_sched(vec![t0 + Duration::from_millis(5_100)]);
-        a2_go_tx.send(()).unwrap();
-
-        // Tick 6: verify still in grace, then destroy A2 cleanly with final_tick == Some(5).
-        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:tick6")), 6);
-        assert_eq!(mgr.room_summary(1).unwrap().metrics.active_players, 0);
-        assert_eq!(mgr.room_summary(1).unwrap().metrics.grace_players, 1);
-        let mgr_d = Arc::clone(&mgr);
-        let d_th = thread::spawn(move || mgr_d.destroy_room(1));
-        let w_dl = Instant::now() + Duration::from_secs(3);
-        while mgr.is_routed(1) && Instant::now() < w_dl {
-            thread::sleep(Duration::from_millis(2));
-        }
-        let _ = a2_go_tx.send(());
-        let o_a2 = d_th.join().unwrap().unwrap();
-        let a2_ft = o_a2.final_tick.expect("A2 final_tick must be known");
-        assert_eq!(a2_ft, 5);
-        assert!(!o_a2.has_error);
-
-        // Explicit alias switch to B: send legitimate MoveIntent(seq=20) using room_id=0 and epoch_b!
+        // R3-06 Alias window WHILE A2 IS STILL ACTIVE (before grace!):
+        // Set default room to B (2), send legitimate MoveIntent(seq=20, room_id=0, epoch=epoch_b),
+        // release BOTH A2 tick 3 (4.9s) and B tick 3, and verify exclusive effect on B!
         mgr.set_default_room(r_b.room_id).unwrap();
         assert_eq!(mgr.default_room_id(), Some(2));
+        let a2_wait_before_alias = mgr.room_summary(1).unwrap().metrics.ingress_wait_count;
+        let b_wait_before_alias = mgr.room_summary(2).unwrap().metrics.ingress_wait_count;
+        let r_alias = mgr.edge_metrics_snapshot().packets_routed;
         client
             .send_to(
                 &encode_game_packet(20, 0, epoch_b, move_intent(1.0, 0.0)),
                 server_addr,
             )
             .unwrap();
-        let (ws_pkt_b, ws_b) = recv_ws_correlated(&client, 2, epoch_b, 1, "alias_move_b");
-        let dl_b = Instant::now() + Duration::from_secs(2);
-        let (ack_b, b_moves_ok) = if ws_pkt_b.ack_movement_sequence_id == 20 {
-            (20, ws_b.globals.iter().any(|g| g.key == "b_moves" && g.value == "1"))
-        } else {
-            let mut got = (ws_pkt_b.ack_movement_sequence_id, false);
-            while Instant::now() < dl_b {
-                let (p, w) = recv_ws_correlated(&client, 2, epoch_b, ws_b.tick + 1, "alias_move_b_wait");
-                if p.ack_movement_sequence_id == 20 {
-                    got = (20, w.globals.iter().any(|g| g.key == "b_moves" && g.value == "1"));
-                    break;
-                }
-            }
-            got
-        };
-        assert_eq!(ack_b, 20, "[{label}] room_id=0 alias move must reach B and advance B's ACK");
-        assert!(b_moves_ok, "[{label}] B must execute on_move_intent once");
+        wait_routed(&mgr, r_alias + 1, &format!("{label}:alias_move_b"));
+        set_a2_sched(vec![t0 + Duration::from_millis(4_900)]);
+        set_b_sched(vec![t0 + Duration::from_millis(3_000), t0 + Duration::from_millis(3_000)]);
+        a2_go_tx.send(()).unwrap();
+        b_go_tx.send(()).unwrap();
 
-        let o_b = mgr.destroy_room(2).unwrap();
+        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick4")), 4);
+        assert_eq!(r2_wait_recv(&b_at_rx, &format!("{label}:B_tick4")), 4);
+        let alias_a2_dq = mgr.room_summary(1).unwrap().metrics.ingress_wait_count - a2_wait_before_alias;
+        let alias_b_dq = mgr.room_summary(2).unwrap().metrics.ingress_wait_count - b_wait_before_alias;
+        assert_eq!(alias_a2_dq, 0, "[{label}] A2 must receive 0 dequeues from alias targeting B");
+        assert_eq!(alias_b_dq, 1, "[{label}] B must receive 1 dequeue from alias targeting B");
+        let (ws_pkt_b, ws_b) = recv_ws_correlated(&client, 2, epoch_b, 3, "alias_move_b_ws");
+        assert_eq!(ws_pkt_b.ack_movement_sequence_id, 20);
+        assert!(ws_b.globals.iter().any(|g| g.key == "b_moves" && g.value == "1"));
+
+        // Verify A2 remained active at 4.9s, then sweep at 5.0s enters grace (last_seen intact!).
+        assert_eq!(mgr.room_summary(1).unwrap().metrics.active_players, 1, "[{label}] A2 must be active at 4.9s");
+        assert_eq!(mgr.room_summary(1).unwrap().metrics.grace_players, 0, "[{label}] A2 must not be in grace at 4.9s");
+        set_a2_sched(vec![t0 + Duration::from_millis(5_000)]);
+        a2_go_tx.send(()).unwrap();
+
+        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick5")), 5);
+        assert_eq!(mgr.room_summary(1).unwrap().metrics.active_players, 0, "[{label}] A2 must enter grace at 5.0s");
+        assert_eq!(mgr.room_summary(1).unwrap().metrics.grace_players, 1, "[{label}] A2 must be in grace at 5.0s");
+        set_a2_sched(vec![t0 + Duration::from_millis(5_100)]);
+        a2_go_tx.send(()).unwrap();
+
+        assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick6")), 6);
+        assert_eq!(mgr.room_summary(1).unwrap().metrics.active_players, 0);
+        assert_eq!(mgr.room_summary(1).unwrap().metrics.grace_players, 1);
+
+        // Destroy A2 at tick 6 (final_tick == 5) and B at tick 4 (final_tick == 3).
+        let mgr_d1 = Arc::clone(&mgr);
+        let d1_th = thread::spawn(move || mgr_d1.destroy_room(1));
+        let w_dl = Instant::now() + Duration::from_secs(3);
+        while mgr.is_routed(1) {
+            assert!(Instant::now() < w_dl, "[{label}] A2 route not withdrawn");
+            thread::sleep(Duration::from_millis(2));
+        }
+        a2_go_tx.send(()).unwrap();
+        let o_a2 = d1_th.join().unwrap().unwrap();
+        let a2_ft = o_a2.final_tick.expect("A2 final_tick must be known");
+        assert_eq!(a2_ft, 5);
+        assert!(!o_a2.has_error);
+
+        let mgr_d2 = Arc::clone(&mgr);
+        let d2_th = thread::spawn(move || mgr_d2.destroy_room(2));
+        let w_dl2 = Instant::now() + Duration::from_secs(3);
+        while mgr.is_routed(2) {
+            assert!(Instant::now() < w_dl2, "[{label}] B route not withdrawn");
+            thread::sleep(Duration::from_millis(2));
+        }
+        b_go_tx.send(()).unwrap();
+        let o_b = d2_th.join().unwrap().unwrap();
         let b_ft = o_b.final_tick.expect("B final_tick must be known");
+        assert_eq!(b_ft, 3);
         assert!(!o_b.has_error);
         mgr.shutdown_all();
+
+        assert!(!a2_barrier_failed.load(Ordering::Acquire), "[{label}] A2 barrier timed out");
+        assert!(!b_barrier_failed.load(Ordering::Acquire), "[{label}] B barrier timed out");
 
         let a2_rp = r_a2.replay_path.unwrap();
         let b_rp = r_b.replay_path.unwrap();
@@ -7307,21 +7394,16 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
                 .status
                 .success()
         );
-        let b_hashes_verified = run_verify_cli(&[
-            "--replay",
-            &b_rp,
-            "--embedded-only",
-            "--verify",
-            "--expect-final-tick",
-            &b_ft.to_string(),
-        ])
-        .status
-        .success();
-        assert!(b_hashes_verified);
+        assert!(
+            run_verify_cli(&["--replay", &b_rp, "--embedded-only", "--verify", "--expect-final-tick", &b_ft.to_string()])
+                .status
+                .success()
+        );
 
-        let a2_player = ReplayPlayer::load_from_file(&a2_rp).unwrap();
-        let a2_move_count_in_replay = a2_player
-            .frames()
+        let a2_decoded = ReplayFile::decode(&std::fs::read(&a2_rp).unwrap()[..]).unwrap();
+        let b_decoded = ReplayFile::decode(&std::fs::read(&b_rp).unwrap()[..]).unwrap();
+        let a2_move_count_in_replay = a2_decoded
+            .frames
             .iter()
             .flat_map(|f| &f.entries)
             .filter(|e| {
@@ -7331,8 +7413,8 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
                 )
             })
             .count();
-        let a2_stop_ticks: Vec<u64> = a2_player
-            .frames()
+        let a2_stop_ticks: Vec<u64> = a2_decoded
+            .frames
             .iter()
             .flat_map(|f| f.entries.iter().map(move |e| (f.tick, e)))
             .filter(|(_, e)| {
@@ -7344,13 +7426,19 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
             .map(|(t, _)| t)
             .collect();
 
-        R206VariantResult {
+        R306VariantResult {
             a2_hashes: a2_hashes.lock().unwrap().clone(),
+            b_hashes: b_hashes.lock().unwrap().clone(),
+            a2_decoded,
+            b_decoded,
             a2_stop_ticks,
             a2_move_count_in_replay,
-            a2_dequeue_delta_at_k: dequeue_delta,
-            b_hashes_verified,
+            a2_dequeue_delta_at_k: a2_dq_k,
+            b_dequeue_delta_at_k: b_dq_k,
+            alias_a2_dq,
+            alias_b_dq,
             a2_final_tick: a2_ft,
+            b_final_tick: b_ft,
         }
     };
 
@@ -7359,11 +7447,44 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
 
     assert_eq!(ctrl.a2_dequeue_delta_at_k, 0);
     assert_eq!(inj.a2_dequeue_delta_at_k, 1);
+    assert_eq!(ctrl.b_dequeue_delta_at_k, 0);
+    assert_eq!(inj.b_dequeue_delta_at_k, 0);
+    assert_eq!(ctrl.alias_a2_dq, 0);
+    assert_eq!(inj.alias_a2_dq, 0);
+    assert_eq!(ctrl.alias_b_dq, 1);
+    assert_eq!(inj.alias_b_dq, 1);
     assert_eq!(ctrl.a2_move_count_in_replay, 1);
     assert_eq!(inj.a2_move_count_in_replay, 1);
     assert_eq!(ctrl.a2_stop_ticks, vec![4]);
     assert_eq!(inj.a2_stop_ticks, vec![4]);
-    assert_eq!(ctrl.a2_final_tick, inj.a2_final_tick);
+    assert_eq!(ctrl.a2_final_tick, 5);
+    assert_eq!(inj.a2_final_tick, 5);
+    assert_eq!(ctrl.b_final_tick, 3);
+    assert_eq!(inj.b_final_tick, 3);
     assert_eq!(ctrl.a2_hashes, inj.a2_hashes, "A2 canonical hashes must match control vs injected");
-    assert!(ctrl.b_hashes_verified && inj.b_hashes_verified);
+    assert_eq!(ctrl.b_hashes, inj.b_hashes, "B canonical hashes must match control vs injected");
+
+    let a2h = ctrl.a2_decoded.header.as_ref().unwrap();
+    let a2_exp = R305HeaderExpect {
+        instance_id: 1,
+        tick_rate: 60,
+        random_seed: 42,
+        map_name: "r206_a",
+        script_hash: &a2h.script_hash,
+        script_payload: &a2h.script_payload,
+    };
+    compare_decoded_replays_canonical("r306_a2", &ctrl.a2_decoded, &inj.a2_decoded, &a2_exp, &a2_exp)
+        .expect("A2 canonical replay must match control vs injected");
+
+    let bh = ctrl.b_decoded.header.as_ref().unwrap();
+    let b_exp = R305HeaderExpect {
+        instance_id: 2,
+        tick_rate: 60,
+        random_seed: 42,
+        map_name: "r206_b",
+        script_hash: &bh.script_hash,
+        script_payload: &bh.script_payload,
+    };
+    compare_decoded_replays_canonical("r306_b", &ctrl.b_decoded, &inj.b_decoded, &b_exp, &b_exp)
+        .expect("B canonical replay must match control vs injected");
 }
