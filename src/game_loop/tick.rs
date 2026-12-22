@@ -437,6 +437,35 @@ impl GameLoop {
         }
     }
 
+    /// Executes a single deterministic tick using an injectable monotonic clock callback
+    /// that is sampled once immediately after each successful FIFO dequeue and once
+    /// immediately before the timeout sweep (ADR-0023 §4.3, R-01 / R4-02 A).
+    ///
+    /// Empty queue checks, pre-queue drops, and deferred tail packets do NOT sample the clock.
+    /// Tick duration, interval, overrun, and `Pong.server_hold_us` continue using real time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_single_tick_with_clock<F>(
+        &mut self,
+        instance: &mut Instance,
+        intent_rx: &mpsc::Receiver<InboundClientPacket>,
+        socket: &UdpSocket,
+        tick_count: u64,
+        mut clock: F,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<TerminationReason>, TerminationReason>
+    where
+        F: FnMut() -> Instant,
+    {
+        self.step_single_tick_core(
+            instance,
+            intent_rx,
+            socket,
+            tick_count,
+            |_is_sweep| clock(),
+            out_buf,
+        )
+    }
+
     /// Executes a single deterministic tick using explicit controlled monotonic instants
     /// for dequeue and timeout sweep (R4-02 A controlled-clock testing helper).
     ///
@@ -453,6 +482,29 @@ impl GameLoop {
         sweep_now: Instant,
         out_buf: &mut Vec<u8>,
     ) -> Result<Option<TerminationReason>, TerminationReason> {
+        self.step_single_tick_core(
+            instance,
+            intent_rx,
+            socket,
+            tick_count,
+            |is_sweep| if is_sweep { sweep_now } else { dequeue_now },
+            out_buf,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_single_tick_core<F>(
+        &mut self,
+        instance: &mut Instance,
+        intent_rx: &mpsc::Receiver<InboundClientPacket>,
+        socket: &UdpSocket,
+        tick_count: u64,
+        mut sample_clock: F,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<TerminationReason>, TerminationReason>
+    where
+        F: FnMut(bool) -> Instant,
+    {
         let tick_start = Instant::now();
         if let Some(prev) = self.last_tick_started_at
             && let Some(ref m) = self.metrics
@@ -473,6 +525,8 @@ impl GameLoop {
                 break;
             };
             drained += 1;
+            // R-01: Sample monotonic clock once per successful dequeue and reuse for wait + validation.
+            let dequeue_now = sample_clock(false);
             if let Some(ref m) = self.metrics {
                 let wait_us = dequeue_now
                     .saturating_duration_since(pkt.received_at)
@@ -581,6 +635,8 @@ impl GameLoop {
         }
 
         // 1.5. Exactly one timeout sweep after nonfatal input phase, even with empty queue or full budget.
+        // R-01: Sample a fresh monotonic instant once immediately before the sweep.
+        let sweep_now = sample_clock(true);
         let grace_state_changed = match instance.sweep_timeouts_for_loop_outcome_at(sweep_now) {
             Ok(outcome) => {
                 self.drain_session_events(instance, Some(tick_count));
@@ -831,13 +887,29 @@ impl GameLoop {
         Ok(ended_reason)
     }
 
-    /// Runs the authoritative loop and returns a structured [`GameLoopOutcome`].
+    /// Runs the authoritative loop using `Instant::now` for dequeue/sweep sampling
+    /// and returns a structured [`GameLoopOutcome`].
     pub fn start_with_outcome(
+        &mut self,
+        instance: Instance,
+        intent_rx: mpsc::Receiver<InboundClientPacket>,
+        socket: Arc<UdpSocket>,
+    ) -> GameLoopOutcome {
+        self.start_with_outcome_and_clock(instance, intent_rx, socket, Instant::now)
+    }
+
+    /// Runs the authoritative loop with an injectable monotonic clock for dequeue and sweep
+    /// sampling (ADR-0023 §4.3, R-01), returning a structured [`GameLoopOutcome`].
+    pub fn start_with_outcome_and_clock<F>(
         &mut self,
         mut instance: Instance,
         intent_rx: mpsc::Receiver<InboundClientPacket>,
         socket: Arc<UdpSocket>,
-    ) -> GameLoopOutcome {
+        mut clock: F,
+    ) -> GameLoopOutcome
+    where
+        F: FnMut() -> Instant,
+    {
         let tick_duration = Duration::from_secs_f64(1.0 / self.tick_rate as f64);
         let max_accumulator = tick_duration * 5;
         let mut accumulator = Duration::ZERO;
@@ -855,14 +927,12 @@ impl GameLoop {
             accumulator = (accumulator + delta).min(max_accumulator);
 
             while accumulator >= tick_duration && self.running.load(Ordering::Acquire) {
-                let tick_now = Instant::now();
-                match self.step_single_tick_at(
+                match self.step_single_tick_with_clock(
                     &mut instance,
                     &intent_rx,
                     &socket,
                     tick_count,
-                    tick_now,
-                    tick_now,
+                    &mut clock,
                     &mut out_buf,
                 ) {
                     Ok(Some(ended)) => {
@@ -1198,5 +1268,381 @@ mod tests {
             inst.get_entity(1).unwrap().velocity,
             crate::world::fixed_point::DeterministicVector2::ZERO
         );
+    }
+
+    struct ControlledClock {
+        instants: Vec<Instant>,
+        index: usize,
+        fallback: Instant,
+    }
+
+    impl ControlledClock {
+        fn new(instants: Vec<Instant>, fallback: Instant) -> Self {
+            Self {
+                instants,
+                index: 0,
+                fallback,
+            }
+        }
+
+        fn next(&mut self) -> Instant {
+            let val = self.instants.get(self.index).copied().unwrap_or(self.fallback);
+            self.index += 1;
+            val
+        }
+
+        fn calls(&self) -> usize {
+            self.index
+        }
+    }
+
+    #[test]
+    fn test_r01_deadline_crossed_during_drain_and_exact_wait_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let metrics = Arc::new(RoomMetrics::new());
+        let replay_path = dir.path().join("r01_drain.loci");
+
+        let script = r#"
+            function on_move_intent(id, dx, dy)
+                Loci.Commands.set_velocity(id, { x = dx, y = dy })
+            end
+        "#;
+        let mut gl = GameLoop::new(30)
+            .with_max_packets_per_tick(4)
+            .with_metrics(Arc::clone(&metrics));
+        gl.enable_recording(
+            1,
+            42,
+            "r01".into(),
+            60,
+            replay_path.to_str().unwrap().to_string(),
+            Instance::hash_script_payload(script),
+            script.to_string(),
+        );
+        let mut inst = Instance::new(1, 30, 10, 42).with_grace_period_secs(30);
+        inst.load_script(script).unwrap();
+        let addr: SocketAddr = "127.0.0.1:46101".parse().unwrap();
+        let dummy_addr: SocketAddr = "127.0.0.1:46199".parse().unwrap();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(10);
+
+        // Tick 0: record Join + Move through the production FIFO + controlled clock.
+        tx.send(InboundClientPacket {
+            addr,
+            sequence_id: 1,
+            timestamp: 0,
+            room_id: 1,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: t0,
+            intent: ClientIntent {
+                intent: Some(client_intent::Intent::Join(JoinIntent {
+                    player_name: "Mover".into(),
+                    schema_version: SCHEMA_VERSION,
+                    session_token: String::new(),
+                    client_capabilities: 0,
+                    access_token: String::new(),
+                })),
+            },
+        })
+        .unwrap();
+        tx.send(InboundClientPacket {
+            addr,
+            sequence_id: 2,
+            timestamp: 0,
+            room_id: 1,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: t0,
+            intent: ClientIntent {
+                intent: Some(client_intent::Intent::Move(
+                    crate::network::packets::MoveIntent {
+                        direction: Some(crate::network::packets::Vector2 {
+                            x_bits: 2 * 65536,
+                            y_bits: 0,
+                        }),
+                    },
+                )),
+            },
+        })
+        .unwrap();
+        let mut clock0 = ControlledClock::new(vec![t0, t0, t0], t0);
+        let mut buf = Vec::new();
+        gl.step_single_tick_with_clock(&mut inst, &rx, &sock, 0, || clock0.next(), &mut buf)
+            .unwrap();
+        let hash_tick_0 = crate::replay::compute_canonical_state_hash(&inst, 0);
+
+        // Tick 1: Two ignored/unknown-address packets received AFTER tick start (t0 + 2s and t0 + 3s).
+        let rx1 = t0 + Duration::from_millis(2000);
+        let rx2 = t0 + Duration::from_millis(3000);
+        for (seq, rx_at) in [(10u64, rx1), (11u64, rx2)] {
+            tx.send(InboundClientPacket {
+                addr: dummy_addr,
+                sequence_id: seq,
+                timestamp: 0,
+                room_id: 1,
+                session_epoch: 0,
+                ack_snapshot_tick: 0,
+                request_keyframe: false,
+                received_at: rx_at,
+                intent: ClientIntent {
+                    intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
+                },
+            })
+            .unwrap();
+        }
+
+        // Dequeue 1 at t0 + 2500ms (wait = 500ms), dequeue 2 at t0 + 4000ms (wait = 1000ms),
+        // sweep EXACTLY at deadline (t0 + 10s).
+        let mut clock = ControlledClock::new(
+            vec![
+                t0 + Duration::from_millis(2500),
+                t0 + Duration::from_millis(4000),
+                deadline,
+            ],
+            deadline,
+        );
+        gl.step_single_tick_with_clock(&mut inst, &rx, &sock, 1, || clock.next(), &mut buf)
+            .unwrap();
+
+        // Exactly 2 dequeue samples + 1 sweep sample.
+        assert_eq!(clock.calls(), 3);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.ingress_wait_count, 4);
+        assert_eq!(snap.avg_ingress_wait_us(), Some(375_000));
+        assert_eq!(snap.max_ingress_wait_us(), Some(1_000_000));
+
+        // Exact deadline equality triggers grace entry, 1 StopMovement, and a checkpoint at tick 1.
+        assert!(inst.sessions.is_empty());
+        assert!(inst.disconnected_sessions.contains_key(&1));
+        assert_eq!(
+            inst.get_entity(1).unwrap().velocity,
+            crate::world::fixed_point::DeterministicVector2::ZERO
+        );
+        let rec = gl.recorder().unwrap();
+        assert_eq!(rec.checkpoints().len(), 1);
+        assert_eq!(rec.checkpoints()[0].tick, 1);
+        let entries = &rec.frames()[1].entries;
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(
+            entries[0]
+                .engine_event
+                .as_ref()
+                .and_then(|e| e.event.as_ref()),
+            Some(crate::network::packets::engine_event::Event::StopMovement(_))
+        ));
+
+        // Verify live vs offline replay parity on ticks 0 and 1.
+        let live_hashes = [
+            (0u64, hash_tick_0),
+            (1u64, crate::replay::compute_canonical_state_hash(&inst, 1)),
+        ];
+        let bytes = rec.to_bytes().unwrap();
+        let player = ReplayPlayer::from_bytes(&bytes).unwrap();
+        let mut replay_inst = Instance::new(1, 30, 60, 42);
+        replay_inst.load_script(script).unwrap();
+        for (tick, expected_hash) in live_hashes {
+            for frame in player.frames().iter().filter(|f| f.tick == tick) {
+                for e in &frame.entries {
+                    replay_inst.apply_replay_entry(e).unwrap();
+                }
+            }
+            replay_inst.tick_without_timeouts(tick).unwrap();
+            assert_eq!(
+                crate::replay::compute_canonical_state_hash(&replay_inst, tick),
+                expected_hash
+            );
+        }
+    }
+
+    #[test]
+    fn test_r01_256_257_stale_epoch_resume_and_clock_call_counts() {
+        for budget in [4usize, 256usize] {
+            // Case A: valid ping at position `budget` refreshes using dequeue instant and survives sweep.
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (tx, rx) = mpsc::channel();
+            let mut gl = GameLoop::new(30).with_max_packets_per_tick(budget);
+            let mut inst = Instance::new(1, 30, 10, 42).with_grace_period_secs(30);
+            let addr: SocketAddr = "127.0.0.1:46201".parse().unwrap();
+            let dummy: SocketAddr = "127.0.0.1:46299".parse().unwrap();
+            let t0 = Instant::now();
+            let deadline = t0 + Duration::from_secs(10);
+            let after_deadline = t0 + Duration::from_secs(11);
+
+            let join_res = inst
+                .handle_join_with_token_at(addr, "Runner".into(), None, t0)
+                .unwrap();
+            let tok = join_res.session_token().to_string();
+            let ep = inst.get_session(&addr).unwrap().session_epoch;
+            inst.entities.get_mut(&1).unwrap().velocity =
+                crate::world::fixed_point::DeterministicVector2::from_i32(1, 0);
+
+            for i in 1..=budget {
+                let target = if i == budget { addr } else { dummy };
+                let pkt_ep = if i == budget { ep } else { 0 };
+                tx.send(InboundClientPacket {
+                    addr: target,
+                    sequence_id: i as u64,
+                    timestamp: 0,
+                    room_id: 1,
+                    session_epoch: pkt_ep,
+                    ack_snapshot_tick: 0,
+                    request_keyframe: false,
+                    received_at: t0,
+                    intent: ClientIntent {
+                        intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
+                    },
+                })
+                .unwrap();
+            }
+
+            // Even after crossing the old deadline during drain, ping at `budget` refreshes last_seen.
+            let mut instants = vec![t0; budget - 1];
+            instants.push(after_deadline); // dequeue of valid ping at position `budget`
+            instants.push(after_deadline + Duration::from_secs(1)); // sweep instant
+            let mut clock = ControlledClock::new(instants, after_deadline + Duration::from_secs(1));
+            let mut buf = Vec::new();
+            gl.step_single_tick_with_clock(&mut inst, &rx, &sock, 0, || clock.next(), &mut buf)
+                .unwrap();
+            assert_eq!(clock.calls(), budget + 1);
+            assert!(inst.sessions.contains_key(&addr));
+            assert_eq!(inst.sessions[&addr].last_seen, after_deadline);
+
+            // Case B: stale epoch at `budget`, valid ping at `budget + 1` -> enters grace on tick 0,
+            // deferred ping alone on tick 1 does NOT resume, valid JoinIntent resumes with new epoch.
+            let (tx2, rx2) = mpsc::channel();
+            let mut gl2 = GameLoop::new(30).with_max_packets_per_tick(budget);
+            let mut inst2 = Instance::new(1, 30, 10, 42).with_grace_period_secs(30);
+            let join_res2 = inst2
+                .handle_join_with_token_at(addr, "Runner".into(), None, t0)
+                .unwrap();
+            let tok2 = join_res2.session_token().to_string();
+            let ep2 = inst2.get_session(&addr).unwrap().session_epoch;
+            inst2.entities.get_mut(&1).unwrap().velocity =
+                crate::world::fixed_point::DeterministicVector2::from_i32(1, 0);
+
+            for i in 1..=(budget + 1) {
+                let (target, pkt_ep) = if i == budget {
+                    (addr, ep2 + 1) // invalid epoch consumes slot `budget`
+                } else if i == budget + 1 {
+                    (addr, ep2) // valid ping deferred to next tick
+                } else {
+                    (dummy, 0)
+                };
+                tx2.send(InboundClientPacket {
+                    addr: target,
+                    sequence_id: i as u64,
+                    timestamp: 0,
+                    room_id: 1,
+                    session_epoch: pkt_ep,
+                    ack_snapshot_tick: 0,
+                    request_keyframe: false,
+                    received_at: t0,
+                    intent: ClientIntent {
+                        intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
+                    },
+                })
+                .unwrap();
+            }
+
+            let mut clock2 = ControlledClock::new(vec![], deadline);
+            gl2.step_single_tick_with_clock(&mut inst2, &rx2, &sock, 0, || clock2.next(), &mut buf)
+                .unwrap();
+            assert_eq!(clock2.calls(), budget + 1);
+            assert!(inst2.disconnected_sessions.contains_key(&1));
+
+            // Tick 1 processes the deferred ping: must NOT resume the session from grace.
+            let mut clock2_t1 = ControlledClock::new(vec![], deadline + Duration::from_secs(1));
+            gl2.step_single_tick_with_clock(
+                &mut inst2,
+                &rx2,
+                &sock,
+                1,
+                || clock2_t1.next(),
+                &mut buf,
+            )
+            .unwrap();
+            assert_eq!(clock2_t1.calls(), 2); // 1 deferred dequeue + 1 sweep
+            assert!(inst2.sessions.is_empty());
+            assert!(inst2.disconnected_sessions.contains_key(&1));
+
+            // Empty queue tick samples clock exactly once (sweep only).
+            let mut clock2_empty = ControlledClock::new(vec![], deadline + Duration::from_secs(2));
+            gl2.step_single_tick_with_clock(
+                &mut inst2,
+                &rx2,
+                &sock,
+                2,
+                || clock2_empty.next(),
+                &mut buf,
+            )
+            .unwrap();
+            assert_eq!(clock2_empty.calls(), 1);
+
+            // Resume via JoinIntent with session_token assigns a new epoch.
+            let resume_res = inst2
+                .handle_join_with_token_at(addr, "Runner".into(), Some(&tok2), deadline)
+                .unwrap();
+            assert!(resume_res.is_resume());
+            assert_ne!(inst2.get_session(&addr).unwrap().session_epoch, ep2);
+            let _ = tok;
+        }
+    }
+
+    #[test]
+    fn test_r01_received_at_invariance_and_no_immediate_grace_expiry() {
+        let run = |offset_ms: u64| -> ([u8; 32], Option<u64>) {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (tx, rx) = mpsc::channel();
+            let metrics = Arc::new(RoomMetrics::new());
+            let mut gl = GameLoop::new(30).with_metrics(Arc::clone(&metrics));
+            let mut inst = Instance::new(1, 30, 10, 42).with_grace_period_secs(10);
+            let a1: SocketAddr = "127.0.0.1:46301".parse().unwrap();
+            let a2: SocketAddr = "127.0.0.1:46302".parse().unwrap();
+            let t0 = Instant::now();
+            let sweep = t0 + Duration::from_secs(10);
+
+            let _ = inst.handle_join_with_token_at(a1, "P1".into(), None, t0);
+            let _ = inst.handle_join_with_token_at(a2, "P2".into(), None, t0);
+            let ep1 = inst.get_session(&a1).unwrap().session_epoch;
+            tx.send(InboundClientPacket {
+                addr: a1,
+                sequence_id: 2,
+                timestamp: 0,
+                room_id: 1,
+                session_epoch: ep1,
+                ack_snapshot_tick: 0,
+                request_keyframe: false,
+                received_at: t0 + Duration::from_millis(offset_ms),
+                intent: ClientIntent {
+                    intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
+                },
+            })
+            .unwrap();
+            let mut clock = ControlledClock::new(
+                vec![t0 + Duration::from_secs(2), sweep],
+                sweep,
+            );
+            let mut buf = Vec::new();
+            gl.step_single_tick_with_clock(&mut inst, &rx, &sock, 0, || clock.next(), &mut buf)
+                .unwrap();
+            // P2 entered grace at `sweep` with positive grace -> must NOT expire immediately.
+            assert!(inst.sessions.contains_key(&a1));
+            assert!(inst.disconnected_sessions.contains_key(&2));
+            (
+                crate::replay::compute_canonical_state_hash(&inst, 0),
+                metrics.snapshot().avg_ingress_wait_us(),
+            )
+        };
+
+        let (h1, w1) = run(100);
+        let (h2, w2) = run(1500);
+        assert_eq!(h1, h2);
+        assert_eq!(w1, Some(1_900_000));
+        assert_eq!(w2, Some(500_000));
     }
 }
