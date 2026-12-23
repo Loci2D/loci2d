@@ -110,15 +110,17 @@ This document outlines the development phases, goals, and technical milestones f
 ### Phase 7: Multi-Instance & Room Management
 > **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(10–14 day Multi-Room MVP + WAN playtest readiness plan)* · [ADR-0022](adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md) · [ADR-0023](adr/en/0023-shared-port-demux-bounded-queues-and-room-manager.md) · [RoomManager implementation plan](roadmap-specs/phase7-step2-room-manager-plan.md)
 
-* [ ] **Dynamic Room Lifecycle**:
+Server `v0.7.0` delivers Block 1. After publication, Block 2 updates `sdk-love2d` and Block 3 covers `loci-arena` integration, Round 3 QA and the WAN playtest.
+
+* [x] **Dynamic Room Lifecycle**:
   - Allocate, configure (map, scripts, tick rate, max players), and teardown game rooms dynamically.
-* [ ] **Packet Demultiplexing & Room Routing**:
+* [x] **Packet Demultiplexing & Room Routing**:
   - Route UDP packets received on a shared port to the target room by room ID.
-* [ ] **Concurrent Room Execution**:
+* [x] **Concurrent Room Execution**:
   - Run room simulations concurrently with isolated state and bounded input queues per room.
-* [ ] **Per-Room Replay Logging**:
+* [x] **Per-Room Replay Logging**:
   - Isolate `.loci` match replay recordings per room instance.
-* [ ] **Server Room Administration & Metrics**:
+* [x] **Server Room Administration & Metrics**:
   - CLI commands and metrics to monitor active rooms, player counts, and tick health.
 
 ---

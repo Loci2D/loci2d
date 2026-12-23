@@ -19,7 +19,9 @@ Ever shelved a co-op or PvP game idea because "the networking is too hard"? That
 - Game jam teams where each person wants to work in the engine they're fastest in
 - Indie devs prototyping a multiplayer idea without months of infrastructure work
 
-loci2d is engine-agnostic and flexible for any session-based 2D game — brawlers, arenas, co-op prototypes, party games. At `v0.6.x`, it has completed Phase 6.5 validation (including initial 3v3 LAN playtesting and automated determinism QA, with noted caveats) and is preparing for multi-room and WAN support (`v0.7`).
+loci2d is engine-agnostic and flexible for any session-based 2D game — brawlers, arenas, co-op prototypes, party games.
+
+Server `v0.7.0` can host multiple rooms on one UDP port with `--multi-room`. Each room runs its own simulation, has a separate input queue and can record its own replay. Single-room mode remains the default.
 
 ---
 
