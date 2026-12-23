@@ -44,8 +44,9 @@ fn test_live_spectator_replay_broadcasting() {
                 intent: Some(ClientIntent {
                     intent: Some(client_intent::Intent::Join(JoinIntent {
                         player_name: "Alice".to_string(),
-                    schema_version: 1, session_token: String::new() })),
+                    schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
                 }),
+                engine_event: None,
             },
             ReplayIntentEntry {
                 entity_id: 2,
@@ -53,8 +54,9 @@ fn test_live_spectator_replay_broadcasting() {
                 intent: Some(ClientIntent {
                     intent: Some(client_intent::Intent::Join(JoinIntent {
                         player_name: "Bob".to_string(),
-                    schema_version: 1, session_token: String::new() })),
+                    schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
                 }),
+                engine_event: None,
             },
         ],
     );
@@ -78,6 +80,7 @@ fn test_live_spectator_replay_broadcasting() {
                         }),
                     })),
                 }),
+                engine_event: None,
             },
             ReplayIntentEntry {
                 entity_id: 2,
@@ -90,6 +93,7 @@ fn test_live_spectator_replay_broadcasting() {
                         }),
                     })),
                 }),
+                engine_event: None,
             },
         ],
     );
@@ -120,7 +124,9 @@ fn test_live_spectator_replay_broadcasting() {
 
     const TEST_REPLAY_SPEED: f32 = 2.0;
     let player_handle = thread::spawn(move || {
-        player.broadcast_live(socket, intent_rx, TEST_REPLAY_SPEED, 128, running_clone);
+        player
+            .broadcast_live(socket, intent_rx, TEST_REPLAY_SPEED, 128, running_clone)
+            .expect("broadcast_live should succeed");
     });
 
     // 3. Connect Spectator 1 (Godot-like) sending JoinIntent
@@ -135,8 +141,12 @@ fn test_live_spectator_replay_broadcasting() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "GodotSpectator".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut join_buf = Vec::new();
     join_packet.encode(&mut join_buf).unwrap();
@@ -152,8 +162,12 @@ fn test_live_spectator_replay_broadcasting() {
         sequence_id: 1,
         timestamp: 0,
         intent: Some(ClientIntent {
-            intent: Some(client_intent::Intent::Ping(PingIntent {})),
+            intent: Some(client_intent::Intent::Ping(PingIntent { client_rtt_us: 0 })),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut ping_buf = Vec::new();
     ping_packet.encode(&mut ping_buf).unwrap();
@@ -209,6 +223,10 @@ fn test_live_spectator_replay_broadcasting() {
                 reason: "Spectator closed window".to_string(),
             })),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut disc_buf = Vec::new();
     disc_packet.encode(&mut disc_buf).unwrap();

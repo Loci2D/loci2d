@@ -19,7 +19,9 @@ Já engavetou uma ideia de jogo cooperativo ou PvP porque "a parte de rede é co
 - Equipes de game jam onde cada pessoa quer trabalhar na engine em que é mais rápida
 - Devs indie prototipando uma ideia multiplayer sem meses de trabalho de infraestrutura
 
-O loci2d é agnóstico em relação à engine e flexível pra qualquer jogo 2D baseado em partidas — brawlers, arenas, protótipos cooperativos, party games. Na versão `v0.6.x`, concluiu a validação da Fase 6.5 (incluindo playtest inicial 3v3 em LAN e QA automatizada de determinismo, com ressalvas documentadas) e agora se prepara para suporte a múltiplas salas e WAN (`v0.7`).
+O loci2d é agnóstico em relação à engine e flexível pra qualquer jogo 2D baseado em partidas — brawlers, arenas, protótipos cooperativos, party games.
+
+O servidor `v0.7.0` permite executar várias salas em uma única porta UDP com `--multi-room`. Cada sala executa sua própria simulação, tem uma fila de entrada separada e pode gravar seu próprio replay. O modo padrão continua sendo o de sala única.
 
 ---
 
@@ -239,6 +241,9 @@ cargo run --bin loci2d -- --record match_01.loci --checkpoint-interval 120
 # 3. Verificação Determinística Headless (Ideal para CI, velocidade máxima)
 cargo run --bin loci2d -- --replay match_01.loci --verify
 
+# 3b. Verificar Usando Somente o Script Embarcado (ignora SCRIPT_PATH / SCRIPTS_DIR / .env)
+cargo run --bin loci2d -- --replay match_01.loci --embedded-only --verify
+
 # 4. Servidor de Transmissão para Espectadores (Transmite para Godot, Love2D, Python, CLI)
 cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --speed 1.0
 
@@ -248,6 +253,12 @@ cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --sp
 # 6. Exportar Telemetria CSV (por tick e entidade) de um Replay
 cargo run --bin loci2d -- --replay match_01.loci --export-csv match_01.csv
 ```
+
+O encerramento normal grava um checkpoint no último tick concluído, mesmo antes do primeiro checkpoint periódico. O `--verify` exige pelo menos um checkpoint e retorna código 1 se não houver nenhum. Replays antigos continuam verificáveis até o último checkpoint gravado.
+
+Na reprodução (`--verify`, `--export-csv`, `--broadcast`), a seleção do script segue esta precedência:
+- `--embedded-only` usa somente `header.script_payload` embarcado no `.loci`, ignorando `SCRIPT_PATH` e `SCRIPTS_DIR` (inclusive valores do `.env`). Exige `--replay` e entra em conflito com `--script-path` e `--scripts-dir` na linha de comando. Um replay `v1` legado contendo apenas `script_hash` (sem payload) é rejeitado em `--embedded-only`.
+- Sem `--embedded-only`, `--script-path` (ou `SCRIPT_PATH`) tem precedência; caso contrário, a descoberta automática procura `{scripts_dir}/{map_name}/main.lua` estritamente contido sob a raiz de scripts (caminhos absolutos, `..` e links simbólicos que escapem da raiz são inelegíveis e usam o payload embarcado sem rejeitar os metadados do arquivo). Se um script local elegível falhar ao carregar ou divergir de `header.script_hash`, a reprodução encerra com código `1` sem fallback.
 
 ### Verificação E2E e Cross-Architecture de Replays
 
@@ -270,6 +281,7 @@ O `loci2d` pode ser configurado através de variáveis de ambiente (ou arquivo `
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `BIND_ADDR` | `127.0.0.1:8080` | IP e porta UDP de escuta do servidor autoritativo |
+| `ROOM_QUEUE_CAPACITY` | `1024` | Capacidade da fila UDP por sala, de 1 a 65536 entradas |
 | `TICK_RATE` | `30` | Frequência de simulação em Hz |
 | `CLIENT_TIMEOUT_SECS` | `10` | Limite de inatividade antes de desconectar clientes |
 | `SESSION_GRACE_PERIOD_SECS` | `30` | Período de graça mantendo o avatar para reconexão via `session_token` |
@@ -285,8 +297,14 @@ O `loci2d` pode ser configurado através de variáveis de ambiente (ou arquivo `
 loci2d [OPÇÕES]
 
 OPÇÕES:
+  --multi-room                 Ativa o modo multi-sala (ex.: --multi-room --no-default-room para iniciar vazio; --multi-room --max-rooms 1 para partidas sucessivas)
+  --no-default-room            Inicia com zero salas (exige --multi-room, MULTI_ROOM=1 ou --playtest)
+  --playtest                   Perfil endurecido de playtest online (implica --multi-room --no-default-room, captura e token obrigatórios, convites em TTY privado)
+  --max-rooms <N>              Limite administrativo de salas simultâneas (padrão: 16; não ativa multi-sala sozinho)
+  --room-queue-capacity <N>    Fila UDP por sala, 1..=65536 (ROOM_QUEUE_CAPACITY, padrão: 1024)
   --scripts-dir <DIR>          Diretório base contendo os scripts de mapas (padrão: scripts)
   --script-path <ARQUIVO>      Caminho explícito para o script Lua (sobrescreve --scripts-dir e --map)
+  --embedded-only              Usa somente o script embarcado no arquivo --replay (ignora SCRIPT_PATH/SCRIPTS_DIR)
   --map <NOME>                 Identificador do mapa da arena (padrão: default_arena)
   --record <ARQUIVO>           Habilita gravação de partida ao vivo para um arquivo .loci
   --record-csv <ARQUIVO>       Captura telemetria CSV (por tick/entidade) durante a partida ao vivo
@@ -300,9 +318,13 @@ OPÇÕES:
   --log-level <NÍVEL>          Define verbosidade: off, error, warn, info, debug, trace (ou env LOCI_LOG)
   --verbose, -v                Atalho para --log-level debug
   --quiet, -q                  Atalho para --log-level warn
-  --log-file <CAMINHO>         Grava logs estruturados do servidor em arquivo no disco
+  --access-token <CODIGO>      Exige um token de acesso pré-provisionado (evite segredos em argumentos, histórico do shell ou gravação de sessão)
+  --generate-access-token      Gera um convite após a admissão e o exibe uma vez após a publicação da sala em TTY interativo privado
+  --log-file <CAMINHO>         Grava logs estruturados e auditorias RoomOutcome (sempre persistidas independente do nível; erro de escrita/flush retorna saída 1; pode coexistir com TTY privado)
   --help, -h                   Exibe esta mensagem de ajuda
 ```
+
+Ao verificar se um valor coincide com uma opção reservada, a CLI desconsidera espaços nas extremidades. Os caminhos aceitos preservam os espaços originais. Para usar um arquivo cujo nome coincide com uma opção, informe um caminho explícito, como `--record ./--no-record`.
 
 ---
 

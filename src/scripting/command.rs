@@ -181,7 +181,10 @@ impl CommandBuffer {
                         );
                     }
 
+                    let active_tick = instance.active_tick;
+                    entity.name_changed_tick = active_tick;
                     for (k, v) in properties {
+                        entity.property_changed_tick.insert(k.clone(), active_tick);
                         entity.properties.insert(k, v);
                     }
 
@@ -307,12 +310,10 @@ impl CommandBuffer {
                     key,
                     value,
                 } => {
-                    if let Some(entity) = instance.entities.get_mut(&entity_id) {
-                        entity.properties.insert(key, value);
-                    }
+                    instance.set_entity_property(entity_id, key, value);
                 }
                 Command::SetGlobalProperty { key, value } => {
-                    instance.globals.insert(key, value);
+                    instance.set_global(key, value);
                 }
                 Command::SendEvent { event_name, data } => {
                     // TODO(Phase X): Implement actual event broadcasting to clients
@@ -375,12 +376,25 @@ impl CommandBuffer {
                         .with_blueprint(blueprint.clone())
                         .with_collision_type(collision_type)
                         .with_properties(properties);
-                    instance.add_static_obstacle(obstacle);
-                    if instance.logging_enabled {
-                        println!(
-                            "[CommandBuffer] Spawned static obstacle {} from blueprint '{}' (is_solid={})",
-                            obstacle_id, blueprint, is_solid
-                        );
+                    match instance.try_add_static_obstacle(obstacle) {
+                        Ok(()) => {
+                            if instance.logging_enabled {
+                                println!(
+                                    "[CommandBuffer] Spawned static obstacle {} from blueprint '{}' (is_solid={})",
+                                    obstacle_id, blueprint, is_solid
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if instance.logging_enabled {
+                                crate::log_warn!(
+                                    "CommandBuffer",
+                                    "Rejected oversized static obstacle {}: {}",
+                                    obstacle_id,
+                                    e
+                                );
+                            }
+                        }
                     }
                 }
                 Command::DestroyStaticObstacle { obstacle_id } => {
@@ -394,8 +408,15 @@ impl CommandBuffer {
                     key,
                     value,
                 } => {
-                    if let Some(obstacle) = instance.static_obstacles.get_mut(&obstacle_id) {
-                        obstacle.properties.insert(key, value);
+                    if let Err(e) = instance.try_set_obstacle_property(obstacle_id, key, value)
+                        && instance.logging_enabled
+                    {
+                        crate::log_warn!(
+                            "CommandBuffer",
+                            "Rejected oversized obstacle property update on {}: {}",
+                            obstacle_id,
+                            e
+                        );
                     }
                 }
                 Command::SetMapBounds { bounds } => {

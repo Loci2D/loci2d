@@ -24,6 +24,9 @@ pub struct Entity {
     // ADR-0021 Additions (Physical Projectiles & Sensors)
     pub is_sensor: bool,
     pub remaining_lifetime_ticks: Option<u32>,
+    // ADR-0022 Non-Canonical Delta Sync Tracking (excluded from compute_canonical_state_hash)
+    pub name_changed_tick: u64,
+    pub property_changed_tick: BTreeMap<String, u64>,
 }
 
 impl Entity {
@@ -49,6 +52,8 @@ impl Entity {
             properties: BTreeMap::new(),
             is_sensor,
             remaining_lifetime_ticks: None,
+            name_changed_tick: 0,
+            property_changed_tick: BTreeMap::new(),
         }
     }
 

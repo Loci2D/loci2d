@@ -17,11 +17,22 @@ message ReplayHeader {
   string script_payload = 9;    // Raw Lua script payload required for spectator replay
 }
 
-// Single logged intent event stamped by entity_id
+// Internal deterministic engine event to stop an entity's movement and navigation (ADR-0024).
+message StopMovementEvent {}
+
+// Typed internal engine event recorded in replay order (added in ReplayHeader.version = 2).
+message EngineEvent {
+  oneof event {
+    StopMovementEvent stop_movement = 1;
+  }
+}
+
+// Single logged intent or engine event stamped by entity_id
 message ReplayIntentEntry {
   uint64 entity_id = 1;
-  string player_name = 2;       // Populated on join events; empty string uses 0 bytes on wire in Proto3
+  string player_name = 2;       // Populated on join/timeout disconnect; empty for StopMovement
   ClientIntent intent = 3;      // Concrete action (Move, Action, Join, Disconnect)
+  EngineEvent engine_event = 4; // Added in ReplayHeader.version = 2
 }
 
 // All inputs executed on a single fixed tick

@@ -19,7 +19,9 @@ Ever shelved a co-op or PvP game idea because "the networking is too hard"? That
 - Game jam teams where each person wants to work in the engine they're fastest in
 - Indie devs prototyping a multiplayer idea without months of infrastructure work
 
-loci2d is engine-agnostic and flexible for any session-based 2D game — brawlers, arenas, co-op prototypes, party games. At `v0.6.x`, it has completed Phase 6.5 validation (including initial 3v3 LAN playtesting and automated determinism QA, with noted caveats) and is preparing for multi-room and WAN support (`v0.7`).
+loci2d is engine-agnostic and flexible for any session-based 2D game — brawlers, arenas, co-op prototypes, party games.
+
+Server `v0.7.0` can host multiple rooms on one UDP port with `--multi-room`. Each room runs its own simulation, has a separate input queue and can record its own replay. Single-room mode remains the default.
 
 ---
 
@@ -239,6 +241,9 @@ cargo run --bin loci2d -- --record match_01.loci --checkpoint-interval 120
 # 3. Headless Determinism Verification (CI-Ready, max CPU speed)
 cargo run --bin loci2d -- --replay match_01.loci --verify
 
+# 3b. Verify Strictly Using the Embedded Script (ignores SCRIPT_PATH / SCRIPTS_DIR / .env)
+cargo run --bin loci2d -- --replay match_01.loci --embedded-only --verify
+
 # 4. Live Spectator Broadcast Server (Broadcasts to Godot, Love2D, Python, CLI)
 cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --speed 1.0
 
@@ -248,6 +253,12 @@ cargo run --bin loci2d -- --replay match_01.loci --broadcast 127.0.0.1:8080 --sp
 # 6. Export Per-Tick / Per-Entity Telemetry CSV from a Replay
 cargo run --bin loci2d -- --replay match_01.loci --export-csv match_01.csv
 ```
+
+Graceful shutdown records the last completed tick, even before the first periodic checkpoint. `--verify` requires at least one checkpoint and exits with code 1 if none are present. Older replays remain verifiable up to their last recorded checkpoint.
+
+During replay playback (`--verify`, `--export-csv`, `--broadcast`), script selection follows this precedence:
+- `--embedded-only` uses only `header.script_payload` embedded in the `.loci` file, ignoring `SCRIPT_PATH` and `SCRIPTS_DIR` (including values loaded from `.env`). It requires `--replay` and conflicts with `--script-path` and `--scripts-dir` on the command line. A legacy `v1` replay with `script_hash` only (empty payload) is rejected under `--embedded-only`.
+- Without `--embedded-only`, an explicit `--script-path` (or `SCRIPT_PATH`) takes precedence; otherwise auto-discovery looks for `{scripts_dir}/{map_name}/main.lua` strictly contained under the scripts root (absolute paths, `..`, and escaping symlinks are ineligible and fall back to the embedded payload without rejecting the replay metadata). If an eligible local script fails to load or mismatches `header.script_hash`, playback stops with exit code `1` without falling back.
 
 ### E2E & Cross-Architecture Replay Verification
 
@@ -270,6 +281,7 @@ You can also export the generated `.loci` file to verify bit-exact determinism o
 | Variable | Default | Description |
 |---|---|---|
 | `BIND_ADDR` | `127.0.0.1:8080` | UDP host and port to bind the authoritative server |
+| `ROOM_QUEUE_CAPACITY` | `1024` | Per-room UDP ingress queue capacity from 1 to 65536 entries |
 | `TICK_RATE` | `30` | Simulation tick frequency in Hz |
 | `CLIENT_TIMEOUT_SECS` | `10` | Inactivity threshold before dropping disconnected clients |
 | `SESSION_GRACE_PERIOD_SECS` | `30` | Grace period holding disconnected avatar for token-based Session Resume |
@@ -285,8 +297,14 @@ You can also export the generated `.loci` file to verify bit-exact determinism o
 loci2d [OPTIONS]
 
 OPTIONS:
+  --multi-room                 Enable concurrent multi-room mode (e.g. --multi-room --no-default-room to start empty; --multi-room --max-rooms 1 for sequential matches)
+  --no-default-room            Start with zero rooms (requires --multi-room, MULTI_ROOM=1, or --playtest)
+  --playtest                   Hardened online playtest profile (implies --multi-room --no-default-room, mandatory capture & token, private TTY invites)
+  --max-rooms <N>              Administrative maximum concurrent rooms (default: 16; does not enable multi-room by itself)
+  --room-queue-capacity <N>    Per-room UDP ingress queue, 1..=65536 (ROOM_QUEUE_CAPACITY, default: 1024)
   --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)
   --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)
+  --embedded-only              Use only the script embedded in the --replay file (ignores SCRIPT_PATH/SCRIPTS_DIR)
   --map <NAME>                 Map arena identifier (default: default_arena)
   --record <FILE>              Enable live match recording to a .loci file
   --record-csv <FILE>          Capture per-tick/per-entity CSV telemetry during live match
@@ -300,9 +318,13 @@ OPTIONS:
   --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)
   --verbose, -v                Shortcut for --log-level debug
   --quiet, -q                  Shortcut for --log-level warn
-  --log-file <PATH>            Write structured server logs to a file on disk
+  --access-token <CODE>        Require a pre-provisioned room access token (prefer private console over shell history)
+  --generate-access-token      Generate a room invite after admission and print it once after publication on a private interactive TTY
+  --log-file <PATH>            Write structured logs and RoomOutcome audits (always persisted regardless of log level; write/flush error exits 1; may coexist with a private TTY)
   --help, -h                   Show this help message
 ```
+
+The CLI ignores surrounding whitespace when checking whether a value matches a reserved option. Accepted paths retain their original spaces. If a filename matches an option, use an explicit path such as `--record ./--no-record`.
 
 ---
 

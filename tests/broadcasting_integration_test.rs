@@ -92,8 +92,12 @@ fn test_client_receives_world_state_on_join() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Alice".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -125,8 +129,12 @@ fn test_client_receives_position_updates_after_move() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Bob".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -147,6 +155,10 @@ fn test_client_receives_position_updates_after_move() {
                 }),
             })),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     move_packet.encode(&mut buf).unwrap();
@@ -188,8 +200,12 @@ fn test_multi_client_world_state_broadcasting() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Alice".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join1.encode(&mut buf).unwrap();
@@ -202,8 +218,12 @@ fn test_multi_client_world_state_broadcasting() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Charlie".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     join2.encode(&mut buf).unwrap();
@@ -245,8 +265,12 @@ fn test_despawn_synchronization_on_disconnect() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Alice".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join1.encode(&mut buf).unwrap();
@@ -259,8 +283,12 @@ fn test_despawn_synchronization_on_disconnect() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Dave".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     join2.encode(&mut buf).unwrap();
@@ -281,6 +309,10 @@ fn test_despawn_synchronization_on_disconnect() {
                 reason: "Dave is leaving".to_string(),
             })),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     dc.encode(&mut buf).unwrap();

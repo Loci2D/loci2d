@@ -171,7 +171,7 @@ end
             let join_intent = ClientIntent {
                 intent: Some(client_intent::Intent::Join(JoinIntent {
                     player_name: name.clone(),
-                schema_version: 1, session_token: String::new() })),
+                schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
             };
             if let loci2d::world::instance::ApplyIntentResult::Ok(Some(entry)) = sim_instance.apply_intent(addr, join_intent) {
                 tick_entries.push(entry);
@@ -261,8 +261,8 @@ end
         Ok(report) => {
             println!("   ✅ {}", report);
         }
-        Err(desync) => {
-            eprintln!("   ❌ Determinism verification failed:\n{}", desync);
+        Err(err) => {
+            eprintln!("   ❌ Determinism verification failed:\n{}", err);
             std::process::exit(1);
         }
     }

@@ -45,8 +45,8 @@ fn build_recorded_match(
     let join_a = ClientIntent {
         intent: Some(client_intent::Intent::Join(JoinIntent {
             player_name: "Alice, Jr".to_string(),
-            schema_version: 1, session_token: String::new()
-        })),
+            schema_version: 1, session_token: String::new(), client_capabilities: 0
+        , access_token: String::new()})),
     };
     let move_a = ClientIntent {
         intent: Some(client_intent::Intent::Move(MoveIntent {
@@ -257,9 +257,13 @@ fn test_live_game_loop_record_csv() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Runner".to_string(),
-                schema_version: 1, session_token: String::new()
-            })),
+                schema_version: 1, session_token: String::new(), client_capabilities: 0
+            , access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let buf = join_packet.encode_to_vec();
     client_sock.send_to(&buf, server_addr).unwrap();

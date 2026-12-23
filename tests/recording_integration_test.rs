@@ -59,8 +59,12 @@ fn test_live_match_recording_flow() {
         intent: Some(ClientIntent {
             intent: Some(client_intent::Intent::Join(JoinIntent {
                 player_name: "Alice".to_string(),
-            schema_version: 1, session_token: String::new() })),
+            schema_version: 1, session_token: String::new() , client_capabilities: 0, access_token: String::new()})),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     let mut buf = Vec::new();
     join_packet.encode(&mut buf).unwrap();
@@ -79,6 +83,10 @@ fn test_live_match_recording_flow() {
                 }),
             })),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     move_packet.encode(&mut buf).unwrap();
@@ -94,6 +102,10 @@ fn test_live_match_recording_flow() {
                 reason: "Match finished".to_string(),
             })),
         }),
+        room_id: 0,
+        session_epoch: 0,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
     };
     buf.clear();
     disc_packet.encode(&mut buf).unwrap();
@@ -114,7 +126,7 @@ fn test_live_match_recording_flow() {
 
     let header = replay.header.expect("Missing replay header");
     assert_eq!(header.magic, "LOCI_REPLAY");
-    assert_eq!(header.version, 1);
+    assert_eq!(header.version, 2);
     assert_eq!(header.tick_rate, 60);
     assert_eq!(header.random_seed, 42);
     assert_eq!(header.map_name, "arena_test");

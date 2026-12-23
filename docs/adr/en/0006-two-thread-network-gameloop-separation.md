@@ -5,6 +5,8 @@
 Accepted — **Temporary (Phase 1–3)**  
 Expected to be revisited in **Phase 5** when multi-instance concurrency is introduced.
 
+> **2026-12-22** — [ADR-0023](0023-shared-port-demux-bounded-queues-and-room-manager.md) extends the network and simulation split for Phase 7 with a shared UDP demultiplexer, bounded per-room queues and a dedicated worker per active room. The original single-room decision is preserved below.
+
 ## Context
 
 In Phase 1, two responsibilities that were previously coupled on a single thread need to be decoupled:

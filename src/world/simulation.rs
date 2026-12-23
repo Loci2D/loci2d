@@ -86,6 +86,7 @@ fn tick_inner(
     tick_count: u64,
     sweep_timeouts: bool,
 ) -> Result<Vec<(u64, String)>, String> {
+    instance.set_active_tick(tick_count);
     let mut cmd_buffer = CommandBuffer::new();
     let mut buffers = std::mem::take(&mut instance.simulation_buffers);
 
@@ -129,6 +130,7 @@ fn tick_inner(
         }
     }
 
+    instance.finish_simulated_tick(tick_count);
     Ok(timed_out)
 }
 
