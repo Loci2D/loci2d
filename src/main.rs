@@ -1305,6 +1305,10 @@ mod room_shutdown_tests {
         let Ok(mode) = std::env::var("LOCI_TEST_OBSERVED_SHUTDOWN") else {
             return;
         };
+        if mode == "SIGINT_SATURATED" {
+            saturated_sigint_child();
+            return;
+        }
         let joins = Arc::new(AtomicUsize::new(0));
         let ticks = Arc::new(AtomicUsize::new(0));
         let manager = Arc::new(
@@ -1410,6 +1414,324 @@ mod room_shutdown_tests {
         assert_eq!(std::fs::read_dir("captures").unwrap().count(), 1);
         assert!(Path::new("captures/unrelated").is_file());
         mark("collected", &generation.to_string());
+    }
+
+    fn saturated_sigint_child() {
+        use loci2d::replay::ReplayPlayer;
+        use loci2d::room::outcome::{TerminationReason, log_room_outcome};
+        use std::sync::Mutex;
+        use std::sync::mpsc;
+
+        logging::set_log_file("audit.log").unwrap();
+        let a_joins = Arc::new(AtomicUsize::new(0));
+        let b_joins = Arc::new(AtomicUsize::new(0));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let audit = Arc::new(Mutex::new(Vec::new()));
+        let count_ticks = Arc::new({
+            let ticks = Arc::clone(&ticks);
+            move |_, _, _| {
+                ticks.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let manager = Arc::new(
+            RoomManager::start_with_hooks(
+                Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                RoomManagerConfig {
+                    multi_room: true,
+                    room_queue_capacity: 4,
+                    max_packets_per_tick: 4,
+                    rate_limit_pps: 100_000,
+                    rate_limit_burst: 100_000,
+                    replays_dir: Some(PathBuf::from("captures")),
+                    ..Default::default()
+                },
+                Arc::new({
+                    let audit = Arc::clone(&audit);
+                    move |outcome| {
+                        log_room_outcome(outcome)?;
+                        audit
+                            .lock()
+                            .unwrap()
+                            .push((outcome.room_id, outcome.match_seq));
+                        Ok(())
+                    }
+                }),
+                Some(RoomTestHooks {
+                    join_counter: Some(Arc::clone(&b_joins)),
+                    after_tick_hash: Some(count_ticks.clone()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap(),
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+        let (console, handler) = start_operator_console(&manager, &flag);
+        handler.unwrap();
+        let (paused, worker_at_zero) = mpsc::channel();
+        let a = manager
+            .create_room(RoomCreateSpec {
+                explicit_room_id: Some(1),
+                set_default: true,
+                map_name: "saturated_a".into(),
+                test_hooks: Some(RoomTestHooks {
+                    before_tick: Some(Arc::new(move |id, tick| {
+                        assert_eq!((id, tick), (1, 0));
+                        paused.send(()).unwrap();
+                        await_state("A release after SIGINT observation", || {
+                            Path::new("release_a").is_file().then_some(())
+                        });
+                    })),
+                    after_tick_hash: Some(count_ticks),
+                    join_counter: Some(Arc::clone(&a_joins)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        worker_at_zero
+            .recv_timeout(Duration::from_secs(10))
+            .expect("A before tick 0");
+        assert_eq!(manager.default_room_id(), Some(1));
+        assert!(manager.is_routed(1));
+        console.mark_ready();
+        mark("ready", &manager.local_addr().unwrap().to_string());
+
+        let b = await_state("B starting with FIFO writer held", || {
+            if !Path::new("fifo_held").is_file() {
+                return None;
+            }
+            manager
+                .room_summary(2)
+                .filter(|r| r.metrics.lifecycle_state == RoomLifecycleState::Starting)
+        });
+        let queue = console.queue();
+        await_state("32 admin commands and one rejection", || {
+            (queue.pending_commands_and_rejections_for_test() == (DEFAULT_ADMIN_QUEUE_CAPACITY, 1))
+                .then_some(())
+        });
+        let initial = manager.edge_metrics_snapshot();
+        let initial_drop_a = manager
+            .room_summary(1)
+            .unwrap()
+            .metrics
+            .ingress_queue_dropped;
+        let first = await_state("first UDP saturation window", || {
+            let edge = manager.edge_metrics_snapshot();
+            let room = manager.room_summary(1).unwrap();
+            (edge.queue_full_dropped > initial.queue_full_dropped
+                && room.metrics.ingress_queue_dropped > initial_drop_a)
+                .then_some((edge, room.metrics.ingress_queue_dropped))
+        });
+        let second = await_state("second UDP saturation window", || {
+            let edge = manager.edge_metrics_snapshot();
+            let room = manager.room_summary(1).unwrap();
+            (edge.queue_full_dropped >= first.0.queue_full_dropped + 8
+                && room.metrics.ingress_queue_dropped >= first.1 + 8)
+                .then_some((edge, room.metrics.ingress_queue_dropped))
+        });
+        assert_eq!(second.0.rate_limited_dropped, initial.rate_limited_dropped);
+        assert_eq!(second.0.malformed_dropped, initial.malformed_dropped);
+        assert_eq!(second.0.packets_routed, 4);
+        // The edge and room counters are separate atomics sampled during live ingress.
+        // The two windows require both deltas to advance, independently.
+        assert_eq!(
+            queue.pending_commands_and_rejections_for_test(),
+            (DEFAULT_ADMIN_QUEUE_CAPACITY, 1)
+        );
+        assert_eq!(manager.room_summary(2).unwrap().match_seq, b.match_seq);
+        assert!(manager.is_routed(1) && !manager.is_routed(2));
+        assert_eq!(manager.default_room_id(), Some(1));
+        assert_eq!(ticks.load(Ordering::Acquire), 0);
+        mark(
+            "saturated",
+            &format!(
+                "A=1/{} B=2/{} admin=32 rejected=1 routed=4 first={} second={} room_drops={} rate_drops=0",
+                a.match_seq,
+                b.match_seq,
+                first.0.queue_full_dropped,
+                second.0.queue_full_dropped,
+                second.1
+            ),
+        );
+
+        await_state("SIGINT cancelled B with both workers retained", || {
+            manager
+                .is_start_cancelled_for_test(2, b.match_seq)
+                .then_some(())
+        });
+        assert!(!manager.is_routed(1) && !manager.is_routed(2));
+        assert_eq!(manager.default_room_id(), None);
+        assert_eq!(
+            manager.room_summary(1).unwrap().metrics.lifecycle_state,
+            RoomLifecycleState::Stopping
+        );
+        assert_eq!(
+            queue.pending_commands_and_rejections_for_test(),
+            (DEFAULT_ADMIN_QUEUE_CAPACITY, 1)
+        );
+        assert_eq!(a_joins.load(Ordering::Acquire), 0);
+        assert_eq!(b_joins.load(Ordering::Acquire), 0);
+        mark(
+            "cancelled",
+            &format!("A=1/{} B=2/{}", a.match_seq, b.match_seq),
+        );
+
+        let exit = finish_operator_server(&manager, &console, false);
+        assert_eq!(exit, 0);
+        assert_eq!(a_joins.load(Ordering::Acquire), 1);
+        assert_eq!(b_joins.load(Ordering::Acquire), 1);
+        assert_eq!(ticks.load(Ordering::Acquire), 0);
+        assert!(manager.list_rooms().is_empty());
+        assert!(!manager.is_routed(1) && !manager.is_routed(2));
+        assert_eq!(manager.default_room_id(), None);
+        let outcomes = manager.finished_history();
+        assert_eq!(*audit.lock().unwrap(), vec![(a.room_id, a.match_seq)]);
+        assert_eq!(outcomes.len(), 1);
+        let outcome = &outcomes[0];
+        assert_eq!(
+            (outcome.room_id, outcome.match_seq),
+            (a.room_id, a.match_seq)
+        );
+        assert_eq!(outcome.reason, TerminationReason::ServerShutdown);
+        assert_eq!(outcome.ticks_executed, Some(0));
+        assert!(outcome.final_tick.is_none() && outcome.no_verifiable_ticks == Some(true));
+        let replay = PathBuf::from(a.replay_path.unwrap());
+        let telemetry = PathBuf::from(a.telemetry_path.unwrap());
+        assert!(
+            ReplayPlayer::load_from_file(&replay)
+                .unwrap()
+                .checkpoints()
+                .is_empty()
+        );
+        assert!(telemetry.is_file());
+        let files: std::collections::BTreeSet<_> = std::fs::read_dir("captures")
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            files,
+            [replay, telemetry, PathBuf::from("captures/unrelated")]
+                .into_iter()
+                .collect()
+        );
+        mark("collected", "ticks=0/0 joins=1/1 outcomes=1/0 audit=1/0");
+        process::exit(exit);
+    }
+
+    #[test]
+    fn test_r5_03_sigint_with_admin_and_udp_saturated() {
+        use loci2d::network::packets::{ClientIntent, GamePacket, PingIntent, client_intent};
+        use prost::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("blocked.lua");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir(dir.path().join("captures")).unwrap();
+        std::fs::write(dir.path().join("captures/unrelated"), b"preserve").unwrap();
+        let mut child = ServerProcess::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD_TEST, "--nocapture"])
+                .env("LOCI_TEST_OBSERVED_SHUTDOWN", "SIGINT_SATURATED")
+                .current_dir(dir.path()),
+        );
+        let address: std::net::SocketAddr = child
+            .await_condition("A published at tick-zero gate", || {
+                std::fs::read_to_string(dir.path().join("ready")).ok()
+            })
+            .parse()
+            .unwrap();
+        writeln!(
+            child.stdin(),
+            "create-room --map pending_b --script-path blocked.lua"
+        )
+        .unwrap();
+        child.stdin().flush().unwrap();
+        let mut fifo_writer = child.fifo_writer(&fifo, "B FIFO retained");
+        std::fs::write(dir.path().join("fifo_held"), b"").unwrap();
+        for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
+            writeln!(child.stdin(), "rooms --history").unwrap();
+        }
+        writeln!(
+            child.stdin(),
+            "create-room --access-token SYN_R5_ADMIN_SECRET"
+        )
+        .unwrap();
+        child.stdin().flush().unwrap();
+
+        let packet = GamePacket {
+            room_id: 0,
+            sequence_id: 1,
+            intent: Some(ClientIntent {
+                intent: Some(client_intent::Intent::Ping(PingIntent::default())),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let stop_udp = AtomicBool::new(false);
+        let sent = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let (stop_on_drop, stop_rx) = std::sync::mpsc::channel::<()>();
+            let sent = &sent;
+            let stop_udp = &stop_udp;
+            let producer = scope.spawn(move || {
+                let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !stop_udp.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "UDP producer exceeded deadline");
+                    for _ in 0..8 {
+                        assert_eq!(udp.send_to(&packet, address).unwrap(), packet.len());
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Rate of test traffic only. Both observations are ordered by counter changes.
+                    match stop_rx.recv_timeout(Duration::from_millis(1)) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => break,
+                    }
+                }
+            });
+            let saturation = child.await_condition("combined saturation before SIGINT", || {
+                std::fs::read_to_string(dir.path().join("saturated")).ok()
+            });
+            assert!(saturation.starts_with("A=1/1 B=2/2 admin=32 rejected=1 routed=4 "));
+            let sent_before = sent.load(Ordering::Acquire);
+            child.await_condition("UDP producer progressed after saturation", || {
+                (sent.load(Ordering::Acquire) > sent_before).then_some(())
+            });
+            child.sigint();
+            let cancelled = child.await_condition("SIGINT with both workers blocked", || {
+                std::fs::read_to_string(dir.path().join("cancelled")).ok()
+            });
+            assert_eq!(cancelled, "A=1/1 B=2/2");
+            eprintln!("R5-03 before SIGINT: {saturation}; cancellation: {cancelled}");
+            stop_udp.store(true, Ordering::Release);
+            drop(stop_on_drop);
+            producer.join().unwrap();
+        });
+
+        std::fs::write(dir.path().join("release_a"), b"").unwrap();
+        fifo_writer.write_all(b"function on_init() end\n").unwrap();
+        drop(fifo_writer);
+        let (exit, stdout, stderr) = child.finish();
+        assert_eq!(exit.code(), Some(0));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("collected")).unwrap(),
+            "ticks=0/0 joins=1/1 outcomes=1/0 audit=1/0"
+        );
+        assert_eq!(stdout.matches("1 command rejected").count(), 1);
+        assert!(!stdout.contains("(no active rooms)") && !stdout.contains("Finished History"));
+        assert!(stdout.contains("Room creation cancelled during shutdown"));
+        assert!(!stdout.contains("[Room] Created room_id=") && !stdout.contains("[Auth]"));
+        assert!(!stdout.contains("SYN_R5_ADMIN_SECRET") && !stderr.contains("SYN_R5_ADMIN_SECRET"));
+        let log = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+        assert_eq!(log.matches("[RoomOutcome]").count(), 1);
+        assert!(log.contains("match_seq=1 room_id=1"));
+        assert!(!log.contains("SYN_R5_ADMIN_SECRET"));
     }
 
     #[test]

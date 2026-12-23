@@ -3,8 +3,8 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,10 @@ impl ServerProcess {
             .spawn()
             .expect("start server subprocess");
         let stdout_live = Arc::new(Mutex::new(Vec::new()));
-        let stdout = Some(Self::drain(child.stdout.take().unwrap(), Arc::clone(&stdout_live)));
+        let stdout = Some(Self::drain(
+            child.stdout.take().unwrap(),
+            Arc::clone(&stdout_live),
+        ));
         let stderr = Some(Self::drain(child.stderr.take().unwrap(), Arc::default()));
         Self {
             child,
