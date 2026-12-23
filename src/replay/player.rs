@@ -162,6 +162,46 @@ impl ReplayPlayer {
         Ok(())
     }
 
+    /// Optional R4-06 terminal coverage audit (invoked strictly with `--expect-final-tick N`).
+    ///
+    /// Inspects raw `self.replay.checkpoints` before `BTreeMap` grouping, rejecting any repeated
+    /// checkpoint tick (`DuplicateCheckpoint`), requiring exactly one checkpoint at
+    /// `expected_final_tick` as the highest checkpoint tick, and rejecting any later frame or
+    /// checkpoint (`CoverageMismatch`). A frame at `expected_final_tick` is optional.
+    pub fn validate_terminal_coverage(&self, expected_final_tick: u64) -> Result<(), ReplayError> {
+        self.ensure_verifiable()?;
+
+        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+        for cp in &self.replay.checkpoints {
+            *counts.entry(cp.tick).or_insert(0) += 1;
+        }
+        for (&tick, &occurrences) in &counts {
+            if occurrences > 1 {
+                return Err(ReplayError::DuplicateCheckpoint { tick, occurrences });
+            }
+        }
+
+        let max_checkpoint_tick = counts
+            .keys()
+            .next_back()
+            .copied()
+            .expect("ensure_verifiable guaranteed non-empty checkpoints");
+        let has_expected_checkpoint = counts.get(&expected_final_tick).copied() == Some(1);
+        let max_frame_tick = self.replay.frames.iter().map(|f| f.tick).max();
+        let has_later_frame = max_frame_tick.is_some_and(|ft| ft > expected_final_tick);
+
+        if !has_expected_checkpoint || max_checkpoint_tick != expected_final_tick || has_later_frame
+        {
+            return Err(ReplayError::CoverageMismatch {
+                expected_final_tick,
+                max_checkpoint_tick,
+                has_expected_checkpoint,
+                max_frame_tick,
+            });
+        }
+        Ok(())
+    }
+
     /// Validates the embedded script payload bytes against `header.script_hash` whenever present.
     fn validate_embedded_script_payload(&self) -> Result<(), ReplayError> {
         let header = self.header();
@@ -553,6 +593,26 @@ impl ReplayPlayer {
         self.ensure_verifiable()?;
         let mut instance = self.prepare_instance(ReplayScriptSelection::Embedded, false)?;
         self.verify_determinism_with_instance(&mut instance)
+    }
+
+    /// Runs headless verification enforcing R4-06 terminal coverage at `expected_final_tick`.
+    pub fn verify_determinism_with_expected_final_tick(
+        &mut self,
+        expected_final_tick: u64,
+    ) -> Result<VerificationReport, ReplayError> {
+        self.validate_terminal_coverage(expected_final_tick)?;
+        let mut instance = self.prepare_instance(ReplayScriptSelection::Embedded, false)?;
+        self.verify_determinism_with_instance(&mut instance)
+    }
+
+    /// Runs deterministic verification against `instance` while enforcing R4-06 terminal coverage.
+    pub fn verify_determinism_with_instance_and_expected_final_tick(
+        &mut self,
+        instance: &mut Instance,
+        expected_final_tick: u64,
+    ) -> Result<VerificationReport, ReplayError> {
+        self.validate_terminal_coverage(expected_final_tick)?;
+        self.verify_determinism_with_instance(instance)
     }
 
     /// Reads and verifies all frames, applying them to the provided instance.

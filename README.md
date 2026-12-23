@@ -279,6 +279,7 @@ You can also export the generated `.loci` file to verify bit-exact determinism o
 | Variable | Default | Description |
 |---|---|---|
 | `BIND_ADDR` | `127.0.0.1:8080` | UDP host and port to bind the authoritative server |
+| `ROOM_QUEUE_CAPACITY` | `1024` | Per-room UDP ingress queue capacity from 1 to 65536 entries |
 | `TICK_RATE` | `30` | Simulation tick frequency in Hz |
 | `CLIENT_TIMEOUT_SECS` | `10` | Inactivity threshold before dropping disconnected clients |
 | `SESSION_GRACE_PERIOD_SECS` | `30` | Grace period holding disconnected avatar for token-based Session Resume |
@@ -294,6 +295,11 @@ You can also export the generated `.loci` file to verify bit-exact determinism o
 loci2d [OPTIONS]
 
 OPTIONS:
+  --multi-room                 Enable concurrent multi-room mode (e.g. --multi-room --no-default-room to start empty; --multi-room --max-rooms 1 for sequential matches)
+  --no-default-room            Start with zero rooms (requires --multi-room, MULTI_ROOM=1, or --playtest)
+  --playtest                   Hardened online playtest profile (implies --multi-room --no-default-room, mandatory capture & token, private TTY invites)
+  --max-rooms <N>              Administrative maximum concurrent rooms (default: 16; does not enable multi-room by itself)
+  --room-queue-capacity <N>    Per-room UDP ingress queue, 1..=65536 (ROOM_QUEUE_CAPACITY, default: 1024)
   --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)
   --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)
   --embedded-only              Use only the script embedded in the --replay file (ignores SCRIPT_PATH/SCRIPTS_DIR)
@@ -310,9 +316,13 @@ OPTIONS:
   --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)
   --verbose, -v                Shortcut for --log-level debug
   --quiet, -q                  Shortcut for --log-level warn
-  --log-file <PATH>            Write structured server logs to a file on disk
+  --access-token <CODE>        Require a pre-provisioned room access token (prefer private console over shell history)
+  --generate-access-token      Generate a room invite after admission and print it once after publication on a private interactive TTY
+  --log-file <PATH>            Write structured logs and RoomOutcome audits (always persisted regardless of log level; write/flush error exits 1; may coexist with a private TTY)
   --help, -h                   Show this help message
 ```
+
+The CLI ignores surrounding whitespace when checking whether a value matches a reserved option. Accepted paths retain their original spaces. If a filename matches an option, use an explicit path such as `--record ./--no-record`.
 
 ---
 

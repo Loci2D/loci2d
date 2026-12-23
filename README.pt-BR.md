@@ -279,6 +279,7 @@ O `loci2d` pode ser configurado através de variáveis de ambiente (ou arquivo `
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `BIND_ADDR` | `127.0.0.1:8080` | IP e porta UDP de escuta do servidor autoritativo |
+| `ROOM_QUEUE_CAPACITY` | `1024` | Capacidade da fila UDP por sala, de 1 a 65536 entradas |
 | `TICK_RATE` | `30` | Frequência de simulação em Hz |
 | `CLIENT_TIMEOUT_SECS` | `10` | Limite de inatividade antes de desconectar clientes |
 | `SESSION_GRACE_PERIOD_SECS` | `30` | Período de graça mantendo o avatar para reconexão via `session_token` |
@@ -294,6 +295,11 @@ O `loci2d` pode ser configurado através de variáveis de ambiente (ou arquivo `
 loci2d [OPÇÕES]
 
 OPÇÕES:
+  --multi-room                 Ativa o modo multi-sala (ex.: --multi-room --no-default-room para iniciar vazio; --multi-room --max-rooms 1 para partidas sucessivas)
+  --no-default-room            Inicia com zero salas (exige --multi-room, MULTI_ROOM=1 ou --playtest)
+  --playtest                   Perfil endurecido de playtest online (implica --multi-room --no-default-room, captura e token obrigatórios, convites em TTY privado)
+  --max-rooms <N>              Limite administrativo de salas simultâneas (padrão: 16; não ativa multi-sala sozinho)
+  --room-queue-capacity <N>    Fila UDP por sala, 1..=65536 (ROOM_QUEUE_CAPACITY, padrão: 1024)
   --scripts-dir <DIR>          Diretório base contendo os scripts de mapas (padrão: scripts)
   --script-path <ARQUIVO>      Caminho explícito para o script Lua (sobrescreve --scripts-dir e --map)
   --embedded-only              Usa somente o script embarcado no arquivo --replay (ignora SCRIPT_PATH/SCRIPTS_DIR)
@@ -310,9 +316,13 @@ OPÇÕES:
   --log-level <NÍVEL>          Define verbosidade: off, error, warn, info, debug, trace (ou env LOCI_LOG)
   --verbose, -v                Atalho para --log-level debug
   --quiet, -q                  Atalho para --log-level warn
-  --log-file <CAMINHO>         Grava logs estruturados do servidor em arquivo no disco
+  --access-token <CODIGO>      Exige um token de acesso pré-provisionado (evite segredos em argumentos, histórico do shell ou gravação de sessão)
+  --generate-access-token      Gera um convite após a admissão e o exibe uma vez após a publicação da sala em TTY interativo privado
+  --log-file <CAMINHO>         Grava logs estruturados e auditorias RoomOutcome (sempre persistidas independente do nível; erro de escrita/flush retorna saída 1; pode coexistir com TTY privado)
   --help, -h                   Exibe esta mensagem de ajuda
 ```
+
+Ao verificar se um valor coincide com uma opção reservada, a CLI desconsidera espaços nas extremidades. Os caminhos aceitos preservam os espaços originais. Para usar um arquivo cujo nome coincide com uma opção, informe um caminho explícito, como `--record ./--no-record`.
 
 ---
 
