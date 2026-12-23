@@ -19,7 +19,9 @@ Já engavetou uma ideia de jogo cooperativo ou PvP porque "a parte de rede é co
 - Equipes de game jam onde cada pessoa quer trabalhar na engine em que é mais rápida
 - Devs indie prototipando uma ideia multiplayer sem meses de trabalho de infraestrutura
 
-O loci2d é agnóstico em relação à engine e flexível pra qualquer jogo 2D baseado em partidas — brawlers, arenas, protótipos cooperativos, party games. Na versão `v0.6.x`, concluiu a validação da Fase 6.5 (incluindo playtest inicial 3v3 em LAN e QA automatizada de determinismo, com ressalvas documentadas) e agora se prepara para suporte a múltiplas salas e WAN (`v0.7`).
+O loci2d é agnóstico em relação à engine e flexível pra qualquer jogo 2D baseado em partidas — brawlers, arenas, protótipos cooperativos, party games.
+
+O servidor `v0.7.0` permite executar várias salas em uma única porta UDP com `--multi-room`. Cada sala executa sua própria simulação, tem uma fila de entrada separada e pode gravar seu próprio replay. O modo padrão continua sendo o de sala única.
 
 ---
 

@@ -110,15 +110,17 @@ Este documento descreve as fases de desenvolvimento, metas e marcos técnicos pa
 ### Fase 7: Gerenciador de Múltiplas Instâncias e Salas
 > **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(plano de 10–14 dias para MVP multi-salas + prontidão para playtest WAN)* · [ADR-0022](adr/pt/0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md) · [ADR-0023](adr/pt/0023-demultiplexacao-porta-compartilhada-filas-limitadas-e-room-manager.md) · [Plano de implementação do RoomManager](roadmap-specs/phase7-step2-room-manager-plan.md)
 
-* [ ] **Ciclo de Vida Dinâmico de Salas**:
+O servidor `v0.7.0` entrega o Bloco 1. Após a publicação, o Bloco 2 atualiza o `sdk-love2d` e o Bloco 3 integra o `loci-arena`, executa a Rodada 3 de QA e realiza o playtest WAN.
+
+* [x] **Ciclo de Vida Dinâmico de Salas**:
   - Alocar, configurar (mapa, scripts, tick rate, limite de jogadores) e destruir salas de jogo dinamicamente.
-* [ ] **Demultiplexação de Pacotes & Roteamento de Salas**:
+* [x] **Demultiplexação de Pacotes & Roteamento de Salas**:
   - Encaminhar os pacotes UDP recebidos em uma porta compartilhada para a sala de destino pelo ID da sala.
-* [ ] **Execução Concorrente de Salas**:
+* [x] **Execução Concorrente de Salas**:
   - Executar as simulações das salas em paralelo, com estado isolado e uma fila de entrada limitada por sala.
-* [ ] **Gravação de Replays por Sala**:
+* [x] **Gravação de Replays por Sala**:
   - Isolar gravações de replay de partidas `.loci` por instância de sala.
-* [ ] **Administração & Métricas de Salas do Servidor**:
+* [x] **Administração & Métricas de Salas do Servidor**:
   - Comandos CLI e métricas para monitorar salas ativas, contagem de jogadores e integridade dos ticks.
 
 ---
