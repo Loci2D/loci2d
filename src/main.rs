@@ -1825,3 +1825,11 @@ mod room_shutdown_tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "../tests/support/room_audit_records.rs"]
+mod room_audit_records;
+
+#[cfg(all(test, unix))]
+#[path = "../tests/support/room_audit_process.rs"]
+mod room_audit_process;

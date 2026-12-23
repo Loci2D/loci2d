@@ -2694,80 +2694,142 @@ fn test_r08_cli_dev_full_audit_failure_at_off_emits_stderr_and_exits_one() {
     );
 }
 
+#[cfg(unix)]
+#[path = "support/room_audit_records.rs"]
+mod room_audit_records;
+
+#[cfg(unix)]
 #[test]
 fn test_r08_cli_more_than_64_matches_recovered_from_log_file_at_off() {
+    use room_audit_records::{Record, audit_records, reconcile};
+    use room_shutdown_process::ServerProcess;
+
     let dir = tempfile::tempdir().unwrap();
     let end_script = dir.path().join("end_fast.lua");
     std::fs::write(
         &end_script,
-        "function on_tick(tick) if tick == 0 then Loci.Commands.end_match(\"ok\") end end\n",
+        "function on_tick() Loci.Commands.end_match('ok') end\n",
     )
     .unwrap();
     let log_path = dir.path().join("many_matches.log");
-    let bin = env!("CARGO_BIN_EXE_loci2d");
-    let mut child = Command::new(bin)
-        .args([
-            "--multi-room",
-            "--no-record",
-            "--no-default-room",
-            "--max-rooms",
-            "70",
-            "--tick-rate",
-            "120",
-            "--log-level",
-            "off",
-            "--log-file",
-            log_path.to_str().unwrap(),
-        ])
-        .env("BIND_ADDR", "127.0.0.1:0")
-        .env_remove("LOCI_LOG")
-        .env_remove("RUST_LOG")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut child = ServerProcess::spawn(
+        Command::new(env!("CARGO_BIN_EXE_loci2d"))
+            .args([
+                "--multi-room",
+                "--no-record",
+                "--no-default-room",
+                "--max-rooms",
+                "70",
+                "--log-level",
+                "off",
+                "--log-file",
+                log_path.to_str().unwrap(),
+            ])
+            .env("BIND_ADDR", "127.0.0.1:0")
+            .env_remove("LOCI_LOG")
+            .env_remove("RUST_LOG"),
+    );
+    let mut from_creations = Vec::new();
+    for index in 0..66 {
+        writeln!(
+            child.stdin(),
+            "create-room --script-path {} --no-record --access-token SYN_R5_RETENTION",
+            end_script.display()
+        )
         .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (created_tx, created_rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.contains("[Room] Created room_id=") {
-                let _ = created_tx.send(());
-            }
-        }
-    });
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        for i in 0..66 {
-            writeln!(
-                stdin,
-                "create-room --script-path {} --no-record",
-                end_script.to_str().unwrap()
-            )
-            .unwrap();
-            stdin.flush().unwrap();
-            created_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("timed out waiting for room {i} creation"));
-        }
-        // Repeated history queries must NOT duplicate audit lines in --log-file.
-        writeln!(stdin, "rooms --history").unwrap();
-        writeln!(stdin, "rooms --history").unwrap();
-        writeln!(stdin, "stop").unwrap();
-        stdin.flush().unwrap();
+        child.stdin().flush().unwrap();
+        let generation = child.await_stdout("independent created generation", |out| {
+            let line = out
+                .lines()
+                .filter_map(|line| line.strip_prefix("[Room] Created room_id="))
+                .nth(index)?;
+            let (room, rest) = line.split_once(" match_seq=")?;
+            let seq = rest.split_once(' ')?.0;
+            Some((room.parse::<u64>().unwrap(), seq.parse::<u64>().unwrap()))
+        });
+        from_creations.push(generation);
+        child.await_condition("audit persisted for completed creation", || {
+            let text = std::fs::read_to_string(&log_path).ok()?;
+            (text
+                .lines()
+                .filter(|line| line.contains("[RoomOutcome] "))
+                .count()
+                > index)
+                .then_some(())
+        });
     }
-    let status = child.wait().unwrap();
-    assert_eq!(status.code(), Some(0));
-
-    let text = std::fs::read_to_string(&log_path).unwrap();
-    let outcome_lines: Vec<&str> = text
-        .lines()
-        .filter(|l| l.contains("[RoomOutcome]"))
+    let before_queries = std::fs::read_to_string(&log_path).unwrap();
+    let mut history = Vec::new();
+    for index in 0..2 {
+        writeln!(child.stdin(), "rooms --history\nmetrics").unwrap();
+        child.stdin().flush().unwrap();
+        let ordered = child.await_stdout("full history response and executor barrier", |out| {
+            out.lines()
+                .filter(|line| line.starts_with("Edge: rx="))
+                .nth(index)?;
+            let group = out
+                .split("--- Finished History (64) ---\n")
+                .nth(index + 1)?;
+            let (history, _) = group.split_once("Edge: rx=")?;
+            Some(
+                history
+                    .lines()
+                    .map(|line| Record::parse(line).unwrap().generation().unwrap())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(ordered.len(), 64);
+        history.push(ordered);
+    }
+    assert_eq!(history[0], history[1]);
+    let run = &history[0][0].0;
+    let expected: std::collections::BTreeSet<_> = from_creations
+        .iter()
+        .map(|&(room, seq)| (run.clone(), seq, room))
         .collect();
+    assert_eq!(expected.len(), 66);
+    let expected_order: Vec<_> = from_creations[2..]
+        .iter()
+        .map(|&(room, seq)| (run.clone(), seq, room))
+        .collect();
+    assert_eq!(history[0], expected_order);
+
+    writeln!(child.stdin(), "stop").unwrap();
+    child.stdin().flush().unwrap();
+    let (exit, stdout, stderr) = child.finish();
+    assert_eq!(exit.code(), Some(0));
+    let after_exit = std::fs::read_to_string(log_path).unwrap();
+    assert_eq!(before_queries, after_exit);
+    let observed: Vec<_> = audit_records(&after_exit)
+        .unwrap()
+        .iter()
+        .map(|record| record.generation().unwrap())
+        .collect();
+    reconcile(&expected, observed.clone()).unwrap();
+    assert_eq!(&observed[2..], history[0].as_slice());
+    assert!(!stdout.contains("SYN_R5_RETENTION") && !stderr.contains("SYN_R5_RETENTION"));
+    assert!(!after_exit.contains("SYN_R5_RETENTION"));
     assert_eq!(
-        outcome_lines.len(),
-        66,
-        "every single one of 66 published matches must appear once in --log-file even after >64 eviction"
+        reconcile(&expected, observed[..65].iter().cloned()),
+        Err("missing or unexpected generation")
+    );
+    let mut unexpected = observed.clone();
+    unexpected[0].1 = u64::MAX;
+    assert_eq!(
+        reconcile(&expected, unexpected),
+        Err("missing or unexpected generation")
+    );
+    assert!(audit_records("[00:00:00.000][INFO ][RoomOutcome]").is_err());
+    assert!(audit_records("[00:00:00.000][INFO ][RoomOutcome] room_id=1").is_err());
+    let mut counterexample = observed;
+    counterexample[0] = counterexample[1].clone();
+    assert_eq!(counterexample.len(), 66);
+    assert_eq!(
+        reconcile(&expected, counterexample),
+        Err("duplicate generation")
+    );
+    eprintln!(
+        "R5-04 retention: persisted=66 distinct=66 history=64/64 evicted=2 duplicate+missing detected"
     );
 }
 
