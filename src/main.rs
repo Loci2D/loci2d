@@ -1393,9 +1393,11 @@ mod room_shutdown_tests {
         );
         assert_eq!(ticks.load(Ordering::Acquire), 0);
         if mode == "stop" {
-            assert_eq!(
-                queue.pending_commands_and_rejections_for_test(),
-                (DEFAULT_ADMIN_QUEUE_CAPACITY, 1)
+            let (pending, rejected) = queue.pending_commands_and_rejections_for_test();
+            assert_eq!((pending, rejected), (DEFAULT_ADMIN_QUEUE_CAPACITY, 1));
+            mark(
+                "saturated_stop",
+                &format!("pending={pending} rejected={rejected}"),
             );
         }
         mark("cancelled", &generation.to_string());
@@ -1618,6 +1620,73 @@ mod room_shutdown_tests {
         process::exit(exit);
     }
 
+    const HELP_HEADER: &str = "Operator commands:";
+    const HELP_TAIL: &str = "  stop | quit | exit | q";
+    const HELP_RESPONSE: &str = concat!(
+        "Operator commands:\n",
+        "  create-room [--map <NAME>] [--script-path <FILE>] [--tick-rate <HZ>] ",
+        "[--seed <N>] [--max-players <N>] [--access-token <CODE> | --generate-access-token] ",
+        "[--record <FILE> | --no-record] [--default]  (--multi-room/--playtest only)\n",
+        "  rooms [--history] (alias: list [--history])\n",
+        "  metrics [room_id] (alias: stats [room_id])\n",
+        "  destroy-room <id>\n",
+        "  default-room <id|none>\n",
+        "  help\n",
+        "  stop | quit | exit | q\n",
+    );
+
+    fn confirm_help_before_saturation(child: &mut ServerProcess, variant: &str) {
+        writeln!(child.stdin(), "help").expect("send initial help");
+        child.stdin().flush().expect("flush initial help");
+        let headers = child.await_stdout(
+            &format!("{variant}/complete initial help response"),
+            |out| {
+                out.contains(HELP_RESPONSE)
+                    .then(|| out.matches(HELP_HEADER).count())
+            },
+        );
+        assert_eq!(headers, 1, "[{variant}] initial help header count");
+        eprintln!("R6-02 {variant}: complete initial help confirmed before blocked create-room");
+    }
+
+    fn fill_queue_with_help(child: &mut ServerProcess) {
+        for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
+            writeln!(child.stdin(), "help").expect("enqueue pending help");
+        }
+    }
+
+    fn check_shutdown_console(variant: &str, stdout: &str, stderr: &str, expected: usize) {
+        let headers = stdout.matches(HELP_HEADER).count();
+        let stderr_headers = stderr.matches(HELP_HEADER).count();
+        let notices = stdout.matches("1 command rejected").count();
+        assert_eq!(
+            headers, expected,
+            "[{variant}] final stdout help response count"
+        );
+        assert_eq!(
+            stderr_headers, 0,
+            "[{variant}] final stderr help response count"
+        );
+        assert_eq!(
+            stdout.matches(HELP_RESPONSE).count(),
+            expected,
+            "[{variant}] complete help response count"
+        );
+        assert_eq!(
+            stdout.lines().filter(|line| *line == HELP_TAIL).count(),
+            expected,
+            "[{variant}] help tail count"
+        );
+        assert_eq!(notices, expected, "[{variant}] final overflow notice count");
+        assert!(
+            !stderr.contains("1 command rejected"),
+            "[{variant}] unexpected overflow on stderr"
+        );
+        eprintln!(
+            "R6-02 {variant}: final stdout_help={headers} stderr_help={stderr_headers} overflow={notices}"
+        );
+    }
+
     #[test]
     fn test_r5_03_sigint_with_admin_and_udp_saturated() {
         use loci2d::network::packets::{ClientIntent, GamePacket, PingIntent, client_intent};
@@ -1646,6 +1715,7 @@ mod room_shutdown_tests {
             })
             .parse()
             .unwrap();
+        confirm_help_before_saturation(&mut child, "SIGINT_SATURATED");
         writeln!(
             child.stdin(),
             "create-room --map pending_b --script-path blocked.lua"
@@ -1654,9 +1724,7 @@ mod room_shutdown_tests {
         child.stdin().flush().unwrap();
         let mut fifo_writer = child.fifo_writer(&fifo, "B FIFO retained");
         std::fs::write(dir.path().join("fifo_held"), b"").unwrap();
-        for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
-            writeln!(child.stdin(), "rooms --history").unwrap();
-        }
+        fill_queue_with_help(&mut child);
         writeln!(
             child.stdin(),
             "create-room --access-token SYN_R5_ADMIN_SECRET"
@@ -1723,7 +1791,7 @@ mod room_shutdown_tests {
             std::fs::read_to_string(dir.path().join("collected")).unwrap(),
             "ticks=0/0 joins=1/1 outcomes=1/0 audit=1/0"
         );
-        assert_eq!(stdout.matches("1 command rejected").count(), 1);
+        check_shutdown_console("SIGINT_SATURATED", &stdout, &stderr, 1);
         assert!(!stdout.contains("(no active rooms)") && !stdout.contains("Finished History"));
         assert!(stdout.contains("Room creation cancelled during shutdown"));
         assert!(!stdout.contains("[Room] Created room_id=") && !stdout.contains("[Auth]"));
@@ -1736,75 +1804,86 @@ mod room_shutdown_tests {
 
     #[test]
     fn test_r4_05_shutdown_observed_before_fifo_release() {
-        for mode in ["SIGINT", "stop"] {
-            let dir = tempfile::tempdir().unwrap();
-            let fifo = dir.path().join("blocked.lua");
-            assert!(
-                Command::new("mkfifo")
-                    .arg(&fifo)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-            std::fs::create_dir(dir.path().join("captures")).unwrap();
-            std::fs::write(dir.path().join("captures/unrelated"), b"keep").unwrap();
-            let mut child = ServerProcess::spawn(
-                Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", CHILD_TEST, "--nocapture"])
-                    .env("LOCI_TEST_OBSERVED_SHUTDOWN", mode)
-                    .current_dir(dir.path()),
-            );
-            if mode == "stop" {
-                child.await_condition("stop/console ready", || {
-                    dir.path().join("ready").exists().then_some(())
-                });
-                writeln!(
-                    child.stdin(),
-                    "create-room --script-path blocked.lua --default"
-                )
-                .unwrap();
-                child.stdin().flush().unwrap();
-            }
-            let mut fifo_writer = child.fifo_writer(&fifo, mode);
-            let generation = child.await_condition("generation starting", || {
-                std::fs::read_to_string(dir.path().join("starting")).ok()
+        shutdown_observed_before_fifo_release("SIGINT");
+    }
+
+    #[test]
+    fn test_r6_02_stop_with_admin_queue_saturated() {
+        shutdown_observed_before_fifo_release("stop");
+    }
+
+    fn shutdown_observed_before_fifo_release(mode: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("blocked.lua");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir(dir.path().join("captures")).unwrap();
+        std::fs::write(dir.path().join("captures/unrelated"), b"keep").unwrap();
+        let mut child = ServerProcess::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD_TEST, "--nocapture"])
+                .env("LOCI_TEST_OBSERVED_SHUTDOWN", mode)
+                .current_dir(dir.path()),
+        );
+        if mode == "stop" {
+            child.await_condition("stop/console ready", || {
+                dir.path().join("ready").exists().then_some(())
             });
-            if mode == "stop" {
-                for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
-                    writeln!(child.stdin(), "rooms").unwrap();
-                }
-                writeln!(
-                    child.stdin(),
-                    "create-room --access-token SYN_QUEUE_SENTINEL"
-                )
-                .unwrap();
-                writeln!(child.stdin(), "stop").unwrap();
-                child.stdin().flush().unwrap();
-            } else {
-                child.sigint();
-            }
-            let cancelled = child.await_condition("generation cancelled with FIFO held", || {
-                std::fs::read_to_string(dir.path().join("cancelled")).ok()
-            });
-            assert_eq!(generation, cancelled, "[{mode}] cancellation generation");
-            fifo_writer.write_all(b"function on_init() end\n").unwrap();
-            drop(fifo_writer);
-            let (status, stdout, stderr) = child.finish();
-            assert_eq!(status.code(), Some(0), "[{mode}] instrumented child status");
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("collected")).unwrap(),
-                generation
-            );
-            assert_eq!(
-                stdout.matches("1 command rejected").count(),
-                usize::from(mode == "stop")
-            );
-            assert!(
-                !stdout.contains("SYN_QUEUE_SENTINEL") && !stderr.contains("SYN_QUEUE_SENTINEL")
-            );
-            assert!(!stdout.contains("[RoomOutcome]") && !stdout.contains("[Auth]"));
-            assert!(!stdout.contains("Created room") && !stdout.contains("(no active rooms)"));
+            confirm_help_before_saturation(&mut child, mode);
+            writeln!(
+                child.stdin(),
+                "create-room --script-path blocked.lua --default"
+            )
+            .unwrap();
+            child.stdin().flush().unwrap();
         }
+        let mut fifo_writer = child.fifo_writer(&fifo, mode);
+        let generation = child.await_condition("generation starting", || {
+            std::fs::read_to_string(dir.path().join("starting")).ok()
+        });
+        if mode == "stop" {
+            fill_queue_with_help(&mut child);
+            writeln!(
+                child.stdin(),
+                "create-room --access-token SYN_QUEUE_SENTINEL"
+            )
+            .unwrap();
+            writeln!(child.stdin(), "stop").unwrap();
+            child.stdin().flush().unwrap();
+        } else {
+            child.sigint();
+        }
+        let cancelled = child.await_condition("generation cancelled with FIFO held", || {
+            std::fs::read_to_string(dir.path().join("cancelled")).ok()
+        });
+        assert_eq!(generation, cancelled, "[{mode}] cancellation generation");
+        if mode == "stop" {
+            let saturation = std::fs::read_to_string(dir.path().join("saturated_stop")).unwrap();
+            assert_eq!(
+                saturation,
+                format!("pending={} rejected=1", DEFAULT_ADMIN_QUEUE_CAPACITY)
+            );
+            eprintln!(
+                "R6-02 {mode}: {saturation}; generation={cancelled} cancelled with FIFO held"
+            );
+        }
+        fifo_writer.write_all(b"function on_init() end\n").unwrap();
+        drop(fifo_writer);
+        let (status, stdout, stderr) = child.finish();
+        assert_eq!(status.code(), Some(0), "[{mode}] instrumented child status");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("collected")).unwrap(),
+            generation
+        );
+        check_shutdown_console(mode, &stdout, &stderr, usize::from(mode == "stop"));
+        assert!(!stdout.contains("SYN_QUEUE_SENTINEL") && !stderr.contains("SYN_QUEUE_SENTINEL"));
+        assert!(!stdout.contains("[RoomOutcome]") && !stdout.contains("[Auth]"));
+        assert!(!stdout.contains("Created room") && !stdout.contains("(no active rooms)"));
     }
 
     #[test]
