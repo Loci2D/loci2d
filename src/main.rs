@@ -50,12 +50,24 @@ fn print_help() {
     println!(
         "  --broadcast <ADDR>           Spectator UDP broadcast destination (e.g. 127.0.0.1:4000)"
     );
-    println!("  --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)");
-    println!("  --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)");
-    println!("  --embedded-only              Use only the script embedded in the --replay file (ignores SCRIPT_PATH/SCRIPTS_DIR)");
-    println!("  --access-token <CODE>        Require a pre-provisioned room access token (prefer env/prompt over shell history)");
-    println!("  --generate-access-token      Generate and display a random invite once on a private interactive TTY (refused on redirected stdout)");
-    println!("  --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)");
+    println!(
+        "  --scripts-dir <DIR>          Base directory containing map scripts (default: scripts)"
+    );
+    println!(
+        "  --script-path <FILE>         Explicit path to authoritative Lua script (overrides --scripts-dir and --map)"
+    );
+    println!(
+        "  --embedded-only              Use only the script embedded in the --replay file (ignores SCRIPT_PATH/SCRIPTS_DIR)"
+    );
+    println!(
+        "  --access-token <CODE>        Require a pre-provisioned room access token (prefer env/prompt over shell history)"
+    );
+    println!(
+        "  --generate-access-token      Generate an invite after admission and display it once after publication on a private interactive TTY"
+    );
+    println!(
+        "  --log-level <LEVEL>          Set log verbosity: off, error, warn, info, debug, trace (or LOCI_LOG env)"
+    );
     println!("  --verbose, -v                Shortcut for --log-level debug");
     println!("  --quiet, -q                  Shortcut for --log-level warn");
     println!("  --log-file <PATH>            Write structured logs and RoomOutcome audits (always persisted regardless of log level; write/flush error exits 1)");
@@ -65,10 +77,14 @@ fn print_help() {
     println!("Accepted paths retain original spaces (use e.g. --record ./--no-record for option-like filenames).");
 }
 
-fn resolve_access_token(
-    explicit: Option<String>,
-    generate: bool,
-) -> Result<Option<(String, bool)>, String> {
+#[derive(PartialEq, Eq)]
+enum AccessPolicy {
+    Open,
+    Explicit(String),
+    Generate,
+}
+
+fn resolve_access_token(explicit: Option<String>, generate: bool) -> Result<AccessPolicy, String> {
     if explicit.is_some() && generate {
         return Err("Cannot specify both --access-token and --generate-access-token".to_string());
     }
@@ -77,12 +93,12 @@ fn resolve_access_token(
         if trimmed.is_empty() {
             return Err("--access-token cannot be empty or whitespace-only".to_string());
         }
-        return Ok(Some((trimmed.to_string(), false)));
+        return Ok(AccessPolicy::Explicit(trimmed.to_string()));
     }
     if generate {
-        return Ok(Some((Instance::generate_random_access_token(), true)));
+        return Ok(AccessPolicy::Generate);
     }
-    Ok(None)
+    Ok(AccessPolicy::Open)
 }
 
 fn next_arg<'a>(args: &'a [String], index: usize, flag: &str) -> &'a str {
@@ -295,6 +311,29 @@ where
     H: Fn() + Send + Sync + 'static,
 {
     installer(Box::new(on_sigint))
+}
+
+fn start_operator_console(
+    manager: &Arc<RoomManager>,
+    shutdown_flag: &Arc<AtomicBool>,
+) -> (ConsolePipeline, Result<(), String>) {
+    let console = ConsolePipeline::spawn(
+        Arc::clone(manager),
+        Arc::clone(shutdown_flag),
+        BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+        || std::io::stdout().is_terminal(),
+        DEFAULT_ADMIN_QUEUE_CAPACITY,
+    );
+
+    let flag = Arc::clone(shutdown_flag);
+    let manager = Arc::clone(manager);
+    let queue = console.queue();
+    let handler = install_sigint_handler_with(
+        |handler| ctrlc::set_handler(handler).map_err(|err| err.to_string()),
+        move || loci2d::room::console::trigger_immediate_shutdown(&flag, &queue, &manager),
+    );
+    (console, handler)
 }
 
 fn main() {
@@ -956,34 +995,14 @@ fn main() {
     };
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let console = Arc::new(ConsolePipeline::spawn(
-        Arc::clone(&manager),
-        Arc::clone(&shutdown_flag),
-        BufReader::new(std::io::stdin()),
-        std::io::stdout(),
-        || std::io::stdout().is_terminal(),
-        DEFAULT_ADMIN_QUEUE_CAPACITY,
-    ));
-
-    // R-02 / R2-01: Install and verify SIGINT handler BEFORE creating the initial room.
-    // The handler never logs, writes, flushes, or waits for output/queues/joins.
-    {
-        let flag = Arc::clone(&shutdown_flag);
-        let mgr = Arc::clone(&manager);
-        let q = console.queue();
-        if let Err(e) = install_sigint_handler_with(
-            |handler| ctrlc::set_handler(handler).map_err(|err| err.to_string()),
-            move || {
-                loci2d::room::console::trigger_immediate_shutdown(&flag, &q, &mgr);
-            },
-        ) {
-            eprintln!("Error: Failed to install SIGINT handler: {e}");
-            log_error!("Server", "Failed to install SIGINT handler: {}", e);
-            console.finish_executor();
-            manager.finish_shutdown();
-            logging::flush();
-            process::exit(1);
-        }
+    let (console, handler) = start_operator_console(&manager, &shutdown_flag);
+    if let Err(e) = handler {
+        eprintln!("Error: Failed to install SIGINT handler: {e}");
+        log_error!("Server", "Failed to install SIGINT handler: {}", e);
+        console.finish_executor();
+        manager.finish_shutdown();
+        logging::flush();
+        process::exit(1);
     }
 
     let mut startup_failed = false;
@@ -994,9 +1013,11 @@ fn main() {
         );
         None
     } else {
-        let initial_token_str = resolved_access_token
-            .as_ref()
-            .and_then(|(t, g)| (!*g).then(|| t.clone()));
+        let generate_access_token = resolved_access_token == AccessPolicy::Generate;
+        let initial_token_str = match resolved_access_token {
+            AccessPolicy::Explicit(token) => Some(token),
+            AccessPolicy::Open | AccessPolicy::Generate => None,
+        };
         let spec = RoomCreateSpec {
             explicit_room_id: Some(1),
             map_name: map_name.clone(),
@@ -1077,6 +1098,14 @@ fn main() {
         }
     }
 
+    process::exit(finish_operator_server(&manager, &console, startup_failed));
+}
+
+fn finish_operator_server(
+    manager: &RoomManager,
+    console: &ConsolePipeline,
+    startup_failed: bool,
+) -> i32 {
     console.close();
     manager.finish_shutdown();
     console.finish_executor();
@@ -1099,29 +1128,33 @@ fn main() {
         log_info!("Server", "Shutdown complete (0 errors). Exit code: 0");
     }
     logging::flush();
-    process::exit(exit_code);
+    exit_code
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_expected_final_tick, resolve_access_token, validate_expect_final_tick_args,
-        validate_replay_script_args, validate_startup_cli,
+        AccessPolicy, parse_expected_final_tick, resolve_access_token,
+        validate_expect_final_tick_args, validate_replay_script_args, validate_startup_cli,
     };
     use loci2d::config::ServerConfig;
 
     #[test]
     fn test_p23_resolve_access_token_validation_and_conflicts() {
-        assert_eq!(resolve_access_token(None, false).unwrap(), None);
+        assert!(matches!(
+            resolve_access_token(None, false),
+            Ok(AccessPolicy::Open)
+        ));
         assert!(resolve_access_token(Some(String::new()), false).is_err());
         assert!(resolve_access_token(Some("   \t ".to_string()), false).is_err());
-        assert_eq!(
-            resolve_access_token(Some("  invite_42 ".to_string()), false).unwrap(),
-            Some(("invite_42".to_string(), false))
-        );
-        let generated = resolve_access_token(None, true).unwrap().unwrap();
-        assert!(generated.1);
-        assert_eq!(generated.0.len(), 16);
+        assert!(matches!(
+            resolve_access_token(Some("  invite_42 ".to_string()), false),
+            Ok(AccessPolicy::Explicit(token)) if token == "invite_42"
+        ));
+        assert!(matches!(
+            resolve_access_token(None, true),
+            Ok(AccessPolicy::Generate)
+        ));
         assert!(resolve_access_token(Some("invite_42".to_string()), true).is_err());
     }
 
@@ -1225,5 +1258,248 @@ mod tests {
         );
         assert!(ok.is_ok());
         assert!(called.load(std::sync::atomic::Ordering::Acquire));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "../tests/support/room_shutdown_process.rs"]
+mod room_shutdown_process;
+
+#[cfg(all(test, unix))]
+mod room_shutdown_tests {
+    use super::*;
+    use loci2d::room::manager::RoomTestHooks;
+    use loci2d::room::metrics::RoomLifecycleState;
+    use room_shutdown_process::ServerProcess;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const CHILD_TEST: &str = "room_shutdown_tests::observed_shutdown_subprocess";
+
+    fn mark(stage: &str, contents: &str) {
+        let temp = format!(".{stage}.tmp");
+        std::fs::write(&temp, contents).unwrap();
+        std::fs::rename(temp, stage).unwrap();
+    }
+
+    fn await_state<T>(stage: &str, mut read: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(observation) = read() {
+                return observation;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "[{stage}] manager observation timed out"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn observed_shutdown_subprocess() {
+        let Ok(mode) = std::env::var("LOCI_TEST_OBSERVED_SHUTDOWN") else {
+            return;
+        };
+        let joins = Arc::new(AtomicUsize::new(0));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(
+            RoomManager::start_with_hooks(
+                Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()),
+                RoomManagerConfig {
+                    multi_room: true,
+                    replays_dir: Some(PathBuf::from("captures")),
+                    ..Default::default()
+                },
+                Arc::new(|_| panic!("injected audit panic")),
+                Some(RoomTestHooks {
+                    join_counter: Some(Arc::clone(&joins)),
+                    before_tick: Some({
+                        let ticks = Arc::clone(&ticks);
+                        Arc::new(move |_, _| {
+                            ticks.fetch_add(1, Ordering::Relaxed);
+                        })
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .unwrap(),
+        );
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let (console, handler) = start_operator_console(&manager, &shutdown_flag);
+        handler.expect("install real SIGINT handler");
+        let queue = console.queue();
+
+        if mode == "audit panic" {
+            let created = manager
+                .create_room(RoomCreateSpec::default())
+                .expect("publish audit control");
+            let outcome = manager
+                .destroy_room(created.room_id)
+                .expect("deliver consolidated outcome");
+            assert!(!outcome.has_error);
+            assert_eq!(joins.load(Ordering::Acquire), 1);
+            assert!(manager.is_reaper_failed() && manager.has_audit_error());
+            assert_eq!(manager.finished_history(), vec![outcome]);
+            let exit = finish_operator_server(&manager, &console, false);
+            assert!(manager.list_rooms().is_empty());
+            mark("collected", &created.match_seq.to_string());
+            process::exit(exit);
+        }
+
+        let creator = if mode == "SIGINT" {
+            let manager = Arc::clone(&manager);
+            Some(thread::spawn(move || {
+                manager.create_room(RoomCreateSpec {
+                    explicit_room_id: Some(1),
+                    script_path: Some("blocked.lua".into()),
+                    set_default: true,
+                    ..Default::default()
+                })
+            }))
+        } else {
+            assert_eq!(mode, "stop");
+            console.mark_ready();
+            mark("ready", "ready");
+            None
+        };
+
+        let generation = await_state("Starting", || {
+            manager
+                .room_summary(1)
+                .filter(|room| room.metrics.lifecycle_state == RoomLifecycleState::Starting)
+                .map(|room| room.match_seq)
+        });
+        assert!(!manager.is_routed(1));
+        assert_eq!(manager.default_room_id(), None);
+        mark("starting", &generation.to_string());
+        await_state("Stopping and start gate cancelled", || {
+            manager
+                .is_start_cancelled_for_test(1, generation)
+                .then_some(())
+        });
+        assert_eq!(
+            joins.load(Ordering::Acquire),
+            0,
+            "FIFO still holds the worker"
+        );
+        assert_eq!(ticks.load(Ordering::Acquire), 0);
+        if mode == "stop" {
+            assert_eq!(
+                queue.pending_commands_and_rejections_for_test(),
+                (DEFAULT_ADMIN_QUEUE_CAPACITY, 1)
+            );
+        }
+        mark("cancelled", &generation.to_string());
+
+        if let Some(creator) = creator {
+            let result = creator.join().unwrap();
+            assert!(matches!(result, Err(RoomError::Cancelled)));
+        }
+        assert_eq!(finish_operator_server(&manager, &console, false), 0);
+        assert_eq!(joins.load(Ordering::Acquire), 1);
+        assert_eq!(ticks.load(Ordering::Acquire), 0);
+        assert!(manager.list_rooms().is_empty());
+        assert!(manager.finished_history().is_empty());
+        assert_eq!(manager.default_room_id(), None);
+        assert!(!manager.should_exit_nonzero());
+        assert_eq!(std::fs::read_dir("captures").unwrap().count(), 1);
+        assert!(Path::new("captures/unrelated").is_file());
+        mark("collected", &generation.to_string());
+    }
+
+    #[test]
+    fn test_r4_05_shutdown_observed_before_fifo_release() {
+        for mode in ["SIGINT", "stop"] {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("blocked.lua");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::create_dir(dir.path().join("captures")).unwrap();
+            std::fs::write(dir.path().join("captures/unrelated"), b"keep").unwrap();
+            let mut child = ServerProcess::spawn(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", CHILD_TEST, "--nocapture"])
+                    .env("LOCI_TEST_OBSERVED_SHUTDOWN", mode)
+                    .current_dir(dir.path()),
+            );
+            if mode == "stop" {
+                child.await_condition("stop/console ready", || {
+                    dir.path().join("ready").exists().then_some(())
+                });
+                writeln!(
+                    child.stdin(),
+                    "create-room --script-path blocked.lua --default"
+                )
+                .unwrap();
+                child.stdin().flush().unwrap();
+            }
+            let mut fifo_writer = child.fifo_writer(&fifo, mode);
+            let generation = child.await_condition("generation starting", || {
+                std::fs::read_to_string(dir.path().join("starting")).ok()
+            });
+            if mode == "stop" {
+                for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
+                    writeln!(child.stdin(), "rooms").unwrap();
+                }
+                writeln!(
+                    child.stdin(),
+                    "create-room --access-token SYN_QUEUE_SENTINEL"
+                )
+                .unwrap();
+                writeln!(child.stdin(), "stop").unwrap();
+                child.stdin().flush().unwrap();
+            } else {
+                child.sigint();
+            }
+            let cancelled = child.await_condition("generation cancelled with FIFO held", || {
+                std::fs::read_to_string(dir.path().join("cancelled")).ok()
+            });
+            assert_eq!(generation, cancelled, "[{mode}] cancellation generation");
+            fifo_writer.write_all(b"function on_init() end\n").unwrap();
+            drop(fifo_writer);
+            let (status, stdout, stderr) = child.finish();
+            assert_eq!(status.code(), Some(0), "[{mode}] instrumented child status");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("collected")).unwrap(),
+                generation
+            );
+            assert_eq!(
+                stdout.matches("1 command rejected").count(),
+                usize::from(mode == "stop")
+            );
+            assert!(
+                !stdout.contains("SYN_QUEUE_SENTINEL") && !stderr.contains("SYN_QUEUE_SENTINEL")
+            );
+            assert!(!stdout.contains("[RoomOutcome]") && !stdout.contains("[Auth]"));
+            assert!(!stdout.contains("Created room") && !stdout.contains("(no active rooms)"));
+        }
+    }
+
+    #[test]
+    fn test_r4_01_coordinator_exits_one_after_reaper_audit_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("captures")).unwrap();
+        let child = ServerProcess::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD_TEST, "--nocapture"])
+                .env("LOCI_TEST_OBSERVED_SHUTDOWN", "audit panic")
+                .current_dir(dir.path()),
+        );
+        let (status, _, _) = child.finish();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("collected")).unwrap(),
+            "1"
+        );
     }
 }

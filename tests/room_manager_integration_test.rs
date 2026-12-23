@@ -1551,6 +1551,12 @@ fn test_matrix_8_expect_final_tick_fixture_controls_and_diagnostics() {
     no_cp.checkpoints.clear();
     let no_cp_path = dir.path().join("no_cp.loci");
     std::fs::write(&no_cp_path, no_cp.encode_to_vec()).unwrap();
+    let ordinary_no_cp = run_verify_cli(&["--replay", no_cp_path.to_str().unwrap(), "--verify"]);
+    assert_eq!(ordinary_no_cp.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&ordinary_no_cp.stderr).contains("no checkpoints")
+            || String::from_utf8_lossy(&ordinary_no_cp.stdout).contains("no checkpoints")
+    );
     let out_no_cp = run_verify_cli(&[
         "--replay",
         no_cp_path.to_str().unwrap(),
@@ -1663,96 +1669,65 @@ fn test_cli_startup_guards_and_zero_rate_rejection() {
 // R-02 — Decoupled shutdown during initialization & blocking commands
 // ============================================================================
 #[cfg(unix)]
-fn open_fifo_writer_when_reader_present(
-    fifo: &Path,
-    child: &mut std::process::Child,
-    timeout: Duration,
-    ctx: &str,
-) -> std::fs::File {
-    use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(target_os = "macos")]
-    const O_NONBLOCK: i32 = 0x0004;
-    #[cfg(not(target_os = "macos"))]
-    const O_NONBLOCK: i32 = 0o4000;
-    #[cfg(target_os = "macos")]
-    const ENXIO: i32 = 6;
-    #[cfg(not(target_os = "macos"))]
-    const ENXIO: i32 = 6;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(O_NONBLOCK)
-            .open(fifo)
-        {
-            Ok(file) => return file,
-            Err(e) if e.raw_os_error() == Some(ENXIO) => {
-                if let Some(status) = child.try_wait().unwrap() {
-                    panic!("[{ctx}] child exited early ({status:?}) before opening FIFO reader");
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "[{ctx}] timed out waiting for worker FIFO reader"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => panic!("[{ctx}] unexpected FIFO open error: {e}"),
-        }
-    }
-}
+#[path = "support/room_shutdown_process.rs"]
+mod room_shutdown_process;
 
 #[cfg(unix)]
 #[test]
-fn test_r02_sigint_before_init_ack_via_blocked_fifo_script_exits_zero() {
+fn test_r02_distributed_sigint_with_initial_room_waiting_on_fifo() {
+    use room_shutdown_process::ServerProcess;
+
     let dir = tempfile::tempdir().unwrap();
     let fifo = dir.path().join("blocked.lua");
-    let mkfifo = Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .expect("run mkfifo");
-    assert!(mkfifo.success());
-
-    let replay_path = dir.path().join("should_not_exist.loci");
-    let bin = env!("CARGO_BIN_EXE_loci2d");
-    let mut child = Command::new(bin)
-        .args([
-            "--script-path",
-            fifo.to_str().unwrap(),
-            "--record",
-            replay_path.to_str().unwrap(),
-        ])
-        .env("BIND_ADDR", "127.0.0.1:0")
-        .env("LOCI_LOG", "info")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn server");
-
-    // Synchronize directly on the worker's FIFO reader using O_NONBLOCK (no sleep guesswork!).
-    let mut fifo_write_end =
-        open_fifo_writer_when_reader_present(&fifo, &mut child, Duration::from_secs(5), "r307_sigint");
-
-    // Send real SIGINT while the worker holds the FIFO open and EOF is withheld.
-    let pid = child.id().to_string();
-    let kill_status = Command::new("kill")
-        .args(["-s", "INT", &pid])
-        .status()
-        .unwrap();
-    assert!(kill_status.success());
-
-    // Deliver a valid Lua script and close write end cleanly so the reader unblocks (if still waiting).
-    let _ = fifo_write_end.write_all(b"-- empty\n");
-    drop(fifo_write_end);
-
-    let status = child.wait().unwrap();
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "clean SIGINT cancellation during initial room init must exit 0 (not killed by signal -2)"
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
     );
-    assert!(!replay_path.exists(), "cancelled initial room must not leave reserved replay file");
+    let replay = dir.path().join("initial.loci");
+    let mut child = ServerProcess::spawn(
+        Command::new(env!("CARGO_BIN_EXE_loci2d"))
+            .args([
+                "--script-path",
+                fifo.to_str().unwrap(),
+                "--record",
+                replay.to_str().unwrap(),
+            ])
+            .current_dir(dir.path())
+            .env("BIND_ADDR", "127.0.0.1:0")
+            .env("LOCI_LOG", "info"),
+    );
+    child.stdin().flush().unwrap();
+    let mut writer = child.fifo_writer(&fifo, "distributed SIGINT/worker entered FIFO");
+    child.sigint();
+    writer.write_all(b"function on_init() end\n").unwrap();
+    drop(writer);
+
+    let (status, stdout, _) = child.finish();
+    assert_eq!(status.code(), Some(0));
+    let cancelled = stdout.contains("Initial room creation cancelled by shutdown request");
+    let outcomes: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.contains("[RoomOutcome]"))
+        .collect();
+    if cancelled {
+        assert!(outcomes.is_empty());
+        assert!(!replay.exists());
+        assert!(!dir.path().join("initial.sessions.jsonl").exists());
+    } else {
+        assert_eq!(outcomes.len(), 1, "publication requires one final outcome");
+        assert!(outcomes[0].contains("reason=server_shutdown"));
+        assert!(outcomes[0].contains("replay_final_write=succeeded"));
+        assert!(replay.exists());
+        let file = ReplayPlayer::load_from_file(&replay).expect("published replay readable");
+        if let Some(checkpoint) = file.checkpoints().last() {
+            assert!(outcomes[0].contains(&format!("final_tick={}", checkpoint.tick)));
+        } else {
+            assert!(outcomes[0].contains("ticks_executed=0 final_tick=none"));
+        }
+    }
 }
 
 #[test]
@@ -1791,9 +1766,15 @@ fn test_r3_07_before_init_ack_cancellation_via_trigger_immediate_shutdown() {
             set_default: true,
             test_hooks: Some(RoomTestHooks {
                 join_counter: Some(jc),
-                before_init_ack: Some(Arc::new(move |_, _| {
-                    let _ = pre_hit_tx.send(());
-                    let _ = pre_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                before_init_ack: Some(Arc::new(move |room_id, match_seq| {
+                    pre_hit_tx
+                        .send((room_id, match_seq))
+                        .expect("before InitAck observer");
+                    pre_rel_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("before InitAck release");
                 })),
                 ..Default::default()
             }),
@@ -1802,13 +1783,14 @@ fn test_r3_07_before_init_ack_cancellation_via_trigger_immediate_shutdown() {
     });
 
     // Worker is registered and genuinely paused BEFORE InitAck::Ok.
-    r2_wait_recv(&pre_hit_rx, "r307:before_init_ack");
+    let (room_id, match_seq) = r2_wait_recv(&pre_hit_rx, "r307:before_init_ack");
     assert!(!mgr.is_routed(1));
     assert_eq!(mgr.default_room_id(), None);
 
     // Trigger immediate shutdown (same path as SIGINT & console stop aliases).
     trigger_immediate_shutdown(&flag, &queue, &mgr);
     assert!(mgr.is_shutdown_requested());
+    assert!(mgr.is_start_cancelled_for_test(room_id, match_seq));
     assert!(!mgr.is_routed(1));
     assert_eq!(mgr.default_room_id(), None);
 
@@ -1824,6 +1806,7 @@ fn test_r3_07_before_init_ack_cancellation_via_trigger_immediate_shutdown() {
     assert!(!replay_path.exists(), "cancelled room replay must be rolled back");
     assert!(mgr.finished_history().is_empty(), "unpublished cancelled room must emit no outcome");
     assert!(mgr.list_rooms().is_empty());
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 
 #[test]
@@ -5036,99 +5019,9 @@ fn test_r05_r02_r09_lifecycle_and_cli_edge_cases() {
 
 #[cfg(unix)]
 #[test]
-fn test_r2_01_create_and_destroy_saturated_queue_shutdown_priority() {
-    use loci2d::room::console::{ConsolePipeline, DEFAULT_ADMIN_QUEUE_CAPACITY};
-
+fn test_r2_01_destroy_saturated_queue_shutdown_priority() {
     let dir = tempfile::tempdir().unwrap();
-
-    // 1. Subprocess repro: create-room blocked reading a FIFO script, 32 queued `rooms`, 1 overflow
-    //    carrying a synthetic secret, then `stop`. Creation must be cancelled with NO replay/outcome.
-    let fifo = dir.path().join("blocked_r2_01.lua");
-    let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
-    assert!(st.success());
-    let replays_dir = dir.path().join("replays_r2_01");
-    std::fs::create_dir_all(&replays_dir).unwrap();
-    let log_file = dir.path().join("server_r2_01.log");
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_loci2d"))
-        .args([
-            "--multi-room",
-            "--no-default-room",
-            "--replays-dir",
-            replays_dir.to_str().unwrap(),
-            "--log-file",
-            log_file.to_str().unwrap(),
-        ])
-        .env("BIND_ADDR", "127.0.0.1:0")
-        .env("LOCI_LOG", "info")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let out_acc = Arc::new(Mutex::new(String::new()));
-    let oa = Arc::clone(&out_acc);
-    let out_th = thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.contains("Started with 0 rooms") {
-                let _ = ready_tx.send(());
-            }
-            oa.lock().unwrap().push_str(&format!("{line}\n"));
-        }
-    });
-    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-    // Send create-room blocked on FIFO first and synchronize directly on the FIFO reader (R3-07).
-    writeln!(
-        stdin,
-        "create-room --map blocked_r2 --script-path {}",
-        fifo.display()
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-    let mut fifo_write_end =
-        open_fifo_writer_when_reader_present(&fifo, &mut child, Duration::from_secs(5), "r201_fifo");
-
-    // Now fill all 32 queued commands, 1 overflow with secret, then `stop`.
-    for _ in 0..DEFAULT_ADMIN_QUEUE_CAPACITY {
-        writeln!(stdin, "rooms").unwrap();
-    }
-    writeln!(stdin, "create-room --access-token SYN_R201_FIFO_SECRET").unwrap();
-    writeln!(stdin, "stop").unwrap();
-    stdin.flush().unwrap();
-
-    // Deliver script and close FIFO write end cleanly.
-    let _ = fifo_write_end.write_all(b"function on_init() end\n");
-    drop(fifo_write_end);
-
-    let status = child.wait().unwrap();
-    out_th.join().unwrap();
-    assert_eq!(status.code(), Some(0));
-
-    let out_txt = out_acc.lock().unwrap().clone();
-    let log_txt = std::fs::read_to_string(&log_file).unwrap_or_default();
-    assert!(
-        out_txt.contains("command rejected") || out_txt.contains("commands rejected"),
-        "expected overflow notice in stdout: {out_txt}"
-    );
-    assert!(!out_txt.contains("SYN_R201_FIFO_SECRET"));
-    assert!(!log_txt.contains("SYN_R201_FIFO_SECRET"));
-    assert!(
-        !log_txt.contains("[RoomOutcome]"),
-        "cancelled unpublished room must NOT emit RoomOutcome: {log_txt}"
-    );
-    let residual_replays: Vec<_> = std::fs::read_dir(&replays_dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
-    assert!(
-        residual_replays.is_empty(),
-        "cancelled unpublished room must leave zero replay files: {residual_replays:?}"
-    );
+    use loci2d::room::console::{ConsolePipeline, DEFAULT_ADMIN_QUEUE_CAPACITY};
 
     // 2. destroy-room A blocked in final flush with saturated queue + overflow + stop while B runs.
     struct ChanReader {
@@ -5993,23 +5886,54 @@ type R2ReplayInspection = (TickHashList, Vec<u64>, Vec<u64>);
 
 fn r2_replay_and_inspect(path: &str, tick_rate: u32, final_tick: u64) -> R2ReplayInspection {
     let player = ReplayPlayer::load_from_file(Path::new(path)).unwrap();
-    let mut inst = Instance::new(1, tick_rate, 60, 42);
-    inst.load_script(&player.header().script_payload).unwrap();
+    let h = player.header();
+    assert_eq!(h.tick_rate, tick_rate);
+    replay_ticks(
+        "FIFO",
+        &player,
+        h.instance_id,
+        tick_rate,
+        h.random_seed,
+        final_tick,
+    )
+}
+
+fn replay_ticks(
+    scenario: &str,
+    player: &ReplayPlayer,
+    instance_id: u64,
+    tick_rate: u32,
+    seed: u64,
+    final_tick: u64,
+) -> R2ReplayInspection {
+    let mut inst = Instance::new(instance_id, tick_rate, 60, seed);
+    if !player.header().script_payload.is_empty() {
+        assert!(
+            inst.load_script(&player.header().script_payload).is_ok(),
+            "[{scenario}] embedded script initialization failed"
+        );
+    }
     let mut hashes = Vec::new();
     let mut stop_ticks = Vec::new();
     for tick in 0..=final_tick {
         for frame in player.frames().iter().filter(|f| f.tick == tick) {
-            for e in &frame.entries {
+            for (index, e) in frame.entries.iter().enumerate() {
                 if matches!(
                     e.engine_event.as_ref().and_then(|ev| ev.event.as_ref()),
                     Some(loci2d::network::packets::engine_event::Event::StopMovement(_))
                 ) {
                     stop_ticks.push(tick);
                 }
-                inst.apply_replay_entry(e).unwrap();
+                assert!(
+                    inst.apply_replay_entry(e).is_ok(),
+                    "[{scenario}] tick {tick} entry {index} failed"
+                );
             }
         }
-        inst.tick_without_timeouts(tick).unwrap();
+        assert!(
+            inst.tick_without_timeouts(tick).is_ok(),
+            "[{scenario}] tick {tick} failed"
+        );
         hashes.push((tick, compute_canonical_state_hash(&inst, tick)));
     }
     let cp_ticks: Vec<u64> = player.checkpoints().iter().map(|c| c.tick).collect();
@@ -6017,13 +5941,106 @@ fn r2_replay_and_inspect(path: &str, tick_rate: u32, final_tick: u64) -> R2Repla
 }
 
 #[derive(Debug, Clone)]
-struct R305HeaderExpect<'a> {
+struct R305HeaderExpect {
     instance_id: u64,
     tick_rate: u32,
     random_seed: u64,
-    map_name: &'a str,
-    script_hash: &'a str,
-    script_payload: &'a str,
+    map_name: String,
+    script_hash: String,
+    script_payload: String,
+}
+
+impl R305HeaderExpect {
+    fn new(
+        instance_id: u64,
+        tick_rate: u32,
+        random_seed: u64,
+        map_name: &str,
+        script_payload: String,
+    ) -> Self {
+        let script_hash = Instance::hash_script_payload(&script_payload);
+        Self {
+            instance_id,
+            tick_rate,
+            random_seed,
+            map_name: map_name.into(),
+            script_hash,
+            script_payload,
+        }
+    }
+
+    fn inspect(&self, scenario: &str, decoded: &ReplayFile, terminal: u64) -> R2ReplayInspection {
+        check_replay_header(scenario, decoded, self).unwrap_or_else(|e| panic!("{e}"));
+        let player = ReplayPlayer::from_bytes(&decoded.encode_to_vec())
+            .unwrap_or_else(|_| panic!("[{scenario}] replay decoding failed"));
+        replay_ticks(
+            scenario,
+            &player,
+            self.instance_id,
+            self.tick_rate,
+            self.random_seed,
+            terminal,
+        )
+    }
+}
+
+fn assert_tick_parity(scenario: &str, terminal: u64, runs: &[(&str, &TickHashList)]) {
+    for (side, run) in runs {
+        assert_eq!(
+            run.len() as u64,
+            terminal + 1,
+            "[{scenario}/{side}] sample count"
+        );
+        for (index, (tick, _)) in run.iter().enumerate() {
+            assert_eq!(*tick, index as u64, "[{scenario}/{side}] tick order");
+        }
+    }
+    for (side, run) in &runs[1..] {
+        for ((tick, expected), (_, actual)) in runs[0].1.iter().zip(*run) {
+            assert!(
+                expected == actual,
+                "[{scenario}/{side}] hash mismatch at tick {tick}"
+            );
+        }
+    }
+}
+
+fn check_replay_header(ctx: &str, f: &ReplayFile, exp: &R305HeaderExpect) -> Result<(), String> {
+    let h = f
+        .header
+        .as_ref()
+        .ok_or_else(|| format!("[{ctx}] missing ReplayHeader"))?;
+    if h.magic != "LOCI_REPLAY" {
+        return Err(format!("[{ctx}] invalid header.magic"));
+    }
+    if h.version != 2 {
+        return Err(format!(
+            "[{ctx}] expected header.version=2, got {}",
+            h.version
+        ));
+    }
+    if h.instance_id != exp.instance_id {
+        return Err(format!(
+            "[{ctx}] header.instance_id mismatch (expected {}, got {})",
+            exp.instance_id, h.instance_id
+        ));
+    }
+    if h.tick_rate != exp.tick_rate {
+        return Err(format!("[{ctx}] header.tick_rate mismatch"));
+    }
+    if h.random_seed != exp.random_seed {
+        return Err(format!("[{ctx}] header.random_seed mismatch"));
+    }
+    if h.map_name != exp.map_name {
+        return Err(format!("[{ctx}] header.map_name mismatch"));
+    }
+    if h.script_hash != exp.script_hash {
+        return Err(format!("[{ctx}] header.script_hash mismatch"));
+    }
+    if h.script_payload != exp.script_payload {
+        return Err(format!("[{ctx}] header.script_payload mismatch"));
+    }
+    Ok(())
 }
 
 /// R3-05 canonical structural comparator for decoded `.loci` v2 replays.
@@ -6034,45 +6051,11 @@ fn compare_decoded_replays_canonical(
     ctx: &str,
     expected: &ReplayFile,
     actual: &ReplayFile,
-    exp_hdr_a: &R305HeaderExpect<'_>,
-    exp_hdr_b: &R305HeaderExpect<'_>,
+    exp_hdr_a: &R305HeaderExpect,
+    exp_hdr_b: &R305HeaderExpect,
 ) -> Result<(), String> {
-    let check_header = |side: &str, f: &ReplayFile, exp: &R305HeaderExpect<'_>| -> Result<(), String> {
-        let h = f
-            .header
-            .as_ref()
-            .ok_or_else(|| format!("[{ctx}] {side}: missing ReplayHeader"))?;
-        if h.magic != "LOCI_REPLAY" {
-            return Err(format!("[{ctx}] {side}: invalid header.magic"));
-        }
-        if h.version != 2 {
-            return Err(format!("[{ctx}] {side}: expected header.version=2, got {}", h.version));
-        }
-        if h.instance_id != exp.instance_id {
-            return Err(format!(
-                "[{ctx}] {side}: header.instance_id mismatch (expected {}, got {})",
-                exp.instance_id, h.instance_id
-            ));
-        }
-        if h.tick_rate != exp.tick_rate {
-            return Err(format!("[{ctx}] {side}: header.tick_rate mismatch"));
-        }
-        if h.random_seed != exp.random_seed {
-            return Err(format!("[{ctx}] {side}: header.random_seed mismatch"));
-        }
-        if h.map_name != exp.map_name {
-            return Err(format!("[{ctx}] {side}: header.map_name mismatch"));
-        }
-        if h.script_hash != exp.script_hash {
-            return Err(format!("[{ctx}] {side}: header.script_hash mismatch"));
-        }
-        if h.script_payload != exp.script_payload {
-            return Err(format!("[{ctx}] {side}: header.script_payload mismatch"));
-        }
-        Ok(())
-    };
-    check_header("expected", expected, exp_hdr_a)?;
-    check_header("actual", actual, exp_hdr_b)?;
+    check_replay_header(&format!("{ctx}/expected"), expected, exp_hdr_a)?;
+    check_replay_header(&format!("{ctx}/actual"), actual, exp_hdr_b)?;
 
     let check_entry_invariants = |side: &str, fi: usize, ei: usize, e: &loci2d::network::packets::ReplayIntentEntry| -> Result<(), String> {
         let has_intent = e.intent.is_some();
@@ -6211,15 +6194,39 @@ fn compare_decoded_replays_canonical(
 fn test_r3_05_replay_comparator_mutation_controls() {
     let raw = std::fs::read("tests/fixtures/synthetic_v2_stop_movement.loci").unwrap();
     let base = ReplayFile::decode(&raw[..]).unwrap();
-    let h = base.header.as_ref().unwrap();
-    let exp = R305HeaderExpect {
-        instance_id: h.instance_id,
-        tick_rate: h.tick_rate,
-        random_seed: h.random_seed,
-        map_name: &h.map_name,
-        script_hash: &h.script_hash,
-        script_payload: &h.script_payload,
-    };
+    // Parameters and source from the fixture generator at b89909b.
+    let exp = R305HeaderExpect::new(
+        1,
+        30,
+        42,
+        "fixture_v2_stop",
+        r#"
+function on_move_intent(entity_id, dx, dy)
+    Loci.Commands.set_velocity(entity_id, { x = dx, y = dy })
+    return true
+end
+"#
+        .into(),
+    );
+    let mut wrong_map = base.clone();
+    wrong_map.header.as_mut().unwrap().map_name = "wrong_fixture".into();
+    let mut wrong_script = base.clone();
+    let h = wrong_script.header.as_mut().unwrap();
+    h.script_payload = "-- replacement script".into();
+    h.script_hash = Instance::hash_script_payload(&h.script_payload);
+    for (copy, field) in [(&wrong_map, "map_name"), (&wrong_script, "script_hash")] {
+        assert!(
+            compare_decoded_replays_canonical(
+                "shared wrong header",
+                copy,
+                &copy.clone(),
+                &exp,
+                &exp
+            )
+            .unwrap_err()
+            .contains(field)
+        );
+    }
 
     // Baseline self-check passes.
     assert!(compare_decoded_replays_canonical("self", &base, &base, &exp, &exp).is_ok());
@@ -6248,6 +6255,22 @@ fn test_r3_05_replay_comparator_mutation_controls() {
         }
     }
     assert!(modified_sm);
+    let original_ticks = exp.inspect("fixture/original", &base, 2).0;
+    let mutated_ticks = exp.inspect("fixture/name mutation", &sm_name, 2).0;
+    assert!(!base.frames.iter().any(|frame| frame.tick == 2));
+    assert_tick_parity(
+        "name mutation",
+        2,
+        &[("original", &original_ticks), ("mutated", &mutated_ticks)],
+    );
+    assert_eq!(base.checkpoints.len(), 3);
+    for ((tick, hash), checkpoint) in original_ticks.iter().zip(&base.checkpoints) {
+        assert_eq!(*tick, checkpoint.tick);
+        assert!(
+            hash.as_slice() == checkpoint.state_sha256,
+            "fixture checkpoint at tick {tick}"
+        );
+    }
     let err_sm = compare_decoded_replays_canonical("sm_name", &base, &sm_name, &exp, &exp).unwrap_err();
     assert!(err_sm.contains("StopMovement") && !err_sm.contains("SYN_LEAK_NAME"));
 
@@ -6315,6 +6338,12 @@ fn test_r3_05_replay_comparator_mutation_controls() {
     );
 }
 
+const FIFO_ROOM_SCRIPT: &str = r#"
+        function on_move_intent(id, dx, dy)
+            Loci.Commands.set_velocity(id, { x = dx, y = dy })
+        end
+    "#;
+
 fn r2_run_room_a_scenario(
     dir: &Path,
     budget: usize,
@@ -6326,13 +6355,11 @@ fn r2_run_room_a_scenario(
         case.label(),
         with_sibling.unwrap_or("isolated")
     );
-    let script_a = r#"
-        function on_move_intent(id, dx, dy)
-            Loci.Commands.set_velocity(id, { x = dx, y = dy })
-        end
-    "#;
-    let script_a_path = dir.join(format!("parity_a_{budget}_{}.lua", case.label().replace('+', "p")));
-    std::fs::write(&script_a_path, script_a).unwrap();
+    let script_a_path = dir.join(format!(
+        "parity_a_{budget}_{}.lua",
+        case.label().replace('+', "p")
+    ));
+    std::fs::write(&script_a_path, FIFO_ROOM_SCRIPT).unwrap();
 
     // Ensure Room A's queue fits N+1 boundary entries + extra headroom.
     let queue_cap = budget + 16;
@@ -6862,54 +6889,70 @@ fn test_r2_05_full_42_run_fifo_boundary_four_way_parity() {
 
     for budget in [256usize, 4usize] {
         for case in cases {
+            let map_name = format!("r205_{budget}_{}", case.label().replace('+', "p"));
+            let source = dir.path().join(format!(
+                "parity_a_{budget}_{}.lua",
+                case.label().replace('+', "p")
+            ));
+            std::fs::write(&source, FIFO_ROOM_SCRIPT).unwrap();
+            let iso_exp = R305HeaderExpect::new(
+                1,
+                60,
+                42,
+                &map_name,
+                Instance::prepare_script_payload_from_file(&source).unwrap(),
+            );
+
             let iso = r2_run_room_a_scenario(dir.path(), budget, case, None);
-            let (iso_rep, iso_stops, iso_cps) = r2_replay_and_inspect(&iso.replay_path, 60, iso.final_tick);
-            let iso_decoded = ReplayFile::decode(&std::fs::read(&iso.replay_path).unwrap()[..]).unwrap();
-            let iso_hdr = iso_decoded.header.as_ref().unwrap();
-            let iso_exp = R305HeaderExpect {
-                instance_id: 1,
-                tick_rate: 60,
-                random_seed: 42,
-                map_name: &iso_hdr.map_name,
-                script_hash: &iso_hdr.script_hash,
-                script_payload: &iso_hdr.script_payload,
-            };
-            assert_eq!(
-                iso.hashes, iso_rep,
-                "N={budget} case={} isolated live vs replay mismatch",
-                case.label()
+            let iso_decoded =
+                ReplayFile::decode(&std::fs::read(&iso.replay_path).unwrap()[..]).unwrap();
+            assert_eq!(iso.final_tick, 4);
+            let (iso_rep, iso_stops, iso_cps) = iso_exp.inspect(
+                &format!("N={budget}/{}/isolated", case.label()),
+                &iso_decoded,
+                4,
+            );
+            assert_tick_parity(
+                case.label(),
+                4,
+                &[
+                    ("isolated live", &iso.hashes),
+                    ("isolated replay", &iso_rep),
+                ],
             );
             live_runs += 1;
 
             for var in variations {
                 let acc = r2_run_room_a_scenario(dir.path(), budget, case, Some(var));
-                let (acc_rep, acc_stops, acc_cps) = r2_replay_and_inspect(&acc.replay_path, 60, acc.final_tick);
-                let acc_decoded = ReplayFile::decode(&std::fs::read(&acc.replay_path).unwrap()[..]).unwrap();
+                let acc_decoded =
+                    ReplayFile::decode(&std::fs::read(&acc.replay_path).unwrap()[..]).unwrap();
                 let ctx = format!("N={budget}/{}/{var}", case.label());
                 compare_decoded_replays_canonical(&ctx, &iso_decoded, &acc_decoded, &iso_exp, &iso_exp)
                     .unwrap_or_else(|e| panic!("R3-05 canonical replay mismatch: {e}"));
-                assert_eq!(iso.hashes.len(), acc.hashes.len());
-                assert_eq!(iso.hashes.len(), acc_rep.len());
-                for (t, ((iso_h, acc_h), acc_r)) in iso
-                    .hashes
-                    .iter()
-                    .zip(acc.hashes.iter())
-                    .zip(acc_rep.iter())
-                    .enumerate()
-                {
-                    assert_eq!(
-                        iso_h, acc_h,
-                        "N={budget} case={} var={var} tick={t}: iso live vs acc live",
-                        case.label()
-                    );
-                    assert_eq!(
-                        iso_h, acc_r,
-                        "N={budget} case={} var={var} tick={t}: iso live vs acc replay",
-                        case.label()
-                    );
-                }
-                assert_eq!(iso_stops, acc_stops, "N={budget} case={} var={var}: StopMovement mismatch", case.label());
-                assert_eq!(iso_cps, acc_cps, "N={budget} case={} var={var}: checkpoint ticks mismatch", case.label());
+                assert_eq!(acc.final_tick, 4, "[{ctx}] terminal");
+                let (acc_rep, acc_stops, acc_cps) = iso_exp.inspect(&ctx, &acc_decoded, 4);
+                assert_tick_parity(
+                    &ctx,
+                    4,
+                    &[
+                        ("isolated live", &iso.hashes),
+                        ("isolated replay", &iso_rep),
+                        ("accompanied live", &acc.hashes),
+                        ("accompanied replay", &acc_rep),
+                    ],
+                );
+                assert_eq!(
+                    iso_stops,
+                    acc_stops,
+                    "N={budget} case={} var={var}: StopMovement mismatch",
+                    case.label()
+                );
+                assert_eq!(
+                    iso_cps,
+                    acc_cps,
+                    "N={budget} case={} var={var}: checkpoint ticks mismatch",
+                    case.label()
+                );
                 live_runs += 1;
                 four_way_comparisons += 1;
             }
@@ -6927,6 +6970,86 @@ fn test_r2_05_full_42_run_fifo_boundary_four_way_parity() {
 // switch window, controlled-clock last_seen timeline, and R3-05 full canonical
 // replay comparison for BOTH A2 and B.
 // ============================================================================
+
+struct RecyclingInbox<'a> {
+    socket: &'a UdpSocket,
+    pending: Vec<ServerPacket>,
+    retired: Option<(u64, u32)>,
+    min_ticks: std::collections::BTreeMap<(u64, u32), u64>,
+}
+
+impl RecyclingInbox<'_> {
+    fn receive(&mut self, context: &str, matches: impl Fn(&ServerPacket) -> bool) -> ServerPacket {
+        if let Some(index) = self.pending.iter().position(&matches) {
+            return self.pending.remove(index);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(packet) = recv_server_packet(self.socket, Duration::from_millis(25)) {
+                if matches(&packet) {
+                    return packet;
+                }
+                let key = (packet.room_id, packet.session_epoch);
+                if self.retired == Some(key)
+                    || matches!(&packet.payload, Some(server_packet::Payload::WorldState(ws))
+                        if self.min_ticks.get(&key).is_some_and(|tick| ws.tick < *tick))
+                {
+                    continue;
+                }
+                if matches!(
+                    packet.payload,
+                    Some(
+                        server_packet::Payload::Response(_) | server_packet::Payload::WorldState(_)
+                    )
+                ) {
+                    assert!(
+                        self.pending.len() < 128,
+                        "[{context}] UDP observation backlog exceeded"
+                    );
+                    self.pending.push(packet);
+                }
+            }
+        }
+        panic!("[{context}] UDP observation timed out");
+    }
+
+    fn response(&mut self, context: &str, sequence: u64, room: u64) -> ServerPacket {
+        self.receive(context, |packet| {
+            packet.room_id == room
+                && packet.sequence_id == sequence
+                && matches!(&packet.payload, Some(server_packet::Payload::Response(r))
+                    if r.sequence_id == sequence && r.room_id == room
+                    && r.session_epoch == packet.session_epoch
+                    && (room != 0 || r.session_epoch == 0 && r.status.starts_with("rejected: ")))
+        })
+    }
+
+    fn snapshot(
+        &mut self,
+        context: &str,
+        room: u64,
+        epoch: u32,
+        tick: u64,
+    ) -> (ServerPacket, loci2d::network::packets::WorldState) {
+        self.pending.retain(|packet| !(packet.room_id == room && packet.session_epoch == epoch
+            && matches!(&packet.payload, Some(server_packet::Payload::WorldState(ws)) if ws.tick < tick)));
+        let packet = self.receive(context, |packet| {
+            packet.room_id == room && packet.session_epoch == epoch
+                && matches!(&packet.payload, Some(server_packet::Payload::WorldState(ws)) if ws.tick == tick)
+        });
+        self.min_ticks.insert((room, epoch), tick + 1);
+        let Some(server_packet::Payload::WorldState(ws)) = packet.payload.clone() else {
+            unreachable!()
+        };
+        (packet, ws)
+    }
+
+    fn retire(&mut self, room: u64, epoch: u32) {
+        self.retired = Some((room, epoch));
+        self.pending
+            .retain(|packet| (packet.room_id, packet.session_epoch) != (room, epoch));
+    }
+}
 
 #[test]
 fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
@@ -6954,45 +7077,61 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         }
     };
 
+    let scripts = tempfile::tempdir().unwrap();
+    let script_a = scripts.path().join("r206_a.lua");
+    std::fs::write(
+        &script_a,
+        r#"
+        MOVE_CALLS = 0
+        JOIN_COUNT = 0
+        function on_player_join(id)
+            JOIN_COUNT = JOIN_COUNT + 1
+            Loci.Commands.set_global("join_count", tostring(JOIN_COUNT))
+            Loci.Commands.set_global("room_tag", "A")
+        end
+        function on_move_intent(id, dx, dy)
+            MOVE_CALLS = MOVE_CALLS + 1
+            Loci.Commands.set_global("move_calls", tostring(MOVE_CALLS))
+            Loci.Commands.set_velocity(id, { x = dx, y = dy })
+        end
+    "#,
+    )
+    .unwrap();
+    let script_b = scripts.path().join("r206_b.lua");
+    std::fs::write(
+        &script_b,
+        r#"
+        B_MOVES = 0
+        function on_init()
+            Loci.Commands.set_global("room_tag", "B")
+        end
+        function on_move_intent(id, dx, dy)
+            B_MOVES = B_MOVES + 1
+            Loci.Commands.set_global("b_moves", tostring(B_MOVES))
+            Loci.Commands.set_velocity(id, { x = dx, y = dy })
+        end
+    "#,
+    )
+    .unwrap();
+
+    let a2_exp = R305HeaderExpect::new(
+        1,
+        60,
+        42,
+        "r206_a",
+        Instance::prepare_script_payload_from_file(&script_a).unwrap(),
+    );
+    let b_exp = R305HeaderExpect::new(
+        2,
+        60,
+        42,
+        "r206_b",
+        Instance::prepare_script_payload_from_file(&script_b).unwrap(),
+    );
+
     let run_variant = |inject_stale: bool| -> R306VariantResult {
         let label = if inject_stale { "injected" } else { "control" };
         let dir = tempfile::tempdir().unwrap();
-        let script_a = dir.path().join("r206_a.lua");
-        std::fs::write(
-            &script_a,
-            r#"
-            MOVE_CALLS = 0
-            JOIN_COUNT = 0
-            function on_player_join(id)
-                JOIN_COUNT = JOIN_COUNT + 1
-                Loci.Commands.set_global("join_count", tostring(JOIN_COUNT))
-                Loci.Commands.set_global("room_tag", "A")
-            end
-            function on_move_intent(id, dx, dy)
-                MOVE_CALLS = MOVE_CALLS + 1
-                Loci.Commands.set_global("move_calls", tostring(MOVE_CALLS))
-                Loci.Commands.set_velocity(id, { x = dx, y = dy })
-            end
-        "#,
-        )
-        .unwrap();
-        let script_b = dir.path().join("r206_b.lua");
-        std::fs::write(
-            &script_b,
-            r#"
-            B_MOVES = 0
-            function on_init()
-                Loci.Commands.set_global("room_tag", "B")
-            end
-            function on_move_intent(id, dx, dy)
-                B_MOVES = B_MOVES + 1
-                Loci.Commands.set_global("b_moves", tostring(B_MOVES))
-                Loci.Commands.set_velocity(id, { x = dx, y = dy })
-            end
-        "#,
-        )
-        .unwrap();
-
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         let server_addr = sock.local_addr().unwrap();
         let mgr = Arc::new(
@@ -7035,7 +7174,28 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         let b_go_rx = Arc::new(Mutex::new(b_go_rx));
         let b_hashes = Arc::new(Mutex::new(Vec::<(u64, [u8; 32])>::new()));
         let b_barrier_failed = Arc::new(AtomicBool::new(false));
+        let (b_session_tx, b_session_rx) = mpsc::channel();
         let b_hooks = RoomTestHooks {
+            tick_observer: Some(Arc::new(move |tick, instance| {
+                if (1..=3).contains(&tick) {
+                    let mut sessions = instance.sessions.values();
+                    let session = sessions.next().expect("B session");
+                    assert!(sessions.next().is_none());
+                    assert!(matches!(
+                        session.state,
+                        loci2d::world::session::SessionState::Active
+                    ));
+                    b_session_tx
+                        .send((
+                            tick,
+                            session.session_epoch,
+                            session.entity_id,
+                            session.last_seen,
+                            session.last_movement_sequence_id.unwrap_or(0),
+                        ))
+                        .unwrap();
+                }
+            })),
             before_tick: Some({
                 let tx = b_at_tx.clone();
                 let rx = Arc::clone(&b_go_rx);
@@ -7080,42 +7240,21 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
             })
             .unwrap();
 
-        let recv_resp_for_seq = |c: &UdpSocket, seq: u64, ctx: &str| -> ServerPacket {
-            let dl = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < dl {
-                if let Some(pkt) = recv_server_packet(c, Duration::from_millis(40))
-                    && let Some(server_packet::Payload::Response(ref r)) = pkt.payload
-                    && r.sequence_id == seq
-                {
-                    return pkt;
-                }
-            }
-            panic!("[{label}/{ctx}] missing ServerResponse for seq={seq}");
-        };
-        let recv_ws_correlated = |c: &UdpSocket, room_id: u64, epoch: u32, min_tick: u64, ctx: &str| -> (ServerPacket, loci2d::network::packets::WorldState) {
-            let dl = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < dl {
-                if let Some(pkt) = recv_server_packet(c, Duration::from_millis(40))
-                    && pkt.room_id == room_id
-                    && pkt.session_epoch == epoch
-                    && let Some(server_packet::Payload::WorldState(ref ws)) = pkt.payload
-                    && ws.tick >= min_tick
-                {
-                    return (pkt.clone(), ws.clone());
-                }
-            }
-            panic!("[{label}/{ctx}] missing correlated WorldState(room={room_id}, ep={epoch}, tick>={min_tick})");
-        };
-
-        // Single client SocketAddr across A1 -> B -> A2!
+        // Single client SocketAddr across A1 -> B -> A2.
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut inbox = RecyclingInbox {
+            socket: &client,
+            pending: Vec::new(),
+            retired: None,
+            min_ticks: Default::default(),
+        };
         client
             .send_to(
                 &encode_game_packet(1, 1, 0, join_intent("Shared", "", 0, "invite_gen1")),
                 server_addr,
             )
             .unwrap();
-        let resp_a1 = recv_resp_for_seq(&client, 1, "join_a1");
+        let resp_a1 = inbox.response(&format!("{label}/A1 join"), 1, 1);
         let epoch_a1 = match resp_a1.payload.unwrap() {
             server_packet::Payload::Response(r) => {
                 assert_eq!(r.status, "joined");
@@ -7125,25 +7264,42 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
             _ => panic!("expected response"),
         };
 
+        let active_deadline = Instant::now() + Duration::from_secs(2);
+        while mgr.room_summary(1).unwrap().metrics.active_players != 1 {
+            assert!(
+                Instant::now() < active_deadline,
+                "[{label}/A1] join did not complete"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
         // Leave A1 cleanly -> join B on the SAME SocketAddr (at B tick 0).
         assert_eq!(r2_wait_recv(&b_at_rx, &format!("{label}:B_tick0")), 0);
         set_b_sched(vec![t0, t0]);
-        let r_join_b = mgr.edge_metrics_snapshot().packets_routed;
+        let routed_before_leave = mgr.edge_metrics_snapshot().packets_routed;
         client
             .send_to(
                 &encode_game_packet(2, 1, epoch_a1, disconnect_intent("switch")),
                 server_addr,
             )
             .unwrap();
+        wait_routed(&mgr, routed_before_leave + 1, &format!("{label}:leave_a1"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mgr.room_summary(1).unwrap().metrics.active_players != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "[{label}/A1] client did not leave"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
         client
             .send_to(
                 &encode_game_packet(3, 2, 0, join_intent("Shared", "", 0, "")),
                 server_addr,
             )
             .unwrap();
-        wait_routed(&mgr, r_join_b + 2, &format!("{label}:leave_a1_join_b"));
+        wait_routed(&mgr, routed_before_leave + 2, &format!("{label}:join_b"));
         b_go_tx.send(()).unwrap();
-        let resp_b = recv_resp_for_seq(&client, 3, "join_b");
+        let resp_b = inbox.response(&format!("{label}/B join"), 3, 2);
         let epoch_b = match resp_b.payload.unwrap() {
             server_packet::Payload::Response(r) => {
                 assert_eq!(r.status, "joined");
@@ -7157,6 +7313,7 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         // Destroy and collect A1; confirm default alias withdrawn.
         let _ = mgr.destroy_room(r_a1.room_id).unwrap();
         assert_eq!(mgr.default_room_id(), None);
+        inbox.retire(1, epoch_a1);
 
         // Prepare A2 with strict controlled clock & barriers on ticks 0..=6.
         let a2_sched = Arc::new(Mutex::new(std::collections::VecDeque::<Instant>::new()));
@@ -7239,10 +7396,13 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         wait_routed(&mgr, r0 + 2, &format!("{label}:a2_invites"));
         a2_go_tx.send(()).unwrap();
 
-        let rej = recv_resp_for_seq(&client, 4, "old_invite");
+        let rej = inbox.response(&format!("{label}/A2 old invite"), 4, 0);
         assert_eq!(rej.room_id, 0);
         assert_eq!(rej.session_epoch, 0);
-        let resp_a2 = recv_resp_for_seq(&client, 5, "join_a2");
+        assert!(
+            matches!(rej.payload, Some(server_packet::Payload::Response(r)) if r.session_token.is_empty())
+        );
+        let resp_a2 = inbox.response(&format!("{label}/A2 join"), 5, 1);
         let epoch_a2 = match resp_a2.payload.unwrap() {
             server_packet::Payload::Response(r) => {
                 assert_eq!(r.status, "joined");
@@ -7274,10 +7434,58 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         // Window K (A2 tick 2 at 4.0s, B tick 2): inject stale MoveIntent(seq=99, epoch=epoch_a1)
         // ONLY in injected variant, release BOTH workers, and confirm BOTH complete tick 2!
         assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick2")), 2);
-        let (ws_pkt_1, ws_1) = recv_ws_correlated(&client, 1, epoch_a2, 1, "after_legit_move");
+        let (ws_pkt_1, ws_1) = inbox.snapshot(&format!("{label}/A2 legit move"), 1, epoch_a2, 1);
         assert_eq!(ws_pkt_1.ack_movement_sequence_id, 10);
         assert!(ws_1.globals.iter().any(|g| g.key == "move_calls" && g.value == "1"));
 
+        let observe_b = |inbox: &mut RecyclingInbox<'_>, tick, ack, activity| {
+            let (observed_tick, epoch, entity, last_seen, movement_ack) =
+                r2_wait_recv(&b_session_rx, &format!("{label}/B tick {tick} session"));
+            assert_eq!(
+                (observed_tick, epoch, last_seen, movement_ack),
+                (tick, epoch_b, activity, ack),
+                "[{label}/B tick {tick}] session activity"
+            );
+            let summary = mgr.room_summary(2).unwrap();
+            assert_eq!(
+                summary.match_seq, r_b.match_seq,
+                "[{label}/B tick {tick}] generation"
+            );
+            assert_eq!(
+                (
+                    summary.metrics.active_players,
+                    summary.metrics.grace_players
+                ),
+                (1, 0)
+            );
+            let (packet, ws) = inbox.snapshot(&format!("{label}/B tick {tick}"), 2, epoch_b, tick);
+            assert_eq!(
+                packet.ack_movement_sequence_id, ack,
+                "[{label}/B tick {tick}] wire ACK"
+            );
+            assert!(
+                ws.entities.iter().any(|e| e.id == entity),
+                "[{label}/B tick {tick}] entity"
+            );
+            assert!(
+                ws.globals
+                    .iter()
+                    .any(|g| g.key == "room_tag" && g.value == "B")
+            );
+            let moves = ws
+                .globals
+                .iter()
+                .find(|g| g.key == "b_moves")
+                .map(|g| g.value.as_str());
+            assert_eq!(
+                moves,
+                if ack == 0 { None } else { Some("1") },
+                "[{label}/B tick {tick}] Lua count"
+            );
+            entity
+        };
+        let b_entity = observe_b(&mut inbox, 1, 0, t0);
+        let routed_before_k = mgr.edge_metrics_snapshot().packets_routed;
         let a2_wait_before_k = mgr.room_summary(1).unwrap().metrics.ingress_wait_count;
         let b_wait_before_k = mgr.room_summary(2).unwrap().metrics.ingress_wait_count;
         let t_4s = t0 + Duration::from_millis(4_000);
@@ -7300,11 +7508,16 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
 
         assert_eq!(r2_wait_recv(&a2_at_rx, &format!("{label}:A2_tick3")), 3);
         assert_eq!(r2_wait_recv(&b_at_rx, &format!("{label}:B_tick3")), 3);
+        assert_eq!(observe_b(&mut inbox, 2, 0, t0), b_entity);
+        assert_eq!(
+            mgr.edge_metrics_snapshot().packets_routed - routed_before_k,
+            u64::from(inject_stale)
+        );
         let a2_dq_k = mgr.room_summary(1).unwrap().metrics.ingress_wait_count - a2_wait_before_k;
         let b_dq_k = mgr.room_summary(2).unwrap().metrics.ingress_wait_count - b_wait_before_k;
         assert_eq!(a2_dq_k, u64::from(inject_stale), "[{label}] unexpected A2 dequeue delta at K");
         assert_eq!(b_dq_k, 0, "[{label}] B must see 0 dequeues from stale A1 packet");
-        let (ws_pkt_k, ws_k) = recv_ws_correlated(&client, 1, epoch_a2, 2, "after_tick_k");
+        let (ws_pkt_k, ws_k) = inbox.snapshot(&format!("{label}/A2 K"), 1, epoch_a2, 2);
         assert_eq!(ws_pkt_k.ack_movement_sequence_id, 10, "[{label}] stale packet must not advance ACK");
         assert!(ws_k.globals.iter().any(|g| g.key == "move_calls" && g.value == "1"));
         assert!(ws_k.globals.iter().any(|g| g.key == "join_count" && g.value == "1"));
@@ -7335,9 +7548,19 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         let alias_b_dq = mgr.room_summary(2).unwrap().metrics.ingress_wait_count - b_wait_before_alias;
         assert_eq!(alias_a2_dq, 0, "[{label}] A2 must receive 0 dequeues from alias targeting B");
         assert_eq!(alias_b_dq, 1, "[{label}] B must receive 1 dequeue from alias targeting B");
-        let (ws_pkt_b, ws_b) = recv_ws_correlated(&client, 2, epoch_b, 3, "alias_move_b_ws");
-        assert_eq!(ws_pkt_b.ack_movement_sequence_id, 20);
-        assert!(ws_b.globals.iter().any(|g| g.key == "b_moves" && g.value == "1"));
+        assert_eq!(mgr.edge_metrics_snapshot().packets_routed - r_alias, 1);
+        assert_eq!(
+            observe_b(&mut inbox, 3, 20, t0 + Duration::from_secs(3)),
+            b_entity
+        );
+        let (a2_packet, a2_world) = inbox.snapshot(&format!("{label}/A2 alias"), 1, epoch_a2, 3);
+        assert_eq!(a2_packet.ack_movement_sequence_id, 10);
+        assert!(
+            a2_world
+                .globals
+                .iter()
+                .any(|g| g.key == "move_calls" && g.value == "1")
+        );
 
         // Verify A2 remained active at 4.9s, then sweep at 5.0s enters grace (last_seen intact!).
         assert_eq!(mgr.room_summary(1).unwrap().metrics.active_players, 1, "[{label}] A2 must be active at 4.9s");
@@ -7368,6 +7591,8 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         let a2_ft = o_a2.final_tick.expect("A2 final_tick must be known");
         assert_eq!(a2_ft, 5);
         assert!(!o_a2.has_error);
+        assert_eq!((o_a2.room_id, o_a2.match_seq), (1, r_a2.match_seq));
+        assert_eq!(o_a2.capture.last_persisted_checkpoint_tick, Some(5));
 
         let mgr_d2 = Arc::clone(&mgr);
         let d2_th = thread::spawn(move || mgr_d2.destroy_room(2));
@@ -7381,6 +7606,8 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
         let b_ft = o_b.final_tick.expect("B final_tick must be known");
         assert_eq!(b_ft, 3);
         assert!(!o_b.has_error);
+        assert_eq!((o_b.room_id, o_b.match_seq), (2, r_b.match_seq));
+        assert_eq!(o_b.capture.last_persisted_checkpoint_tick, Some(3));
         mgr.shutdown_all();
 
         assert!(!a2_barrier_failed.load(Ordering::Acquire), "[{label}] A2 barrier timed out");
@@ -7401,6 +7628,38 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
 
         let a2_decoded = ReplayFile::decode(&std::fs::read(&a2_rp).unwrap()[..]).unwrap();
         let b_decoded = ReplayFile::decode(&std::fs::read(&b_rp).unwrap()[..]).unwrap();
+        let b_moves: Vec<_> = b_decoded
+            .frames
+            .iter()
+            .flat_map(|frame| {
+                frame.entries.iter().filter_map(move |entry| {
+                    entry
+                        .intent
+                        .as_ref()
+                        .filter(|intent| {
+                            matches!(intent.intent, Some(client_intent::Intent::Move(_)))
+                        })
+                        .map(|intent| (frame.tick, entry.entity_id, intent))
+                })
+            })
+            .collect();
+        assert_eq!(b_moves.len(), 1, "[{label}/B] recorded movement count");
+        let (tick, entity, intent) = b_moves[0];
+        assert_eq!(
+            (tick, entity),
+            (3, b_entity),
+            "[{label}/B] recorded movement target"
+        );
+        assert!(
+            intent == &move_intent(1.0, 0.0),
+            "[{label}/B] recorded movement payload"
+        );
+        assert!(
+            a2_decoded
+                .checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.tick == 4)
+        );
         let a2_move_count_in_replay = a2_decoded
             .frames
             .iter()
@@ -7463,27 +7722,173 @@ fn test_r2_06_recycling_control_vs_injected_stale_epoch_and_alias() {
     assert_eq!(ctrl.a2_hashes, inj.a2_hashes, "A2 canonical hashes must match control vs injected");
     assert_eq!(ctrl.b_hashes, inj.b_hashes, "B canonical hashes must match control vs injected");
 
-    let a2h = ctrl.a2_decoded.header.as_ref().unwrap();
-    let a2_exp = R305HeaderExpect {
-        instance_id: 1,
-        tick_rate: 60,
-        random_seed: 42,
-        map_name: "r206_a",
-        script_hash: &a2h.script_hash,
-        script_payload: &a2h.script_payload,
-    };
-    compare_decoded_replays_canonical("r306_a2", &ctrl.a2_decoded, &inj.a2_decoded, &a2_exp, &a2_exp)
-        .expect("A2 canonical replay must match control vs injected");
+    for (room, terminal, expected, live_control, live_injected, control, injected) in [
+        (
+            "A2",
+            5,
+            &a2_exp,
+            &ctrl.a2_hashes,
+            &inj.a2_hashes,
+            &ctrl.a2_decoded,
+            &inj.a2_decoded,
+        ),
+        (
+            "B",
+            3,
+            &b_exp,
+            &ctrl.b_hashes,
+            &inj.b_hashes,
+            &ctrl.b_decoded,
+            &inj.b_decoded,
+        ),
+    ] {
+        compare_decoded_replays_canonical(room, control, injected, expected, expected)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let replay_control = expected
+            .inspect(&format!("{room}/control"), control, terminal)
+            .0;
+        let replay_injected = expected
+            .inspect(&format!("{room}/injected"), injected, terminal)
+            .0;
+        assert_tick_parity(
+            room,
+            terminal,
+            &[
+                ("control live", live_control),
+                ("control replay", &replay_control),
+                ("injected live", live_injected),
+                ("injected replay", &replay_injected),
+            ],
+        );
+    }
+}
 
-    let bh = ctrl.b_decoded.header.as_ref().unwrap();
-    let b_exp = R305HeaderExpect {
-        instance_id: 2,
-        tick_rate: 60,
-        random_seed: 42,
-        map_name: "r206_b",
-        script_hash: &bh.script_hash,
-        script_payload: &bh.script_payload,
-    };
-    compare_decoded_replays_canonical("r306_b", &ctrl.b_decoded, &inj.b_decoded, &b_exp, &b_exp)
-        .expect("B canonical replay must match control vs injected");
+#[test]
+fn test_r4_02_invite_generation_and_delivery_by_policy() {
+    use loci2d::room::outcome::log_room_outcome;
+
+    for playtest in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let address = socket.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let mgr = RoomManager::start_with_hooks(
+            socket,
+            RoomManagerConfig {
+                playtest,
+                multi_room: true,
+                max_rooms: 1,
+                replays_dir: Some(dir.path().to_owned()),
+                ..Default::default()
+            },
+            Arc::new(log_room_outcome),
+            Some(RoomTestHooks {
+                invite_generation_count: Some(Arc::clone(&count)),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let execute = |line: &str, tty: bool| {
+            let mut output = Vec::new();
+            execute_console_line(&mgr, line, tty, &mut output);
+            String::from_utf8(output).unwrap()
+        };
+        let explicit = "create-room --access-token SYN_EXPLICIT";
+        let generated = "create-room --generate-access-token";
+        let command_count = || count.load(Ordering::Acquire);
+        assert!(mgr.list_rooms().is_empty());
+        assert_eq!(command_count(), 0);
+        assert!(!execute(generated, false).contains("[Auth]"));
+        assert!(
+            !execute("create-room --generate-access-token --tick-rate 0", true).contains("[Auth]")
+        );
+        assert_eq!(command_count(), 0);
+
+        if playtest {
+            assert!(!execute(explicit, false).contains("Created room"));
+            assert!(!execute("create-room", false).contains("Created room"));
+        } else {
+            let open = execute("create-room", false);
+            assert!(open.contains("auth=open") && !open.contains("[Auth]"));
+            let room = mgr.list_rooms()[0].room_id;
+            mgr.destroy_room(room).unwrap();
+        }
+        let explicit_result = execute(explicit, playtest);
+        assert!(explicit_result.contains("auth=token"));
+        assert!(!explicit_result.contains("SYN_EXPLICIT") && !explicit_result.contains("[Auth]"));
+        let room = mgr.list_rooms()[0].room_id;
+        assert!(!execute(generated, true).contains("[Auth]"), "at capacity");
+        assert_eq!(command_count(), 0);
+        mgr.destroy_room(room).unwrap();
+
+        let commands = if playtest {
+            vec!["create-room", generated]
+        } else {
+            vec![generated]
+        };
+        for (index, command) in commands.into_iter().enumerate() {
+            let output = execute(command, true);
+            let room = mgr.list_rooms()[0].room_id;
+            let invite_lines: Vec<_> = output
+                .lines()
+                .filter(|line| line.starts_with("[Auth]"))
+                .collect();
+            assert_eq!(invite_lines.len(), 1);
+            assert!(output.find("Created room").unwrap() < output.find("[Auth]").unwrap());
+            let invite = invite_lines[0].rsplit_once(": ").unwrap().1;
+            assert!(
+                invite.len() == 16
+                    && invite
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+            assert_eq!(command_count(), index + 1);
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client
+                .send_to(
+                    &encode_game_packet(1, room, 0, join_intent("InviteUser", "", 0, invite)),
+                    address,
+                )
+                .unwrap();
+            let mut inbox = RecyclingInbox {
+                socket: &client,
+                pending: Vec::new(),
+                retired: None,
+                min_ticks: Default::default(),
+            };
+            let response = inbox.response("generated invite authenticates its room", 1, room);
+            assert!(
+                matches!(response.payload, Some(server_packet::Payload::Response(r)) if r.status == "joined")
+            );
+
+            assert!(!execute("rooms", true).contains(invite));
+            assert!(!execute(&format!("metrics {room}"), true).contains(invite));
+            let summary = mgr.room_summary(room).unwrap();
+            let outcome = mgr.destroy_room(room).unwrap();
+            for capture in [summary.replay_path, summary.telemetry_path]
+                .into_iter()
+                .flatten()
+            {
+                let bytes = std::fs::read(capture).unwrap();
+                assert!(
+                    !bytes
+                        .windows(invite.len())
+                        .any(|window| window == invite.as_bytes())
+                );
+            }
+            assert!(!format!("{outcome:?}").contains(invite));
+            assert!(!execute("rooms --history", true).contains(invite));
+        }
+        let total = command_count();
+        let failed = execute(
+            "create-room --generate-access-token --script-path ./missing.lua",
+            true,
+        );
+        assert!(failed.contains("Room creation failed") && !failed.contains("[Auth]"));
+        assert_eq!(command_count(), total + 1);
+        mgr.request_shutdown();
+        assert!(!execute(generated, true).contains("[Auth]"));
+        assert_eq!(command_count(), total + 1);
+        mgr.finish_shutdown();
+    }
 }

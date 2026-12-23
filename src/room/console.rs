@@ -92,6 +92,12 @@ impl AdminCommandQueue {
         self.cv.notify_all();
     }
 
+    #[doc(hidden)]
+    pub fn pending_commands_and_rejections_for_test(&self) -> (usize, u64) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.items.len(), guard.pending_rejections)
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_rejections(&self) -> u64 {
         self.inner

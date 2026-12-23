@@ -119,6 +119,8 @@ fn map_termination_to_epoch_end_reason(reason: &TerminationReason) -> SessionEpo
     }
 }
 
+#[doc(hidden)]
+pub type TickObserver = Arc<dyn Fn(u64, &Instance) + Send + Sync>;
 pub type AfterTickHashCallback = Arc<dyn Fn(u64, [u8; 32]) + Send + Sync>;
 pub type BeforeTickCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
@@ -143,6 +145,7 @@ pub struct GameLoop {
     replay_fault_hook: Option<ReplayWriteFaultHook>,
     replay_rename_fault_hook: Option<ReplayRenameFaultHook>,
     after_tick_hash_cb: Option<AfterTickHashCallback>,
+    tick_observer: Option<TickObserver>,
     before_tick_cb: Option<BeforeTickCallback>,
     pong_sender: Arc<dyn PongSender>,
     last_outcome: Option<GameLoopOutcome>,
@@ -175,6 +178,7 @@ impl GameLoop {
             replay_fault_hook: None,
             replay_rename_fault_hook: None,
             after_tick_hash_cb: None,
+            tick_observer: None,
             before_tick_cb: None,
             pong_sender: Arc::new(UdpPongSender),
             last_outcome: None,
@@ -243,6 +247,12 @@ impl GameLoop {
     }
 
     #[doc(hidden)]
+    #[doc(hidden)]
+    pub fn with_tick_observer(mut self, observer: TickObserver) -> Self {
+        self.tick_observer = Some(observer);
+        self
+    }
+
     pub fn with_after_tick_hash_callback(mut self, cb: AfterTickHashCallback) -> Self {
         self.after_tick_hash_cb = Some(cb);
         self
@@ -757,6 +767,10 @@ impl GameLoop {
                 tick_count,
                 crate::replay::compute_canonical_state_hash(instance, tick_count),
             );
+        }
+
+        if let Some(observer) = &self.tick_observer {
+            observer(tick_count, instance);
         }
 
         // R-06: Detect MatchState::Ended and withdraw route/alias synchronously BEFORE
