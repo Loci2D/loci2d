@@ -219,11 +219,17 @@ fn test_p1_1_mandatory_capture_ended_and_destroy_and_reservation_guards() {
     let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
     let cfg = RoomManagerConfig {
         multi_room: true,
-        replays_dir: Some(dir.path().to_path_buf()),
+        replays_dir: Some(dir.path().join("replays")),
         checkpoint_interval: 60, // > 2 so terminal checkpoint is non-periodic
         ..Default::default()
     };
-    let mgr = RoomManager::start(sock, cfg).unwrap();
+    let mgr = Arc::new(RoomManager::start(sock, cfg).unwrap());
+    let (live_tx, live_rx) = mpsc::channel();
+    let observer: loci2d::room::manager::RoomAfterTickHashCallback =
+        Arc::new(move |room, tick, hash| live_tx.send((room, tick, hash)).unwrap());
+    let (manual_pause_tx, manual_pause_rx) = mpsc::channel();
+    let (manual_resume_tx, manual_resume_rx) = mpsc::channel();
+    let manual_resume_rx = Mutex::new(manual_resume_rx);
 
     // Room 1 ends automatically via end_match.
     let r1 = mgr
@@ -232,6 +238,10 @@ fn test_p1_1_mandatory_capture_ended_and_destroy_and_reservation_guards() {
             script_path: Some(end_script.to_str().unwrap().to_string()),
             tick_rate: Some(60),
             seed: 101,
+            test_hooks: Some(RoomTestHooks {
+                after_tick_hash: Some(Arc::clone(&observer)),
+                ..Default::default()
+            }),
             ..Default::default()
         })
         .unwrap();
@@ -242,6 +252,20 @@ fn test_p1_1_mandatory_capture_ended_and_destroy_and_reservation_guards() {
             map_name: "manual_map".into(),
             tick_rate: Some(60),
             seed: 202,
+            test_hooks: Some(RoomTestHooks {
+                after_tick_hash: Some(observer),
+                before_tick: Some(Arc::new(move |_, tick| {
+                    if tick == 1 {
+                        manual_pause_tx.send(()).unwrap();
+                        manual_resume_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                })),
+                ..Default::default()
+            }),
             ..Default::default()
         })
         .unwrap();
@@ -282,23 +306,64 @@ fn test_p1_1_mandatory_capture_ended_and_destroy_and_reservation_guards() {
         String::from_utf8_lossy(&verify_out.stderr)
     );
 
-    // Wait briefly so Room 2 completes at least 1 tick, then destroy-room.
-    thread::sleep(Duration::from_millis(80));
-    let r2_out = mgr.destroy_room(r2.room_id).unwrap();
+    // Hold room 2 after completing tick 0 until destruction has withdrawn the route.
+    r2_wait_recv(&manual_pause_rx, "P1.1 manual room paused after tick 0");
+    let destroy = {
+        let mgr = Arc::clone(&mgr);
+        let room_id = r2.room_id;
+        thread::spawn(move || mgr.destroy_room(room_id))
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while mgr.is_routed(r2.room_id) {
+        assert!(
+            Instant::now() < deadline,
+            "P1.1 manual room route not withdrawn"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    manual_resume_tx.send(()).unwrap();
+    let r2_out = destroy.join().unwrap().unwrap();
     assert!(!r2_out.has_error);
     assert_eq!(r2_out.reason, TerminationReason::OperatorDestroy);
     assert_eq!(r2_out.capture.replay.final_write, FinalWriteStatus::Succeeded);
-    if let Some(ft) = r2_out.final_tick {
-        assert_eq!(r2_out.capture.last_persisted_checkpoint_tick, Some(ft));
-        let verify_r2 = run_verify_cli(&[
+    assert_eq!(r2_out.final_tick, Some(0));
+    assert_eq!(r2_out.capture.last_persisted_checkpoint_tick, Some(0));
+    assert_eq!(
+        (r2_out.room_id, r2_out.match_seq),
+        (r2.room_id, r2.match_seq)
+    );
+    assert_eq!(
+        (r1_out.room_id, r1_out.match_seq),
+        (r1.room_id, r1.match_seq)
+    );
+
+    let r2_path = r2.replay_path.as_deref().unwrap();
+    let p2 = ReplayPlayer::load_from_file(r2_path).unwrap();
+    assert_eq!(p2.header().instance_id, r2.room_id);
+    assert_eq!(p2.header().random_seed, 202);
+    assert_eq!(p2.header().map_name, "manual_map");
+    assert_eq!(p1.header().map_name, "auto_end_map");
+    assert!(
+        run_verify_cli(&[
             "--replay",
-            r2.replay_path.as_deref().unwrap(),
+            r2_path,
             "--embedded-only",
             "--verify",
             "--expect-final-tick",
-            &ft.to_string(),
-        ]);
-        assert!(verify_r2.status.success());
+            "0"
+        ])
+        .status
+        .success()
+    );
+    let all_live: Vec<_> = live_rx.try_iter().collect();
+    for (room, terminal, seed, player) in [(r1.room_id, 2, 101, &p1), (r2.room_id, 0, 202, &p2)] {
+        let live = all_live
+            .iter()
+            .filter_map(|&(id, tick, hash)| (id == room).then_some((tick, hash)))
+            .collect();
+        let (played, _, checkpoints) = replay_ticks("P1.1", player, room, 60, seed, terminal);
+        assert_tick_parity("P1.1", terminal, &[("live", &live), ("replay", &played)]);
+        assert_eq!(checkpoints, vec![terminal]);
     }
 
     // Reject duplicate explicit path without truncating existing file.
@@ -326,6 +391,17 @@ fn test_p1_1_mandatory_capture_ended_and_destroy_and_reservation_guards() {
     assert!(matches!(partial_err, RoomError::InitFailed(_)));
     assert!(!partial_replay.exists(), "newly reserved replay must roll back");
     assert_eq!(std::fs::read(&partial_tel).unwrap(), b"keep-telemetry");
+
+    let blocked = dir.path().join("capture_parent");
+    std::fs::write(&blocked, b"keep").unwrap();
+    let unwritable = mgr.create_room(RoomCreateSpec {
+        record_path: Some(blocked.join("unreachable.loci")),
+        ..Default::default()
+    });
+    assert!(matches!(unwritable, Err(RoomError::InitFailed(_))));
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"keep");
+    assert!(mgr.list_rooms().is_empty());
+    assert_eq!(mgr.finished_history().len(), 2);
 
     // Rejected interactive creations must not latch the global error flag.
     assert!(!mgr.has_capture_or_fatal_error());
@@ -7889,6 +7965,57 @@ fn test_r4_02_invite_generation_and_delivery_by_policy() {
         mgr.request_shutdown();
         assert!(!execute(generated, true).contains("[Auth]"));
         assert_eq!(command_count(), total + 1);
+        mgr.finish_shutdown();
+    }
+
+    for multi_room in [false, true] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mgr = RoomManager::start_with_hooks(
+            Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            RoomManagerConfig {
+                multi_room,
+                max_rooms: 2,
+                ..Default::default()
+            },
+            Arc::new(log_room_outcome),
+            Some(RoomTestHooks {
+                invite_generation_count: Some(Arc::clone(&count)),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let initial = mgr
+            .create_room(RoomCreateSpec {
+                explicit_room_id: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(initial.generated_invite_token.is_none());
+        let generated = RoomCreateSpec {
+            explicit_room_id: Some(1),
+            generate_access_token: true,
+            ..Default::default()
+        };
+        let refused = mgr.create_room(generated.clone());
+        if multi_room {
+            assert!(matches!(
+                refused,
+                Err(RoomError::RoomIdInUse { room_id: 1 })
+            ));
+        } else {
+            assert!(matches!(refused, Err(RoomError::SingleRoomModeLimit)));
+        }
+        mgr.inject_reaper_panic_for_test();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !mgr.is_reaper_failed() {
+            assert!(Instant::now() < deadline, "reaper failure was not observed");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            mgr.create_room(generated),
+            Err(RoomError::ReaperUnavailable)
+        ));
+        assert_eq!(count.load(Ordering::Acquire), 0);
         mgr.finish_shutdown();
     }
 }
