@@ -1062,13 +1062,18 @@ mod tests {
                 || false,
                 1,
             );
-            // Wait until reader processes the stop alias while executor is still not ready.
+            // The reader publishes the console flag before closing the queue and
+            // requesting manager shutdown. Wait for the last of those three steps.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !local_flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            while !local_mgr.is_shutdown_requested() && std::time::Instant::now() < deadline {
                 thread::sleep(std::time::Duration::from_millis(5));
             }
             assert!(local_flag.load(Ordering::Acquire), "alias '{alias}' must trigger shutdown");
-            assert!(local_mgr.is_shutdown_requested());
+            assert!(
+                local_mgr.is_shutdown_requested(),
+                "alias '{alias}' must request manager shutdown before executor readiness"
+            );
+            assert!(pipeline.queue().is_closed(), "alias '{alias}' must close the queue");
             pipeline.finish_executor();
             local_mgr.finish_shutdown();
             let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
