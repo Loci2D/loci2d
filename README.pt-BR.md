@@ -315,7 +315,7 @@ OPÇÕES:
   --verbose, -v                Atalho para --log-level debug
   --quiet, -q                  Atalho para --log-level warn
   --access-token <CODIGO>      Exige um token de acesso pré-provisionado (evite segredos em argumentos, histórico do shell ou gravação de sessão)
-  --generate-access-token      Gera e exibe um convite aleatório uma vez em TTY interativo privado (recusado com stdout redirecionado; scripts precisam adaptação ou --access-token fora do --playtest)
+  --generate-access-token      Gera um convite após a admissão e o exibe uma vez após a publicação da sala em TTY interativo privado
   --log-file <CAMINHO>         Grava logs estruturados e auditorias RoomOutcome (sempre persistidas independente do nível; erro de escrita/flush retorna saída 1; pode coexistir com TTY privado)
   --help, -h                   Exibe esta mensagem de ajuda
 ```
