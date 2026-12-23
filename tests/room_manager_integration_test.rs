@@ -1003,6 +1003,119 @@ fn test_p1_4_bounded_queue_overflow_isolated_from_sibling_and_rate_limiter_split
     assert_eq!(rl.tracked_len(), 2);
 }
 
+fn assert_r5_post_ack_cancelled(
+    manager: &Arc<RoomManager>,
+    root: &Path,
+    room_id: u64,
+    generation: u64,
+) {
+    let previous = manager.finished_history();
+    let original_files = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<std::collections::BTreeSet<_>>();
+    let replay = root.join(format!("cancel-{room_id}.loci"));
+    let csv = root.join(format!("cancel-{room_id}.csv"));
+    let joins = Arc::new(AtomicUsize::new(0));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let invites = Arc::new(AtomicUsize::new(0));
+    thread::scope(|scope| {
+        let (hook_hit, hook_seen) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        let (created, result) = mpsc::channel();
+        let creator = {
+            let (replay, csv) = (replay.clone(), csv.clone());
+            let (joins, ticks, invites) =
+                (Arc::clone(&joins), Arc::clone(&ticks), Arc::clone(&invites));
+            scope.spawn(move || {
+                let result = manager.create_room(RoomCreateSpec {
+                    explicit_room_id: Some(room_id),
+                    set_default: true,
+                    generate_access_token: true,
+                    record_path: Some(replay),
+                    csv_path: Some(csv),
+                    test_hooks: Some(RoomTestHooks {
+                        after_init_ack: Some(Arc::new(move |id, seq| {
+                            hook_hit
+                                .send((id, seq))
+                                .expect("announce InitAck generation");
+                            resume
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("release after confirmed request_shutdown");
+                        })),
+                        after_tick_hash: Some(Arc::new(move |_, _, _| {
+                            ticks.fetch_add(1, Ordering::Relaxed);
+                        })),
+                        join_counter: Some(joins),
+                        invite_generation_count: Some(invites),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                created.send(result).expect("return creator outcome");
+            })
+        };
+        let key = (room_id, generation);
+        assert_eq!(r2_wait_recv(&hook_seen, "R5-02 post-InitAck gate"), key);
+        let room = manager.room_summary(room_id).expect("reserved generation");
+        assert_eq!(room.match_seq, generation);
+        assert_eq!(
+            room.metrics.lifecycle_state,
+            loci2d::room::metrics::RoomLifecycleState::Starting
+        );
+        assert!(!manager.is_routed(room_id));
+        assert_ne!(manager.default_room_id(), Some(room_id));
+        assert_eq!(ticks.load(Ordering::Acquire), 0);
+        assert_eq!(joins.load(Ordering::Acquire), 0);
+        assert_eq!(invites.load(Ordering::Acquire), 1);
+        assert!(replay.is_file() && csv.is_file());
+
+        let (requested, confirmation) = mpsc::channel();
+        let (completed, stopped) = mpsc::channel();
+        let stopper = scope.spawn(move || {
+            manager.request_shutdown();
+            let confirmation = requested.send(key);
+            manager.finish_shutdown();
+            confirmation.expect("confirm completed shutdown request");
+            completed.send(key).expect("confirm shutdown collection");
+        });
+        assert_eq!(
+            r2_wait_recv(&confirmation, "R5-02 request_shutdown returned"),
+            key
+        );
+        assert!(!manager.is_routed(room_id));
+        assert_eq!(manager.default_room_id(), None);
+        release
+            .send(())
+            .expect("allow creator to attempt publication");
+        assert!(matches!(
+            r2_wait_recv(&result, "R5-02 creator cancelled"),
+            Err(RoomError::Cancelled)
+        ));
+        assert_eq!(r2_wait_recv(&stopped, "R5-02 shutdown collected"), key);
+        creator.join().unwrap();
+        stopper.join().unwrap();
+    });
+    assert_eq!(joins.load(Ordering::Acquire), 1);
+    assert_eq!(ticks.load(Ordering::Acquire), 0);
+    assert_eq!(manager.finished_history(), previous);
+    assert!(!manager.is_routed(room_id));
+    assert!(manager.list_rooms().is_empty());
+    assert_eq!(manager.default_room_id(), None);
+    assert!(!manager.should_exit_nonzero());
+    let remaining = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        remaining, original_files,
+        "selective rollback of the cancelled generation"
+    );
+}
+
 // ============================================================================
 // P1.5a, P1.5c & P1.5d — First-tick gate cancel, fail_spawn, slow flush isolation
 //                        and concurrent destroy-room waiters
@@ -1084,39 +1197,7 @@ fn test_p1_5_first_tick_gate_cancel_and_slow_flush_does_not_block_sibling_reap()
     assert_eq!(joins_a.load(Ordering::Relaxed), 1);
     assert!(mgr.room_summary(10).is_none());
 
-    // First-tick gate cancellation during global shutdown rolls back cleanly.
-    let gate_entered = Arc::new(Barrier::new(2));
-    let gate_release = Arc::new(Barrier::new(2));
-    let ge_clone = Arc::clone(&gate_entered);
-    let gr_clone = Arc::clone(&gate_release);
-    let joins_c = Arc::new(AtomicUsize::new(0));
-    let joins_c_worker = Arc::clone(&joins_c);
-    let mgr_create = Arc::clone(&mgr);
-    let creator = thread::spawn(move || {
-        mgr_create.create_room(RoomCreateSpec {
-            explicit_room_id: Some(30),
-            no_record: true,
-            test_hooks: Some(RoomTestHooks {
-                after_init_ack: Some(Arc::new(move |_, _| {
-                    ge_clone.wait();
-                    gr_clone.wait();
-                })),
-                join_counter: Some(joins_c_worker),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-    });
-    gate_entered.wait();
-    let mgr_stop = Arc::clone(&mgr);
-    let stopper = thread::spawn(move || mgr_stop.shutdown_all());
-    thread::sleep(Duration::from_millis(30));
-    gate_release.wait();
-    let create_res = creator.join().unwrap();
-    assert!(matches!(create_res, Err(RoomError::Cancelled)));
-    stopper.join().unwrap();
-    assert_eq!(joins_c.load(Ordering::Relaxed), 1);
-    assert!(!mgr.has_capture_or_fatal_error());
+    assert_r5_post_ack_cancelled(&mgr, dir.path(), 30, 4);
 }
 
 // ============================================================================
@@ -5064,33 +5145,7 @@ fn test_r05_r02_r09_lifecycle_and_cli_edge_cases() {
         )
         .unwrap(),
     );
-    let (sc_ack_tx, sc_ack_rx) = mpsc::channel();
-    let (sc_rel_tx, sc_rel_rx) = mpsc::channel();
-    let sc_rel_rx = Arc::new(Mutex::new(sc_rel_rx));
-    let mgr_sc_c = Arc::clone(&mgr_sc);
-    let sc_creator = thread::spawn(move || {
-        mgr_sc_c.create_room(RoomCreateSpec {
-            explicit_room_id: Some(1),
-            test_hooks: Some(RoomTestHooks {
-                after_init_ack: Some(Arc::new(move |_, _| {
-                    let _ = sc_ack_tx.send(());
-                    let _ = sc_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
-                })),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-    });
-    sc_ack_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    mgr_sc.request_shutdown();
-    sc_rel_tx.send(()).unwrap();
-    let sc_res = sc_creator.join().unwrap();
-    assert!(
-        matches!(sc_res, Err(RoomError::Cancelled | RoomError::ShuttingDown)),
-        "expected Cancelled or ShuttingDown, got: {sc_res:?}"
-    );
-    mgr_sc.finish_shutdown();
-    assert!(mgr_sc.list_rooms().is_empty());
+    assert_r5_post_ack_cancelled(&mgr_sc, dir.path(), 1, 1);
 }
 
 #[cfg(unix)]
@@ -8080,4 +8135,87 @@ fn test_r5_01_queue_capacity_cli_env_and_api() {
     let (exit, out, _) = child.finish();
     assert_eq!(exit.code(), Some(0));
     assert!(out.contains("room_queue_capacity=1024") || out.contains("queue_cap=1024"));
+}
+
+#[test]
+fn test_r5_02_publication_wins_before_first_tick() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = Arc::new(
+        RoomManager::start(
+            Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            RoomManagerConfig {
+                replays_dir: Some(root.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let joins = Arc::new(AtomicUsize::new(0));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    thread::scope(|scope| {
+        let (hit, observed) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        let room = manager
+            .create_room(RoomCreateSpec {
+                set_default: true,
+                test_hooks: Some(RoomTestHooks {
+                    before_tick: Some(Arc::new(move |id, tick| {
+                        hit.send((id, tick)).unwrap();
+                        resume
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    })),
+                    after_tick_hash: Some(Arc::new({
+                        let ticks = Arc::clone(&ticks);
+                        move |_, _, _| {
+                            ticks.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })),
+                    join_counter: Some(Arc::clone(&joins)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            r2_wait_recv(&observed, "R5-02 publication wins"),
+            (room.room_id, 0)
+        );
+        assert!(manager.is_routed(room.room_id));
+        assert_eq!(manager.default_room_id(), Some(room.room_id));
+        let (requested, confirmation) = mpsc::channel();
+        let (completed, stopped) = mpsc::channel();
+        let manager = &manager;
+        let stopper = scope.spawn(move || {
+            manager.request_shutdown();
+            let notified = requested.send(());
+            manager.finish_shutdown();
+            notified.unwrap();
+            completed.send(()).unwrap();
+        });
+        r2_wait_recv(&confirmation, "R5-02 publish-wins stop requested");
+        assert!(!manager.is_routed(room.room_id));
+        release.send(()).unwrap();
+        r2_wait_recv(&stopped, "R5-02 publish-wins collected");
+        stopper.join().unwrap();
+        let history = manager.finished_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            (history[0].room_id, history[0].match_seq),
+            (room.room_id, room.match_seq)
+        );
+        assert_eq!(history[0].reason, TerminationReason::ServerShutdown);
+        assert_eq!(history[0].ticks_executed, Some(0));
+        assert_eq!(history[0].final_tick, None);
+        assert_eq!(history[0].no_verifiable_ticks, Some(true));
+        let replay =
+            ReplayPlayer::load_from_file(Path::new(room.replay_path.as_ref().unwrap())).unwrap();
+        assert!(replay.checkpoints().is_empty() && replay.frames().is_empty());
+    });
+    assert_eq!(joins.load(Ordering::Acquire), 1);
+    assert_eq!(ticks.load(Ordering::Acquire), 0);
+    assert!(!manager.should_exit_nonzero());
 }
