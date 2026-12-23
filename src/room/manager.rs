@@ -3,7 +3,7 @@ use crate::game_loop::tick::{
     STOP_SERVER_SHUTDOWN, TickObserver,
 };
 use crate::network::edge::{
-    DEFAULT_ROOM_QUEUE_CAPACITY, EdgeMetrics, EdgeMetricsSnapshot, IpRateLimiter,
+    DEFAULT_ROOM_QUEUE_CAPACITY, EdgeMetrics, EdgeMetricsSnapshot, IpRateLimiter, MAX_ROOM_QUEUE_CAPACITY,
     PROVISIONAL_MAX_TRACKED_IPS, PROVISIONAL_RATE_LIMIT_BURST, PROVISIONAL_RATE_LIMIT_PPS,
     RoomRoute, RoutingTable, run_demux_server,
 };
@@ -92,8 +92,8 @@ impl RoomManagerConfig {
         if self.default_max_players == 0 {
             return Err("max_players must be at least 1".to_string());
         }
-        if self.room_queue_capacity == 0 {
-            return Err("room_queue_capacity must be at least 1".to_string());
+        if !(1..=MAX_ROOM_QUEUE_CAPACITY).contains(&self.room_queue_capacity) {
+            return Err(format!("room_queue_capacity must be in 1..={MAX_ROOM_QUEUE_CAPACITY}"));
         }
         if self.max_packets_per_tick == 0 {
             return Err("max_packets_per_tick must be at least 1".to_string());
@@ -137,6 +137,20 @@ pub enum ReaperStage {
 
 type ReaperStageHook = Arc<dyn Fn(u64, u64, ReaperStage) + Send + Sync>;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpawnPreparation {
+    Reserved,
+    PreparingInvite,
+    PreparingChannels,
+    BeforeSend,
+    Submitted,
+}
+
+#[cfg(test)]
+pub(crate) type SpawnPreparationHook =
+    Arc<dyn Fn(u64, u64, SpawnPreparation) -> Result<(), RoomError> + Send + Sync>;
+
 /// Optional deterministic hooks for integration tests (zero overhead in production).
 #[doc(hidden)]
 #[derive(Default, Clone)]
@@ -160,6 +174,8 @@ pub struct RoomTestHooks {
     pub reaper_stage: Option<ReaperStageHook>,
     pub lose_spawn_ack: bool,
     pub invite_generation_count: Option<Arc<AtomicUsize>>,
+    #[cfg(test)]
+    pub(crate) spawn_preparation: Option<SpawnPreparationHook>,
 }
 
 /// Request specification for creating one room generation.
@@ -404,6 +420,56 @@ struct SharedManager {
     state: Mutex<ManagerState>,
     state_cv: Condvar,
     reaper_tx: Sender<ReaperMsg>,
+}
+
+enum PendingSpawnState {
+    Reserved,
+    Submitted,
+    Accounted,
+    Published,
+}
+
+/// Counts one in-flight spawn until its authorization decision. Until publication,
+/// an abandoned creator must also cancel any start gate still held by the manager.
+struct PendingSpawn<'a> {
+    shared: &'a SharedManager,
+    key: Generation,
+    state: PendingSpawnState,
+}
+
+impl PendingSpawn<'_> {
+    fn settle_count(&mut self, state: &mut ManagerState) {
+        state.in_flight_spawns -= 1;
+        self.state = PendingSpawnState::Accounted;
+        self.shared.state_cv.notify_all();
+    }
+}
+
+impl Drop for PendingSpawn<'_> {
+    fn drop(&mut self) {
+        if matches!(self.state, PendingSpawnState::Published) {
+            return;
+        }
+        let (room_id, match_seq) = self.key;
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.active_rooms.get_mut(&room_id)
+            && entry.match_seq == match_seq
+            && !entry.published
+        {
+            if matches!(self.state, PendingSpawnState::Reserved) {
+                state.active_rooms.remove(&room_id);
+            } else {
+                // An unpublished generation has no route. Only its reaper can
+                // remove the entry after the request has been submitted.
+                entry.stop(STOP_SERVER_SHUTDOWN);
+            }
+        }
+        if matches!(self.state, PendingSpawnState::Reserved | PendingSpawnState::Submitted) {
+            self.settle_count(&mut state);
+        } else {
+            self.shared.state_cv.notify_all();
+        }
+    }
 }
 
 impl SharedManager {
@@ -1052,6 +1118,8 @@ impl RoomManager {
             spec.map_name.trim().to_string()
         };
 
+        // Declare the guard before taking state so it always drops after the lock.
+        let mut pending;
         // Reserve slot, non-zero room_id, and monotonic match_seq in Starting state.
         let (room_id, match_seq, metrics, net_diag, running, stop_reason, start_gate_tx, start_gate_rx, rollback_wait_rx) = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1095,7 +1163,6 @@ impl RoomManager {
             let (start_gate_tx, start_gate_rx) = mpsc::channel();
             let (rollback_wait_tx, rollback_wait_rx) = mpsc::channel();
 
-            st.in_flight_spawns += 1;
             st.active_rooms.insert(
                 room_id,
                 RoomEntry {
@@ -1121,6 +1188,12 @@ impl RoomManager {
                     waiters: vec![rollback_wait_tx],
                 },
             );
+            pending = PendingSpawn {
+                shared: &self.shared,
+                key: (room_id, match_seq),
+                state: PendingSpawnState::Reserved,
+            };
+            st.in_flight_spawns += 1;
             (
                 room_id,
                 match_seq,
@@ -1134,6 +1207,16 @@ impl RoomManager {
             )
         };
 
+        #[cfg(test)]
+        let observe_preparation = |stage| {
+            test_hooks.spawn_preparation.as_ref().map_or(Ok(()), |hook| {
+                hook(room_id, match_seq, stage)
+            })
+        };
+        #[cfg(test)]
+        observe_preparation(SpawnPreparation::Reserved)?;
+        #[cfg(test)]
+        observe_preparation(SpawnPreparation::PreparingInvite)?;
         let generated_invite_token = generate_invite.then(|| {
             if let Some(counter) = &test_hooks.invite_generation_count {
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -1142,6 +1225,8 @@ impl RoomManager {
         });
         let access_token = explicit_token.or_else(|| generated_invite_token.clone());
 
+        #[cfg(test)]
+        observe_preparation(SpawnPreparation::PreparingChannels)?;
         let (intent_tx, intent_rx) = mpsc::sync_channel(cfg.room_queue_capacity);
         let (init_release_tx, init_release_rx) = mpsc::channel::<()>();
         let (init_ack_tx, init_ack_rx) = mpsc::channel::<(InitAck, Option<String>, Option<String>, Option<String>)>();
@@ -1492,21 +1577,20 @@ impl RoomManager {
         });
 
         let (ack, ack_rx) = mpsc::channel();
-        let submitted = self
-            .shared
-            .reaper_tx
-            .send(ReaperMsg::Spawn(Box::new(SpawnRequest {
-                key: (room_id, match_seq),
-                task,
-                hooks: test_hooks.clone(),
-                ack,
-            })))
-            .is_ok();
-        let spawn_result = if submitted {
-            ack_rx.recv().unwrap_or(Err(RoomError::ReaperUnavailable))
-        } else {
-            Err(RoomError::ReaperUnavailable)
-        };
+        #[cfg(test)]
+        observe_preparation(SpawnPreparation::BeforeSend)?;
+        if self.shared.reaper_tx.send(ReaperMsg::Spawn(Box::new(SpawnRequest {
+            key: pending.key,
+            task,
+            hooks: test_hooks.clone(),
+            ack,
+        }))).is_err() {
+            return Err(RoomError::ReaperUnavailable);
+        }
+        pending.state = PendingSpawnState::Submitted;
+        #[cfg(test)]
+        observe_preparation(SpawnPreparation::Submitted)?;
+        let spawn_result = ack_rx.recv().unwrap_or(Err(RoomError::ReaperUnavailable));
         let wait_for_rollback = || {
             if rollback_wait_rx.recv().is_ok() {
                 self.shared.wait_for_retirement(room_id, match_seq);
@@ -1514,13 +1598,7 @@ impl RoomManager {
         };
         let authorized = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.in_flight_spawns -= 1;
-            if !submitted {
-                // A failed request never transferred ownership or spawned a worker.
-                st.active_rooms.remove(&room_id);
-            }
-            self.shared.state_cv.notify_all();
-            spawn_result.and_then(|()| {
+            let result = spawn_result.and_then(|()| {
                 if self.shared.reaper_failed.load(Ordering::Acquire) {
                     return Err(RoomError::ReaperUnavailable);
                 }
@@ -1532,15 +1610,16 @@ impl RoomManager {
                         "room worker exited before initialization release".to_string(),
                     )
                 })
-            })
+            });
+            if result.is_ok() {
+                pending.settle_count(&mut st);
+            }
+            result
         };
         if let Err(error) = authorized {
-            self.shared
-                .transition_stopping(room_id, match_seq, STOP_SERVER_SHUTDOWN);
             drop(init_release_tx);
-            if submitted {
-                wait_for_rollback();
-            }
+            drop(pending);
+            wait_for_rollback();
             return Err(error);
         }
 
@@ -1585,6 +1664,7 @@ impl RoomManager {
                 && entry.state == RoomLifecycleState::Starting
             {
                 entry.published = true;
+                pending.state = PendingSpawnState::Published;
                 entry.capture_configured = true;
                 entry.recording_enabled = replay_path.is_some();
                 entry.replay_path = replay_path.clone();
@@ -2504,6 +2584,202 @@ mod tests {
             assert_eq!(audit_calls.load(Ordering::Acquire), 1);
             assert_retired(&mgr);
             mgr.finish_shutdown();
+        }
+    }
+
+    #[test]
+    fn test_r5_01_reservation_unwinds_before_submission() {
+        for (stage, unwind) in [
+            (SpawnPreparation::Reserved, true),
+            (SpawnPreparation::PreparingInvite, true),
+            (SpawnPreparation::PreparingChannels, false),
+            (SpawnPreparation::PreparingChannels, true),
+            (SpawnPreparation::BeforeSend, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mgr = RoomManager::start(
+                Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                RoomManagerConfig { multi_room: true, replays_dir: Some(dir.path().into()), ..Default::default() },
+            ).unwrap();
+            let sibling = mgr.create_room(RoomCreateSpec {
+                explicit_room_id: Some(2), set_default: true, ..Default::default()
+            }).unwrap();
+            let joins = Arc::new(AtomicUsize::new(0));
+            let invites = Arc::new(AtomicUsize::new(0));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mgr.create_room(RoomCreateSpec {
+                    explicit_room_id: Some(1), generate_access_token: true, set_default: true,
+                    test_hooks: Some(RoomTestHooks {
+                        join_counter: Some(Arc::clone(&joins)),
+                        invite_generation_count: Some(Arc::clone(&invites)),
+                        reaper_stage: Some(Arc::new(|_, _, _| panic!("local reservation reached reaper"))),
+                        spawn_preparation: Some(Arc::new(move |id, seq, observed| {
+                            assert_eq!((id, seq), (1, 2));
+                            if observed == stage {
+                                assert!(!unwind, "injected preparation unwind at {observed:?}");
+                                return Err(RoomError::Cancelled);
+                            }
+                            Ok(())
+                        })),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            }));
+            if unwind {
+                assert!(result.is_err(), "{stage:?}");
+            } else {
+                assert!(matches!(result, Ok(Err(RoomError::Cancelled))));
+            }
+            assert!(mgr.room_summary(1).is_none() && !mgr.is_routed(1));
+            assert_eq!(mgr.shared.state.lock().unwrap().in_flight_spawns, 0);
+            assert_eq!(mgr.default_room_id(), Some(2));
+            assert_eq!(joins.load(Ordering::Acquire), 0);
+            assert_eq!(invites.load(Ordering::Acquire), usize::from(matches!(stage, SpawnPreparation::PreparingChannels | SpawnPreparation::BeforeSend)));
+            assert!(mgr.finished_history().is_empty());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+            assert!(std::path::Path::new(sibling.replay_path.as_ref().unwrap()).is_file());
+            let recycled = mgr.create_room(RoomCreateSpec {
+                explicit_room_id: Some(1), set_default: true, ..Default::default()
+            }).unwrap();
+            assert_eq!(recycled.match_seq, 3);
+            mgr.inject_stale_reaper_notice_for_test(1, 2);
+            let retired_sibling = mgr.destroy_room(2).unwrap();
+            assert_eq!(retired_sibling.match_seq, sibling.match_seq);
+            assert!(mgr.is_routed(1));
+            assert_eq!(mgr.default_room_id(), Some(1));
+            mgr.finish_shutdown();
+            assert_retired(&mgr);
+            assert!(!mgr.should_exit_nonzero());
+        }
+    }
+
+    #[test]
+    fn test_r5_01_send_refused_rolls_back_locally() {
+        let mgr = RoomManager::start(Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()), RoomManagerConfig::default()).unwrap();
+        // Close the actual receiver while admission is still open.
+        mgr.shared.reaper_tx.send(ReaperMsg::Shutdown).ok().unwrap();
+        mgr.reaper_handle.lock().unwrap().take().unwrap().join().unwrap();
+        let reached = Arc::new(AtomicBool::new(false));
+        let result = mgr.create_room(RoomCreateSpec {
+            set_default: true,
+            test_hooks: Some(RoomTestHooks {
+                spawn_preparation: Some(Arc::new({
+                    let reached = Arc::clone(&reached);
+                    move |_, _, stage| {
+                        assert_ne!(stage, SpawnPreparation::Submitted);
+                        if stage == SpawnPreparation::BeforeSend {
+                            reached.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    }
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(reached.load(Ordering::Acquire));
+        assert!(matches!(result, Err(RoomError::ReaperUnavailable)));
+        assert_retired(&mgr);
+        assert!(mgr.finished_history().is_empty());
+        mgr.finish_shutdown();
+    }
+
+    #[test]
+    fn test_r5_01_shutdown_and_unwind_across_handoff() {
+        for (stage, unwind, expected_joins) in [
+            (SpawnPreparation::PreparingChannels, false, 0),
+            (SpawnPreparation::Submitted, false, 0),
+            (SpawnPreparation::Submitted, true, 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mgr = Arc::new(RoomManager::start(
+                Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                RoomManagerConfig { replays_dir: Some(dir.path().into()), ..Default::default() }
+            ).unwrap());
+            let joins = Arc::new(AtomicUsize::new(0));
+            let (stage_tx, stage_rx) = mpsc::channel();
+            let (stage_go, stage_wait) = mpsc::channel();
+            let stage_wait = Mutex::new(stage_wait);
+            let (reaper_tx, reaper_rx) = mpsc::channel();
+            let (reaper_go, reaper_wait) = mpsc::channel();
+            let reaper_wait = Mutex::new(reaper_wait);
+            let (created_tx, created_rx) = mpsc::channel();
+            let creator = {
+                let mgr = Arc::clone(&mgr);
+                let joins = Arc::clone(&joins);
+                thread::spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mgr.create_room(RoomCreateSpec {
+                        set_default: true, generate_access_token: true,
+                        test_hooks: Some(RoomTestHooks {
+                            join_counter: Some(joins),
+                            before_init_ack: Some(Arc::new(|_, _| panic!("abandoned spawn initialized"))),
+                            reaper_stage: Some(Arc::new(move |id, generation, current| {
+                                let boundary = if unwind { ReaperStage::Spawned } else { ReaperStage::BeforeSpawn };
+                                if current == boundary && stage == SpawnPreparation::Submitted {
+                                    reaper_tx.send((id, generation, current)).unwrap();
+                                    reaper_wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                                }
+                            })),
+                            spawn_preparation: Some(Arc::new(move |id, generation, current| {
+                                if current == stage {
+                                    stage_tx.send((id, generation, current)).unwrap();
+                                    stage_wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                                    assert!(!unwind, "caller unwind after handoff");
+                                }
+                                Ok(())
+                            })),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })));
+                    created_tx.send(result.is_err() || matches!(result, Ok(Err(RoomError::Cancelled)))).unwrap();
+                })
+            };
+            assert_eq!(stage_rx.recv_timeout(Duration::from_secs(5)).unwrap(), (1, 1, stage));
+            if stage == SpawnPreparation::Submitted {
+                let (room, generation, _) = reaper_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!((room, generation), (1, 1));
+            }
+            assert_eq!(mgr.shared.state.lock().unwrap().in_flight_spawns, 1);
+            assert!(!mgr.is_routed(1));
+            let (done_tx, done_rx) = mpsc::channel();
+            let finisher = if unwind {
+                // Keep the reaper paused after actual spawn until the guard has unwound.
+                stage_go.send(()).unwrap();
+                assert!(created_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                assert_eq!(mgr.shared.state.lock().unwrap().in_flight_spawns, 0);
+                assert!(mgr.room_summary(1).is_some(), "the reaper still owns this entry");
+                reaper_go.send(()).unwrap();
+                None
+            } else {
+                mgr.request_shutdown();
+                assert!(mgr.is_start_cancelled_for_test(1, 1));
+                let finisher = {
+                    let mgr = Arc::clone(&mgr);
+                    thread::spawn(move || { mgr.finish_shutdown(); done_tx.send(()).unwrap(); })
+                };
+                assert_eq!(mgr.shared.state.lock().unwrap().in_flight_spawns, 1);
+                stage_go.send(()).unwrap();
+                if stage == SpawnPreparation::Submitted {
+                    reaper_go.send(()).unwrap();
+                }
+                assert!(created_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                Some(finisher)
+            };
+            creator.join().unwrap();
+            if let Some(finisher) = finisher {
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                finisher.join().unwrap();
+            } else {
+                await_reaper_test("abandoned worker collected without shutdown", || mgr.list_rooms().is_empty());
+                mgr.finish_shutdown();
+            }
+            assert_retired(&mgr);
+            assert_eq!(joins.load(Ordering::Acquire), expected_joins);
+            assert!(mgr.finished_history().is_empty());
+            assert!(!mgr.should_exit_nonzero());
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
         }
     }
 }

@@ -30,7 +30,7 @@ fn print_help() {
     println!("  --playtest                   Hardened online playtest profile (implies --multi-room --no-default-room, mandatory capture & token, private TTY invites)");
     println!("  --max-rooms <N>              Administrative maximum concurrent rooms (default: 16)");
     println!("  --max-players <N>            Maximum players per room (default: 16)");
-    println!("  --room-queue-capacity <N>    Bounded per-room UDP ingress queue capacity (default: 1024)");
+    println!("  --room-queue-capacity <N>    Per-room UDP ingress queue, 1..=65536 (ROOM_QUEUE_CAPACITY, default: 1024)");
     println!("  --max-packets-per-tick <N>   Per-tick FIFO ingress drain budget (default: 256)");
     println!("  --replays-dir <DIR>          Directory for automatic per-room captures (multi-room default: ./replays)");
     println!("  --no-record                  Disable automatic capture in --multi-room mode (forbidden in --playtest)");

@@ -1,6 +1,6 @@
 use crate::game_loop::tick::DEFAULT_MAX_PACKETS_PER_TICK;
 use crate::network::edge::{
-    DEFAULT_ROOM_QUEUE_CAPACITY, PROVISIONAL_MAX_TRACKED_IPS, PROVISIONAL_RATE_LIMIT_BURST,
+    DEFAULT_ROOM_QUEUE_CAPACITY, MAX_ROOM_QUEUE_CAPACITY, PROVISIONAL_MAX_TRACKED_IPS, PROVISIONAL_RATE_LIMIT_BURST,
     PROVISIONAL_RATE_LIMIT_PPS,
 };
 
@@ -116,7 +116,7 @@ impl ServerConfig {
                 .unwrap_or(d.max_players_per_room),
             room_queue_capacity: std::env::var("ROOM_QUEUE_CAPACITY")
                 .ok()
-                .and_then(|v| v.parse().ok())
+                .map(|v| v.parse().unwrap_or(0))
                 .unwrap_or(d.room_queue_capacity),
             max_packets_per_tick: std::env::var("MAX_PACKETS_PER_TICK")
                 .ok()
@@ -153,8 +153,8 @@ impl ServerConfig {
         if self.max_players_per_room == 0 {
             return Err("MAX_PLAYERS_PER_ROOM / --max-players must be at least 1".to_string());
         }
-        if self.room_queue_capacity == 0 {
-            return Err("ROOM_QUEUE_CAPACITY / --room-queue-capacity must be at least 1".to_string());
+        if !(1..=MAX_ROOM_QUEUE_CAPACITY).contains(&self.room_queue_capacity) {
+            return Err(format!("ROOM_QUEUE_CAPACITY / --room-queue-capacity must be in 1..={MAX_ROOM_QUEUE_CAPACITY}"));
         }
         if self.max_packets_per_tick == 0 {
             return Err("MAX_PACKETS_PER_TICK / --max-packets-per-tick must be at least 1".to_string());

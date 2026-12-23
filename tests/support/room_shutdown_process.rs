@@ -3,6 +3,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ type OutputReader = (Receiver<io::Result<Vec<u8>>>, JoinHandle<()>);
 pub struct ServerProcess {
     child: Child,
     stdout: Option<OutputReader>,
+    stdout_live: Arc<Mutex<Vec<u8>>>,
     stderr: Option<OutputReader>,
 }
 
@@ -25,23 +27,41 @@ impl ServerProcess {
             .stderr(Stdio::piped())
             .spawn()
             .expect("start server subprocess");
-        let stdout = Some(Self::drain(child.stdout.take().unwrap()));
-        let stderr = Some(Self::drain(child.stderr.take().unwrap()));
+        let stdout_live = Arc::new(Mutex::new(Vec::new()));
+        let stdout = Some(Self::drain(child.stdout.take().unwrap(), Arc::clone(&stdout_live)));
+        let stderr = Some(Self::drain(child.stderr.take().unwrap(), Arc::default()));
         Self {
             child,
             stdout,
+            stdout_live,
             stderr,
         }
     }
 
-    fn drain(mut pipe: impl Read + Send + 'static) -> OutputReader {
+    fn drain(mut pipe: impl Read + Send + 'static, data: Arc<Mutex<Vec<u8>>>) -> OutputReader {
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            let mut chunk = [0; 4096];
+            let result = loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break Ok(std::mem::take(&mut *data.lock().unwrap())),
+                    Ok(n) => data.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => break Err(e),
+                }
+            };
             let _ = tx.send(result);
         });
         (rx, handle)
+    }
+
+    #[allow(dead_code)] // Also built into the binary's test harness.
+    pub fn await_stdout<T>(&mut self, stage: &str, mut check: impl FnMut(&str) -> Option<T>) -> T {
+        let data = Arc::clone(&self.stdout_live);
+        self.await_condition(stage, || {
+            let data = data.lock().unwrap();
+            check(&String::from_utf8_lossy(&data))
+        })
     }
 
     pub fn stdin(&mut self) -> &mut ChildStdin {

@@ -10,7 +10,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 /// Approved initial bounded per-room ingress queue capacity (ADR-0023 §1).
-pub const DEFAULT_ROOM_QUEUE_CAPACITY: usize = 1024;
+pub const DEFAULT_ROOM_QUEUE_CAPACITY: usize = 1_024;
+pub const MAX_ROOM_QUEUE_CAPACITY: usize = 65_536;
 
 /// Provisional per-IP rate-limit defaults — require empirical 6-client shared-NAT
 /// measurement on target playtest hosts before freezing (ADR-0023 §3, Plan §7B).

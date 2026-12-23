@@ -8019,3 +8019,65 @@ fn test_r4_02_invite_generation_and_delivery_by_policy() {
         mgr.finish_shutdown();
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn test_r5_01_queue_capacity_cli_env_and_api() {
+    use room_shutdown_process::ServerProcess;
+    use loci2d::network::edge::{DEFAULT_ROOM_QUEUE_CAPACITY, MAX_ROOM_QUEUE_CAPACITY};
+
+    assert_eq!(RoomManagerConfig::default().room_queue_capacity, DEFAULT_ROOM_QUEUE_CAPACITY);
+    let dir = tempfile::tempdir().unwrap();
+    for capacity in [0, 1, 1024, 65_536, 65_537, usize::MAX] {
+        let valid = (1..=MAX_ROOM_QUEUE_CAPACITY).contains(&capacity);
+        let manager = RoomManager::start(Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            RoomManagerConfig { room_queue_capacity: capacity, ..Default::default() });
+        assert_eq!(manager.is_ok(), valid, "API capacity {capacity}");
+        if let Ok(manager) = manager {
+            let created = manager.create_room(RoomCreateSpec::default()).unwrap();
+            manager.destroy_room(created.room_id).unwrap();
+            manager.finish_shutdown();
+        }
+
+        for via_env in [false, true] {
+            let isolated = tempfile::tempdir_in(dir.path()).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_loci2d"));
+            command.current_dir(isolated.path()).args(["--multi-room", "--no-default-room"])
+                .env("LOCI_LOG", "info").env_remove("ROOM_QUEUE_CAPACITY");
+            if via_env {
+                command.env("ROOM_QUEUE_CAPACITY", capacity.to_string());
+            } else {
+                command.args(["--room-queue-capacity", &capacity.to_string()]);
+            }
+            let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+            command.env("BIND_ADDR", if valid { "127.0.0.1:0".into() } else { occupied.local_addr().unwrap().to_string() });
+            let mut child = ServerProcess::spawn(&mut command);
+            if valid {
+                child.await_stdout("queue capacity startup", |out| out.contains("Server running").then_some(()));
+                writeln!(child.stdin(), "create-room --default").unwrap();
+                child.stdin().flush().unwrap();
+                child.await_stdout("dynamic room published", |out| out.contains("[Room] Created room_id=1").then_some(()));
+                child.sigint();
+            }
+            let (exit, stdout, stderr) = child.finish();
+            assert_eq!(exit.code(), Some(if valid { 0 } else { 1 }), "capacity {capacity}, env={via_env}");
+            if valid {
+                assert_eq!(stdout.matches("[RoomOutcome]").count(), 1);
+                assert!(stdout.contains(&format!("room_queue_capacity={capacity}")) || stdout.contains(&format!("queue_cap={capacity}")));
+            } else {
+                assert!(stderr.contains("--room-queue-capacity"));
+                assert!(!stdout.contains("[Auth]") && !stdout.contains("Server running"));
+                assert!(std::fs::read_dir(isolated.path()).unwrap().next().is_none());
+            }
+        }
+    }
+
+    let mut child = ServerProcess::spawn(Command::new(env!("CARGO_BIN_EXE_loci2d"))
+        .current_dir(dir.path()).env("BIND_ADDR", "127.0.0.1:0").env("LOCI_LOG", "info")
+        .env_remove("ROOM_QUEUE_CAPACITY"));
+    child.await_stdout("default queue capacity startup", |out| out.contains("Server running").then_some(()));
+    child.sigint();
+    let (exit, out, _) = child.finish();
+    assert_eq!(exit.code(), Some(0));
+    assert!(out.contains("room_queue_capacity=1024") || out.contains("queue_cap=1024"));
+}
