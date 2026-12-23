@@ -390,6 +390,23 @@ impl RoomEntry {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlobalStopObservation {
+    generation: Generation,
+    previous_state: RoomLifecycleState,
+    admission_open: bool,
+    route_count: usize,
+    default_generation: Option<Generation>,
+    emergency: bool,
+}
+
+#[cfg(test)]
+struct GlobalStopTrace {
+    observations: Vec<GlobalStopObservation>,
+    overflowed: bool,
+}
+
 struct ManagerState {
     admission_open: bool,
     single_room_published: bool,
@@ -400,6 +417,8 @@ struct ManagerState {
     in_flight_spawns: usize,
     active_rooms: BTreeMap<u64, RoomEntry>,
     finished_history: VecDeque<RoomOutcome>,
+    #[cfg(test)]
+    global_stop_trace: Option<GlobalStopTrace>,
 }
 
 /// Optional custom sink for persisting `RoomOutcome` audit records in tests (R-08).
@@ -487,7 +506,39 @@ impl SharedManager {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear_all();
-        for entry in st.active_rooms.values_mut() {
+        #[cfg(test)]
+        let ManagerState {
+            admission_open,
+            active_rooms,
+            global_stop_trace,
+            ..
+        } = &mut *st;
+        #[cfg(not(test))]
+        let active_rooms = &mut st.active_rooms;
+        for entry in active_rooms.values_mut() {
+            // Keep this sample attached to the stop call. The route read guard
+            // ends before the call, with the administrative lock still held.
+            #[cfg(test)]
+            if let Some(trace) = global_stop_trace
+                && matches!(
+                    entry.state,
+                    RoomLifecycleState::Starting | RoomLifecycleState::Running
+                )
+            {
+                if trace.observations.len() < trace.observations.capacity() {
+                    let routes = self.routing_table.read().unwrap_or_else(|e| e.into_inner());
+                    trace.observations.push(GlobalStopObservation {
+                        generation: (entry.room_id, entry.match_seq),
+                        previous_state: entry.state,
+                        admission_open: *admission_open,
+                        route_count: routes.route_count(),
+                        default_generation: routes.default_generation(),
+                        emergency: reaper_failed,
+                    });
+                } else {
+                    trace.overflowed = true;
+                }
+            }
             entry.stop(STOP_SERVER_SHUTDOWN);
         }
         if reaper_failed {
@@ -982,6 +1033,8 @@ impl RoomManager {
                 in_flight_spawns: 0,
                 active_rooms: BTreeMap::new(),
                 finished_history: VecDeque::with_capacity(MAX_FINISHED_HISTORY),
+                #[cfg(test)]
+                global_stop_trace: None,
             }),
             state_cv: Condvar::new(),
             reaper_tx,
@@ -2781,5 +2834,381 @@ mod tests {
             assert!(!mgr.should_exit_nonzero());
             assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ShutdownCase {
+        TwoPublished,
+        PendingStart,
+        SwitchedAlias,
+        AlreadyStopping,
+        Repeated,
+        Emergency,
+        Empty,
+    }
+
+    fn held_shutdown_room(
+        manager: &RoomManager,
+        room_id: u64,
+        set_default: bool,
+    ) -> (CreatedRoom, Sender<()>, Arc<AtomicUsize>) {
+        let (entered, at_tick) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        let joins = Arc::new(AtomicUsize::new(0));
+        let room = manager
+            .create_room(RoomCreateSpec {
+                explicit_room_id: Some(room_id),
+                set_default,
+                test_hooks: Some(RoomTestHooks {
+                    join_counter: Some(Arc::clone(&joins)),
+                    before_tick: Some(Arc::new(move |id, tick| {
+                        entered
+                            .send((id, tick))
+                            .expect("announce first tick boundary");
+                        resume
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("release published worker");
+                    })),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            at_tick.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (room_id, 0)
+        );
+        (room, release, joins)
+    }
+
+    fn verify_shutdown_order(case: ShutdownCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RoomManager::start(
+            Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            RoomManagerConfig {
+                multi_room: true,
+                replays_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let trace = GlobalStopTrace {
+            observations: Vec::with_capacity(2),
+            overflowed: false,
+        };
+        manager.shared.state.lock().unwrap().global_stop_trace = Some(trace);
+
+        thread::scope(|scope| {
+            let manager = &manager;
+            let mut held = Vec::new();
+            let mut pending = None;
+            let mut expected = BTreeMap::new();
+            if case != ShutdownCase::Empty {
+                held.push(held_shutdown_room(manager, 10, true));
+                let a = &held[0].0;
+                if case != ShutdownCase::AlreadyStopping {
+                    expected.insert((a.room_id, a.match_seq), RoomLifecycleState::Running);
+                }
+                if case == ShutdownCase::PendingStart {
+                    let (entered, at_ack) = mpsc::channel();
+                    let (release, resume) = mpsc::channel();
+                    let resume = Mutex::new(resume);
+                    let (done, result) = mpsc::channel();
+                    let joins = Arc::new(AtomicUsize::new(0));
+                    let capture = dir.path().join("pending.loci");
+                    let telemetry = dir.path().join("pending.sessions.jsonl");
+                    let creator = {
+                        let joins = Arc::clone(&joins);
+                        let capture = capture.clone();
+                        scope.spawn(move || {
+                            done.send(manager.create_room(RoomCreateSpec {
+                                explicit_room_id: Some(20),
+                                record_path: Some(capture),
+                                set_default: true,
+                                test_hooks: Some(RoomTestHooks {
+                                    join_counter: Some(joins),
+                                    before_init_ack: Some(Arc::new(move |id, seq| {
+                                        entered
+                                            .send((id, seq))
+                                            .expect("announce pending generation");
+                                        resume
+                                            .lock()
+                                            .unwrap()
+                                            .recv_timeout(Duration::from_secs(5))
+                                            .expect("release pending worker after shutdown");
+                                    })),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }))
+                            .expect("return pending creation result");
+                        })
+                    };
+                    let key = at_ack.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(key, (20, 2));
+                    assert!(capture.is_file() && telemetry.is_file());
+                    let summary = manager.room_summary(20).unwrap();
+                    assert_eq!(summary.match_seq, key.1);
+                    assert_eq!(
+                        summary.metrics.lifecycle_state,
+                        RoomLifecycleState::Starting
+                    );
+                    expected.insert(key, RoomLifecycleState::Starting);
+                    pending = Some((release, result, creator, joins, capture, telemetry));
+                } else {
+                    held.push(held_shutdown_room(manager, 20, false));
+                    let b = &held[1].0;
+                    expected.insert((b.room_id, b.match_seq), RoomLifecycleState::Running);
+                }
+            }
+
+            if case == ShutdownCase::SwitchedAlias {
+                manager.set_default_room(20).unwrap();
+            }
+
+            let start_destroy = |id| {
+                let (done, result) = mpsc::channel();
+                let caller = scope.spawn(move || {
+                    done.send(manager.destroy_room(id))
+                        .expect("return destroy outcome");
+                });
+                (id, result, caller)
+            };
+            let mut destroyer = None;
+            if case == ShutdownCase::AlreadyStopping {
+                destroyer = Some(start_destroy(10));
+                await_reaper_test("local destroy withdrew A", || !manager.is_routed(10));
+            }
+            let (routes_before, alias_before) = {
+                let routes = manager.shared.routing_table.read().unwrap();
+                (routes.route_count(), routes.default_generation())
+            };
+            let before = match case {
+                ShutdownCase::Empty => (0, None),
+                ShutdownCase::AlreadyStopping => (1, None),
+                ShutdownCase::PendingStart => (1, Some((10, 1))),
+                ShutdownCase::SwitchedAlias => (2, Some((20, 2))),
+                _ => (2, Some((10, 1))),
+            };
+            assert_eq!((routes_before, alias_before), before);
+
+            if case == ShutdownCase::Emergency {
+                manager.inject_reaper_panic_for_test();
+                await_reaper_test("real emergency shutdown", || manager.is_reaper_failed());
+                destroyer = Some(start_destroy(20));
+                await_reaper_test(
+                    "destroy waiter attached after the emergency request",
+                    || {
+                        let state = manager.shared.state.lock().unwrap();
+                        state
+                            .active_rooms
+                            .get(&20)
+                            .is_some_and(|entry| !entry.waiters.is_empty())
+                    },
+                );
+            } else {
+                manager.request_shutdown();
+                if case == ShutdownCase::Repeated {
+                    manager.request_shutdown();
+                    manager.request_shutdown();
+                }
+            }
+
+            let signals: Vec<_> = {
+                let state = manager.shared.state.lock().unwrap();
+                state
+                    .active_rooms
+                    .values()
+                    .map(|entry| {
+                        (
+                            entry.room_id,
+                            entry.state,
+                            entry.start_gate_tx.is_none(),
+                            entry.running.load(Ordering::Acquire),
+                            entry.stop_reason.load(Ordering::Acquire),
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(signals.len(), held.len() + usize::from(pending.is_some()));
+            for (id, state, gate_released, running, reason) in signals {
+                assert_eq!(state, RoomLifecycleState::Stopping);
+                assert!(
+                    gate_released && !running,
+                    "{case:?}: generation {id} not signaled"
+                );
+                assert_eq!(
+                    reason,
+                    if case == ShutdownCase::AlreadyStopping && id == 10 {
+                        STOP_OPERATOR_DESTROY
+                    } else {
+                        STOP_SERVER_SHUTDOWN
+                    }
+                );
+            }
+
+            let identities: Vec<_> = held
+                .iter()
+                .map(|(room, _, _)| (room.room_id, room.match_seq))
+                .collect();
+            let mut counters = Vec::new();
+            for (room, release, joins) in held {
+                release.send(()).expect("unblock published worker");
+                counters.push((room.room_id, joins));
+            }
+            if let Some((release, result, creator, joins, replay, telemetry)) = pending {
+                release.send(()).expect("unblock unpublished worker");
+                assert!(matches!(
+                    result.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    Err(RoomError::Cancelled)
+                ));
+                creator.join().unwrap();
+                counters.push((20, joins));
+                assert!(
+                    !replay.exists() && !telemetry.exists(),
+                    "cancelled capture rolled back"
+                );
+            }
+            let destroy_outcome = destroyer.map(|(id, result, caller)| {
+                let outcome = result
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                caller.join().unwrap();
+                assert_eq!(outcome.room_id, id);
+                outcome
+            });
+
+            manager.finish_shutdown();
+            let (trace, final_state) = {
+                let mut state = manager.shared.state.lock().unwrap();
+                let trace = state.global_stop_trace.take();
+                let state_after = (
+                    state.admission_open,
+                    state.in_flight_spawns,
+                    state.active_rooms.len(),
+                    state.shutdown_completed,
+                );
+                (trace, state_after)
+            };
+            let trace = trace.unwrap();
+            assert!(!trace.overflowed, "{case:?}: observation capacity exceeded");
+            for sample in &trace.observations {
+                assert!(
+                    !sample.admission_open,
+                    "{case:?}: admission still open before worker signal: {sample:?}"
+                );
+                assert_eq!(
+                    sample.route_count, 0,
+                    "{case:?}: routes still present before worker signal: {sample:?}"
+                );
+                assert_eq!(
+                    sample.default_generation, None,
+                    "{case:?}: default generation still present before worker signal: {sample:?}"
+                );
+                assert_eq!(sample.emergency, case == ShutdownCase::Emergency);
+            }
+            let observed: BTreeMap<_, _> = trace
+                .observations
+                .iter()
+                .map(|sample| (sample.generation, sample.previous_state))
+                .collect();
+            assert_eq!(
+                trace.observations.len(),
+                observed.len(),
+                "{case:?}: duplicate first stop"
+            );
+            assert_eq!(
+                observed, expected,
+                "{case:?}: first-stop observations do not match eligible generations"
+            );
+            assert_eq!(final_state, (false, 0, 0, true));
+            {
+                let routes = manager.shared.routing_table.read().unwrap();
+                let final_routes = (routes.route_count(), routes.default_generation());
+                drop(routes);
+                assert_eq!(final_routes, (0, None));
+            }
+            assert!(manager.reaper_handle.lock().unwrap().is_none());
+            assert!(manager.demux_handle.lock().unwrap().is_none());
+            let history = manager.finished_history();
+            if let Some(outcome) = destroy_outcome {
+                assert!(history.contains(&outcome));
+            }
+            let mut collected: Vec<_> = history.iter().map(|o| (o.room_id, o.match_seq)).collect();
+            collected.sort_unstable();
+            assert_eq!(collected, identities);
+            for outcome in &history {
+                assert_eq!(outcome.ticks_executed, Some(0));
+                assert!(outcome.final_tick.is_none() && !outcome.has_error);
+                let reason = if case == ShutdownCase::AlreadyStopping && outcome.room_id == 10 {
+                    TerminationReason::OperatorDestroy
+                } else {
+                    TerminationReason::ServerShutdown
+                };
+                assert_eq!(outcome.reason, reason);
+            }
+            let joins: Vec<_> = counters
+                .iter()
+                .map(|(id, count)| (*id, count.load(Ordering::Acquire)))
+                .collect();
+            assert!(joins.iter().all(|&(_, count)| count == 1));
+            assert_eq!(manager.is_reaper_failed(), case == ShutdownCase::Emergency);
+            assert_eq!(
+                manager.should_exit_nonzero(),
+                case == ShutdownCase::Emergency
+            );
+            assert!(!manager.has_capture_or_fatal_error() && !manager.has_audit_error());
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                2 * identities.len()
+            );
+            let outcomes: Vec<_> = history
+                .iter()
+                .map(|o| ((o.room_id, o.match_seq), o.reason.label(), o.ticks_executed))
+                .collect();
+            eprintln!(
+                "R6-01 {case:?}: initial={before:?} expected={expected:?} samples={:?} joins={joins:?} outcomes={outcomes:?} final={final_state:?}",
+                trace.observations
+            );
+        });
+    }
+
+    #[test]
+    fn test_r6_01_two_published() {
+        verify_shutdown_order(ShutdownCase::TwoPublished);
+    }
+
+    #[test]
+    fn test_r6_01_pending_start() {
+        verify_shutdown_order(ShutdownCase::PendingStart);
+    }
+
+    #[test]
+    fn test_r6_01_switched_alias() {
+        verify_shutdown_order(ShutdownCase::SwitchedAlias);
+    }
+
+    #[test]
+    fn test_r6_01_already_stopping() {
+        verify_shutdown_order(ShutdownCase::AlreadyStopping);
+    }
+
+    #[test]
+    fn test_r6_01_repeated() {
+        verify_shutdown_order(ShutdownCase::Repeated);
+    }
+
+    #[test]
+    fn test_r6_01_emergency() {
+        verify_shutdown_order(ShutdownCase::Emergency);
+    }
+
+    #[test]
+    fn test_r6_01_empty() {
+        verify_shutdown_order(ShutdownCase::Empty);
     }
 }
