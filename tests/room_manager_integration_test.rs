@@ -834,6 +834,13 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
     let bad_resp = wait_for_response(&client_a, Duration::from_secs(2)).expect("explicit reject");
     assert_eq!(bad_resp.room_id, 0);
     assert_eq!(bad_resp.session_epoch, 0);
+    match bad_resp.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.entity_id, 0);
+            assert!(r.session_token.is_empty());
+        }
+        _ => panic!("expected response"),
+    }
 
     // Join Alice and Bob with valid invite.
     client_a
@@ -843,10 +850,11 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
         )
         .unwrap();
     let resp_a = wait_for_response(&client_a, Duration::from_secs(2)).unwrap();
-    let (tok_a, epoch_a) = match resp_a.payload.unwrap() {
-        server_packet::Payload::Response(r) => (r.session_token, r.session_epoch),
+    let (tok_a, epoch_a, eid_a) = match resp_a.payload.unwrap() {
+        server_packet::Payload::Response(r) => (r.session_token, r.session_epoch, r.entity_id),
         _ => panic!("expected response"),
     };
+    assert!(eid_a > 0);
 
     client_b
         .send_to(
@@ -855,10 +863,12 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
         )
         .unwrap();
     let resp_b = wait_for_response(&client_b, Duration::from_secs(2)).unwrap();
-    let epoch_b = match resp_b.payload.unwrap() {
-        server_packet::Payload::Response(r) => r.session_epoch,
+    let (epoch_b, eid_b) = match resp_b.payload.unwrap() {
+        server_packet::Payload::Response(r) => (r.session_epoch, r.entity_id),
         _ => panic!("expected response"),
     };
+    assert!(eid_b > 0);
+    assert_ne!(eid_b, eid_a);
 
     // R4-04 wire rejection on BOTH direct route and alias 0 route.
     for (seq, rid) in [(77, 1), (79, 0)] {
@@ -877,6 +887,7 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
                 assert!(r.status.starts_with("rejected:"));
                 assert!(r.session_token.is_empty());
                 assert_eq!(r.session_epoch, 0);
+                assert_eq!(r.entity_id, 0, "unbound rejection must not expose occupant entity_id");
                 assert!(!r.status.contains(&epoch_b.to_string()));
             }
             _ => panic!("expected ServerResponse"),
@@ -894,6 +905,7 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
     match retry_pkt.payload.unwrap() {
         server_packet::Payload::Response(r) => {
             assert_eq!(r.status, "resumed");
+            assert_eq!(r.entity_id, eid_a);
             assert_ne!(r.session_epoch, epoch_a);
             assert_ne!(r.session_epoch, epoch_b);
         }
@@ -3230,10 +3242,11 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         )
         .unwrap();
     let resp_a1 = wait_for_response(&client, Duration::from_secs(2)).unwrap();
-    let epoch_a1 = match resp_a1.payload.unwrap() {
+    let (epoch_a1, eid_a1) = match resp_a1.payload.unwrap() {
         server_packet::Payload::Response(r) => {
             assert_eq!(r.status, "joined");
-            r.session_epoch
+            assert!(r.entity_id > 0);
+            (r.session_epoch, r.entity_id)
         }
         _ => panic!("expected response"),
     };
@@ -3253,7 +3266,10 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         .unwrap();
     let resp_b = wait_for_response(&client, Duration::from_secs(2)).unwrap();
     match resp_b.payload.unwrap() {
-        server_packet::Payload::Response(r) => assert_eq!(r.status, "joined"),
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.status, "joined");
+            assert!(r.entity_id > 0);
+        }
         _ => panic!("expected joined on B"),
     }
 
@@ -3280,7 +3296,11 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         .unwrap();
     let rej_old = wait_for_response(&client, Duration::from_secs(2)).unwrap();
     match rej_old.payload.unwrap() {
-        server_packet::Payload::Response(r) => assert!(r.status.starts_with("rejected:")),
+        server_packet::Payload::Response(r) => {
+            assert!(r.status.starts_with("rejected:"));
+            assert_eq!(r.entity_id, 0);
+            assert!(r.session_token.is_empty());
+        }
         _ => panic!("expected reject"),
     }
 
@@ -3292,13 +3312,15 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         )
         .unwrap();
     let resp_a2 = wait_for_response(&client, Duration::from_secs(2)).unwrap();
-    let epoch_a2 = match resp_a2.payload.unwrap() {
+    let (epoch_a2, eid_a2) = match resp_a2.payload.unwrap() {
         server_packet::Payload::Response(r) => {
             assert_eq!(r.status, "joined");
-            r.session_epoch
+            assert!(r.entity_id > 0);
+            (r.session_epoch, r.entity_id)
         }
         _ => panic!("expected joined on A2"),
     };
+    assert_eq!(eid_a2, eid_a1, "recycled room may reuse numeric entity_id");
     assert_ne!(epoch_a2, epoch_a1);
 
     // Inject stale packet carrying old epoch_a1 -> ignored with zero effect on A2 or B.
@@ -8280,4 +8302,661 @@ fn test_r5_02_publication_wins_before_first_tick() {
     assert_eq!(joins.load(Ordering::Acquire), 1);
     assert_eq!(ticks.load(Ordering::Acquire), 0);
     assert!(!manager.should_exit_nonzero());
+}
+
+// ============================================================================
+// Phase 7 · B2-01 Server Scope Matrix (S4), Credentials (S6), RoomManager (S8)
+// ============================================================================
+
+fn b2_01_validate_response_scope(
+    pkt: &ServerPacket,
+    expected_room: u64,
+    expected_epoch: u32,
+    expect_success: bool,
+) -> Result<(), &'static str> {
+    if pkt.ack_movement_sequence_id != 0 {
+        return Err("non-zero ack_movement_sequence_id");
+    }
+    let Some(server_packet::Payload::Response(r)) = pkt.payload.as_ref() else {
+        return Err("missing ServerResponse");
+    };
+    if pkt.sequence_id != r.sequence_id {
+        return Err("sequence_id mismatch");
+    }
+    if pkt.room_id != r.room_id || pkt.session_epoch != r.session_epoch {
+        return Err("envelope/response scope mismatch");
+    }
+    if pkt.room_id != expected_room || pkt.session_epoch != expected_epoch {
+        return Err("unexpected room_id or session_epoch");
+    }
+    if (pkt.room_id == 0) != (pkt.session_epoch == 0) {
+        return Err("mixed zero/nonzero scope");
+    }
+    if expect_success {
+        if r.entity_id == 0 || r.session_token.is_empty() || r.session_epoch == 0 {
+            return Err("malformed success response");
+        }
+    } else if r.entity_id != 0 || !r.session_token.is_empty() {
+        return Err("malformed rejection/error response");
+    }
+    Ok(())
+}
+
+fn b2_01_wait_for_pong(sock: &UdpSocket, expected_seq: u64, timeout: Duration) -> Option<ServerPacket> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(pkt) = recv_server_packet(sock, Duration::from_millis(40))
+            && let Some(server_packet::Payload::Pong(ref p)) = pkt.payload
+            && p.client_sequence_id == expected_seq
+        {
+            return Some(pkt);
+        }
+    }
+    None
+}
+
+#[test]
+fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
+    use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("s4_scope.lua");
+    std::fs::write(
+        &script_path,
+        r#"
+        function on_move_intent(entity_id, dx, dy)
+            if Loci.get_global("reject_move") == "true" then
+                return false, "move_blocked"
+            end
+            Loci.Commands.set_velocity(entity_id, { x = dx, y = dy })
+            return true
+        end
+        function on_action(entity_id, ability_id, dx, dy)
+            if ability_id == 99 then
+                Loci.Commands.set_global("huge_state", string.rep("z", 75000))
+                return true
+            end
+            return true
+        end
+    "#,
+    )
+    .unwrap();
+    let fatal_script = dir.path().join("s4_fatal.lua");
+    std::fs::write(
+        &fatal_script,
+        r#"
+        local joined = false
+        local countdown = 0
+        function on_player_join(entity_id)
+            joined = true
+            return true
+        end
+        function on_tick(t)
+            if joined then
+                countdown = countdown + 1
+                if countdown >= 2 then
+                    error("s4_fatal_boom")
+                end
+            end
+        end
+    "#,
+    )
+    .unwrap();
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            default_max_players: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Silence: alias 0 without default room drops silently and increments unknown_room_dropped.
+    let c1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c3 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let before_alias_drop = mgr.edge_metrics_snapshot().unknown_room_dropped;
+    c1.send_to(
+        &encode_game_packet(1, 0, 0, join_intent("NoDefault", "", 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    let dl = Instant::now() + Duration::from_millis(200);
+    while mgr.edge_metrics_snapshot().unknown_room_dropped <= before_alias_drop {
+        assert!(Instant::now() < dl, "expected unknown_room_dropped for alias without default");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(wait_for_response(&c1, Duration::from_millis(120)).is_none());
+
+    // Create default room 7 with invite and capacity 2.
+    mgr.create_room(RoomCreateSpec {
+        explicit_room_id: Some(7),
+        map_name: "s4_room".into(),
+        script_path: Some(script_path.to_str().unwrap().to_string()),
+        access_token: Some("synthetic_s4_invite".into()),
+        max_players: Some(2),
+        set_default: true,
+        tick_rate: Some(60),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 2. Success via alias 0 resolves to room_id=7.
+    c1.send_to(
+        &encode_game_packet(10, 0, 0, join_intent("C1", "", 0, "synthetic_s4_invite")),
+        server_addr,
+    )
+    .unwrap();
+    let r1_pkt = wait_for_response(&c1, Duration::from_secs(2)).expect("c1 join via alias");
+    let (eid1, ep1, tok1) = match r1_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.status, "joined");
+            assert_eq!(r.sequence_id, 10);
+            assert_eq!(r1_pkt.room_id, 7);
+            assert_eq!(b2_01_validate_response_scope(&r1_pkt, 7, r.session_epoch, true), Ok(()));
+            (r.entity_id, r.session_epoch, r.session_token.clone())
+        }
+        _ => panic!("expected c1 response"),
+    };
+
+    // 3. Invalid invite on explicit room 7 -> Unbound (0/0), entity_id=0, empty token; then retry succeeds.
+    c2.send_to(
+        &encode_game_packet(200, 7, 0, join_intent("C2", "", CAP_DELTA_STATE | CAP_VERSIONED_OBSTACLES, "wrong")),
+        server_addr,
+    )
+    .unwrap();
+    let bad_inv_pkt = wait_for_response(&c2, Duration::from_secs(2)).expect("bad invite rej");
+    assert_eq!(b2_01_validate_response_scope(&bad_inv_pkt, 0, 0, false), Ok(()));
+    assert_eq!(bad_inv_pkt.sequence_id, 200);
+
+    c2.send_to(
+        &encode_game_packet(
+            201,
+            7,
+            0,
+            join_intent(
+                "C2",
+                "",
+                CAP_DELTA_STATE | CAP_VERSIONED_OBSTACLES,
+                "synthetic_s4_invite",
+            ),
+        ),
+        server_addr,
+    )
+    .unwrap();
+    let r2_pkt = wait_for_response(&c2, Duration::from_secs(2)).expect("c2 join explicit");
+    let (eid2, ep2) = match r2_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.status, "joined");
+            assert_eq!(r.sequence_id, 201);
+            assert_eq!(b2_01_validate_response_scope(&r2_pkt, 7, r.session_epoch, true), Ok(()));
+            (r.entity_id, r.session_epoch)
+        }
+        _ => panic!("expected c2 response"),
+    };
+    assert_ne!(eid1, eid2);
+
+    // 4. Silence: unknown room 999 with positive UDP delivery control on c1.
+    let before_unknown = mgr.edge_metrics_snapshot().unknown_room_dropped;
+    c1.send_to(
+        &encode_game_packet(300, 999, 0, join_intent("Ghost", "", 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    c1.send_to(&encode_game_packet(301, 7, ep1, ping_intent(0)), server_addr)
+        .unwrap();
+    let pong_ctrl = b2_01_wait_for_pong(&c1, 301, Duration::from_secs(2))
+        .expect("positive UDP control Pong for unknown room check");
+    assert_eq!(pong_ctrl.room_id, 7);
+    assert_eq!(pong_ctrl.session_epoch, ep1);
+    assert!(mgr.edge_metrics_snapshot().unknown_room_dropped > before_unknown);
+    assert!(wait_for_response(&c1, Duration::from_millis(80)).is_none());
+
+    // 5. Silence: stale gameplay epoch (and epoch=0 on v0.7 session) with positive control.
+    c2.send_to(&encode_game_packet(310, 7, ep2.wrapping_add(99), ping_intent(0)), server_addr)
+        .unwrap();
+    c2.send_to(&encode_game_packet(311, 7, 0, ping_intent(0)), server_addr)
+        .unwrap();
+    c2.send_to(&encode_game_packet(312, 7, ep2, ping_intent(0)), server_addr)
+        .unwrap();
+    let pong_c2 = b2_01_wait_for_pong(&c2, 312, Duration::from_secs(2))
+        .expect("positive UDP control Pong for stale epoch check");
+    assert_eq!(pong_c2.session_epoch, ep2);
+    assert!(b2_01_wait_for_pong(&c2, 310, Duration::from_millis(60)).is_none());
+    assert!(b2_01_wait_for_pong(&c2, 311, Duration::from_millis(60)).is_none());
+
+    // 6. Full explicit room 7 -> Unbound (0/0), entity_id=0, empty token.
+    c3.send_to(
+        &encode_game_packet(400, 7, 0, join_intent("C3", "", 0, "synthetic_s4_invite")),
+        server_addr,
+    )
+    .unwrap();
+    let full_pkt = wait_for_response(&c3, Duration::from_secs(2)).expect("full room rej");
+    assert_eq!(b2_01_validate_response_scope(&full_pkt, 0, 0, false), Ok(()));
+    assert_eq!(full_pkt.sequence_id, 400);
+
+    // 7. Rebind to occupied address (explicit room 7 and alias 0) -> Unbound (0/0), both sessions stay alive.
+    for (seq, rid) in [(500, 7), (501, 0)] {
+        c2.send_to(
+            &encode_game_packet(seq, rid, 0, join_intent("C1", &tok1, 0, "")),
+            server_addr,
+        )
+        .unwrap();
+        let occ_pkt = wait_for_response(&c2, Duration::from_secs(2)).expect("occupied addr rej");
+        assert_eq!(b2_01_validate_response_scope(&occ_pkt, 0, 0, false), Ok(()));
+        assert_eq!(occ_pkt.sequence_id, seq);
+    }
+    c1.send_to(&encode_game_packet(510, 7, ep1, ping_intent(0)), server_addr)
+        .unwrap();
+    c2.send_to(&encode_game_packet(511, 7, ep2, ping_intent(0)), server_addr)
+        .unwrap();
+    assert!(b2_01_wait_for_pong(&c1, 510, Duration::from_secs(2)).is_some());
+    assert!(b2_01_wait_for_pong(&c2, 511, Duration::from_secs(2)).is_some());
+
+    // 8. Asynchronous oversized state error on room 7 -> SessionBound (7, ep2, seq=tick).
+    c2.send_to(
+        &encode_game_packet(
+            600,
+            7,
+            ep2,
+            ClientIntent {
+                intent: Some(client_intent::Intent::Action(ActionIntent {
+                    ability_id: 99,
+                    target_direction: None,
+                })),
+            },
+        ),
+        server_addr,
+    )
+    .unwrap();
+    let async_err = wait_for_response(&c2, Duration::from_secs(2)).expect("oversized state error");
+    assert_eq!(b2_01_validate_response_scope(&async_err, 7, ep2, false), Ok(()));
+    if let Some(server_packet::Payload::Response(r)) = async_err.payload.as_ref() {
+        assert!(r.status.starts_with("error:"));
+    }
+
+    // 9. Negative controls: injected entity_id, token, mixed scope, and envelope mismatch MUST fail validator.
+    let mut bad_id = occ_like_error_template(500);
+    if let Some(server_packet::Payload::Response(ref mut r)) = bad_id.payload {
+        r.entity_id = eid1;
+    }
+    assert!(b2_01_validate_response_scope(&bad_id, 0, 0, false).is_err());
+
+    let mut bad_tok = occ_like_error_template(500);
+    if let Some(server_packet::Payload::Response(ref mut r)) = bad_tok.payload {
+        r.session_token = "synthetic_leaked".to_string();
+    }
+    assert!(b2_01_validate_response_scope(&bad_tok, 0, 0, false).is_err());
+
+    let mut mixed_scope = occ_like_error_template(500);
+    mixed_scope.room_id = 7;
+    if let Some(server_packet::Payload::Response(ref mut r)) = mixed_scope.payload {
+        r.room_id = 7;
+    }
+    assert!(b2_01_validate_response_scope(&mixed_scope, 7, 0, false).is_err());
+
+    let mut mismatch = occ_like_error_template(500);
+    mismatch.room_id = 7;
+    assert!(b2_01_validate_response_scope(&mismatch, 0, 0, false).is_err());
+
+    // 10. Fatal simulation disconnect on separate room 8 -> SessionBound (8, ep8), entity_id=0.
+    mgr.create_room(RoomCreateSpec {
+        explicit_room_id: Some(8),
+        map_name: "s4_fatal".into(),
+        script_path: Some(fatal_script.to_str().unwrap().to_string()),
+        tick_rate: Some(60),
+        ..Default::default()
+    })
+    .unwrap();
+    let cf = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cf.send_to(
+        &encode_game_packet(700, 8, 0, join_intent("FatalUser", "", 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    let rf_pkt = wait_for_response(&cf, Duration::from_secs(2)).expect("cf join");
+    let ep_f = match rf_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(b2_01_validate_response_scope(&rf_pkt, 8, r.session_epoch, true), Ok(()));
+            r.session_epoch
+        }
+        _ => panic!("expected cf join response"),
+    };
+    let fatal_pkt = wait_for_response(&cf, Duration::from_secs(2)).expect("fatal disconnect");
+    assert_eq!(b2_01_validate_response_scope(&fatal_pkt, 8, ep_f, false), Ok(()));
+    if let Some(server_packet::Payload::Response(r)) = fatal_pkt.payload.as_ref() {
+        assert_eq!(r.status, "Disconnect: Server Error");
+    }
+
+    mgr.shutdown_all();
+}
+
+fn occ_like_error_template(seq: u64) -> ServerPacket {
+    ServerPacket {
+        sequence_id: seq,
+        ack_movement_sequence_id: 0,
+        room_id: 0,
+        session_epoch: 0,
+        payload: Some(server_packet::Payload::Response(
+            loci2d::network::packets::ServerResponse {
+                sequence_id: seq,
+                status: "rejected: occupied".to_string(),
+                session_token: String::new(),
+                room_id: 0,
+                session_epoch: 0,
+                entity_id: 0,
+            },
+        )),
+    }
+}
+
+#[test]
+fn test_b2_01_s6_credentials_hygiene_redaction_replay_strip_and_success_only_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("s6_script.lua");
+    std::fs::write(
+        &script_path,
+        r#"
+        function on_move_intent(entity_id, dx, dy)
+            return false, "denied"
+        end
+    "#,
+    )
+    .unwrap();
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            default_max_players: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let invite = "synthetic_s6_invite_code";
+    let room = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: "s6_room".into(),
+            script_path: Some(script_path.to_str().unwrap().to_string()),
+            access_token: Some(invite.into()),
+            max_players: Some(2),
+            tick_rate: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let c1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c3 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut issued_tokens: Vec<String> = Vec::new();
+
+    // Invalid invite -> no token, entity_id=0.
+    c1.send_to(
+        &encode_game_packet(1, 1, 0, join_intent("Bad", "", 0, "wrong_synthetic")),
+        server_addr,
+    )
+    .unwrap();
+    let bad_pkt = wait_for_response(&c1, Duration::from_secs(2)).unwrap();
+    assert_eq!(b2_01_validate_response_scope(&bad_pkt, 0, 0, false), Ok(()));
+
+    // Valid joins -> non-empty token and positive entity_id.
+    c1.send_to(
+        &encode_game_packet(2, 1, 0, join_intent("S6A", "", 0, invite)),
+        server_addr,
+    )
+    .unwrap();
+    let r1 = wait_for_response(&c1, Duration::from_secs(2)).unwrap();
+    let (tok1, ep1) = match r1.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(b2_01_validate_response_scope(&r1, 1, r.session_epoch, true), Ok(()));
+            (r.session_token.clone(), r.session_epoch)
+        }
+        _ => panic!("expected response"),
+    };
+    issued_tokens.push(tok1.clone());
+
+    c2.send_to(
+        &encode_game_packet(3, 1, 0, join_intent("S6B", "", 0, invite)),
+        server_addr,
+    )
+    .unwrap();
+    let r2 = wait_for_response(&c2, Duration::from_secs(2)).unwrap();
+    let tok2 = match r2.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(b2_01_validate_response_scope(&r2, 1, r.session_epoch, true), Ok(()));
+            r.session_token.clone()
+        }
+        _ => panic!("expected response"),
+    };
+    issued_tokens.push(tok2);
+
+    // Full room -> no token, entity_id=0.
+    c3.send_to(
+        &encode_game_packet(4, 1, 0, join_intent("S6C", "", 0, invite)),
+        server_addr,
+    )
+    .unwrap();
+    let full = wait_for_response(&c3, Duration::from_secs(2)).unwrap();
+    assert_eq!(b2_01_validate_response_scope(&full, 0, 0, false), Ok(()));
+
+    // Occupied address -> no token, entity_id=0.
+    c2.send_to(
+        &encode_game_packet(5, 1, 0, join_intent("S6A", &tok1, 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    let occ = wait_for_response(&c2, Duration::from_secs(2)).unwrap();
+    assert_eq!(b2_01_validate_response_scope(&occ, 0, 0, false), Ok(()));
+
+    // Lua rejected move -> no token, entity_id=0.
+    c1.send_to(&encode_game_packet(6, 1, ep1, move_intent(1.0, 0.0)), server_addr)
+        .unwrap();
+    let rej_move = wait_for_response(&c1, Duration::from_secs(2)).unwrap();
+    assert_eq!(b2_01_validate_response_scope(&rej_move, 1, ep1, false), Ok(()));
+
+    let _ = mgr.destroy_room(1).unwrap();
+
+    // Console output must never expose invite or issued session tokens.
+    let mut inspect = Vec::new();
+    execute_console_line(&mgr, "rooms --history", true, &mut inspect);
+    execute_console_line(&mgr, "metrics 1", true, &mut inspect);
+    let inspect_text = String::from_utf8(inspect).unwrap();
+    assert!(!inspect_text.contains(invite), "invite leaked in console output");
+    for tok in &issued_tokens {
+        assert!(!inspect_text.contains(tok), "session token leaked in console output");
+    }
+
+    // Recorded replay bytes must never contain invite or issued session tokens.
+    let replay_bytes = std::fs::read(room.replay_path.as_ref().unwrap()).unwrap();
+    assert!(
+        !replay_bytes
+            .windows(invite.len())
+            .any(|w| w == invite.as_bytes()),
+        "invite leaked in replay bytes"
+    );
+    for tok in &issued_tokens {
+        assert!(
+            !replay_bytes.windows(tok.len()).any(|w| w == tok.as_bytes()),
+            "session token leaked in replay bytes"
+        );
+    }
+
+    mgr.shutdown_all();
+}
+
+#[test]
+fn test_b2_01_s8_room_manager_live_udp_both_capabilities_and_replay_verify() {
+    use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("s8_room.lua");
+    std::fs::write(
+        &script_path,
+        r#"
+        function on_init()
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "pillar",
+                shape = "aabb",
+                position = { x = 15.0, y = 0.0 },
+                width = 2.0,
+                height = 2.0,
+                is_solid = true,
+                collision_type = "solid"
+            })
+        end
+        function on_move_intent(entity_id, dx, dy)
+            Loci.Commands.set_velocity(entity_id, { x = dx * 4.0, y = dy * 4.0 })
+            return true
+        end
+    "#,
+    )
+    .unwrap();
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let room = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(10),
+            map_name: "s8_room".into(),
+            script_path: Some(script_path.to_str().unwrap().to_string()),
+            set_default: true,
+            tick_rate: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let leg = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wan = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    // Join legacy (caps=0) via alias 0 and WAN (both caps) via explicit room_id=10.
+    leg.send_to(
+        &encode_game_packet(1, 0, 0, join_intent("LegPlayer", "", 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    let leg_pkt = wait_for_response(&leg, Duration::from_secs(2)).expect("legacy join");
+    let (leg_eid, leg_ep) = match leg_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(b2_01_validate_response_scope(&leg_pkt, 10, r.session_epoch, true), Ok(()));
+            (r.entity_id, r.session_epoch)
+        }
+        _ => panic!("expected response"),
+    };
+
+    wan.send_to(
+        &encode_game_packet(
+            2,
+            10,
+            0,
+            join_intent("WanPlayer", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
+        ),
+        server_addr,
+    )
+    .unwrap();
+    let wan_pkt = wait_for_response(&wan, Duration::from_secs(2)).expect("wan join");
+    let (wan_eid, wan_ep) = match wan_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(b2_01_validate_response_scope(&wan_pkt, 10, r.session_epoch, true), Ok(()));
+            (r.entity_id, r.session_epoch)
+        }
+        _ => panic!("expected response"),
+    };
+    assert_ne!(leg_eid, wan_eid);
+
+    // Wait for legacy snapshot (with obstacle) and WAN snapshot (compact, no obstacles).
+    let leg_ws = {
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < dl, "timed out waiting for legacy WorldState");
+            if let Some(p) = recv_server_packet(&leg, Duration::from_millis(40))
+                && let Some(server_packet::Payload::WorldState(ws)) = p.payload
+                && ws.entities.len() == 2
+                && ws.obstacles.len() == 1
+            {
+                break ws;
+            }
+        }
+    };
+    let wan_kf = {
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < dl, "timed out waiting for WAN WorldState");
+            if let Some(p) = recv_server_packet(&wan, Duration::from_millis(40))
+                && let Some(server_packet::Payload::WorldState(ws)) = p.payload
+                && ws.entities.len() == 2
+                && ws.obstacles.is_empty()
+                && !ws.is_delta
+            {
+                break ws;
+            }
+        }
+    };
+    let _ = leg_ws;
+
+    // Move WAN player (+X) and confirm delta omits obstacles and moves wan_eid.
+    wan.send_to(
+        &encode_game_packet(10, 10, wan_ep, move_intent(1.0, 0.0)),
+        server_addr,
+    )
+    .unwrap();
+    leg.send_to(
+        &encode_game_packet(11, 10, leg_ep, move_intent(0.0, 1.0)),
+        server_addr,
+    )
+    .unwrap();
+    let dl = Instant::now() + Duration::from_secs(2);
+    let mut moved_verified = false;
+    while Instant::now() < dl {
+        if let Some(p) = recv_server_packet(&leg, Duration::from_millis(40))
+            && let Some(server_packet::Payload::WorldState(ws)) = p.payload
+            && ws.entities.len() == 2
+        {
+            let e_leg = ws.entities.iter().find(|e| e.id == leg_eid).unwrap();
+            let e_wan = ws.entities.iter().find(|e| e.id == wan_eid).unwrap();
+            if e_leg.position.as_ref().unwrap().y_bits > 0
+                && e_wan.position.as_ref().unwrap().x_bits > 0
+            {
+                moved_verified = true;
+                break;
+            }
+        }
+    }
+    assert!(moved_verified, "independent movement did not match authoritative entity IDs");
+    let _ = wan_kf;
+
+    let outcome = mgr.destroy_room(10).unwrap();
+    assert!(!outcome.has_error);
+    let rp = room.replay_path.as_deref().unwrap();
+    let mut verify_args = vec!["--replay", rp, "--embedded-only", "--verify"];
+    let ft_str = outcome.final_tick.map(|t| t.to_string());
+    if let Some(ref ft) = ft_str {
+        verify_args.push("--expect-final-tick");
+        verify_args.push(ft);
+    }
+    assert!(
+        run_verify_cli(&verify_args).status.success(),
+        "RoomManager replay verification failed"
+    );
+
+    mgr.shutdown_all();
 }

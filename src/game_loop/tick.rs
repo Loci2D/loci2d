@@ -619,6 +619,7 @@ impl GameLoop {
                             session_token: String::new(),
                             room_id: resp_room_id,
                             session_epoch: resp_epoch,
+                            entity_id: 0,
                         },
                     );
                     let packet = ServerPacket {
@@ -736,6 +737,7 @@ impl GameLoop {
                             session_token: String::new(),
                             room_id: instance.id,
                             session_epoch: target.session_epoch,
+                            entity_id: 0,
                         },
                     )),
                 };
@@ -916,6 +918,7 @@ impl GameLoop {
                                         session_token: String::new(),
                                         room_id: instance.id,
                                         session_epoch: target.session_epoch,
+                                        entity_id: 0,
                                     },
                                 )),
                             };
