@@ -114,6 +114,8 @@ A Fase 5 introduzirá autenticação e segurança completas:
 
 ## Emenda (2026-12-20): Playtests Efêmeros Controlados pela Internet (Fase 7)
 
+> **2026-12-25 · B2-01.** A [emenda à ADR-0022](0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md#b2-01) especifica o ID da entidade retornado no handshake bem-sucedido a partir do servidor `v0.7.1`. Nomes de exibição podem se repetir. A admissão, as credenciais de sessão e os controles abaixo permanecem inalterados.
+
 Para viabilizar a coleta empírica de telemetria WAN e replays `.loci` durante a Fase 7 (`v0.7`, ver [phase7-multi-room-and-wan-spec.md](../../roadmap-specs/phase7-multi-room-and-wan-spec.md) e [ADR-0022](0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md)) sem antecipar toda a infraestrutura de contas da Fase 8, esta ADR recebe uma emenda restrita exclusivamente a **playtests efêmeros por convite**, sob os seguintes controles obrigatórios:
 
 1. **Criação de Salas Apenas no Servidor:** As salas são alocadas exclusivamente pelo operador via CLI/configuração do servidor (ex.: `--access-token <CÓDIGO>` ou `--generate-access-token`); clientes não criam salas pela rede.

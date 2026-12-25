@@ -114,6 +114,8 @@ Phase 5 will introduce full authentication & security:
 
 ## Amendment (2026-12-20): Controlled Ephemeral Internet Playtests (Phase 7)
 
+> **2026-12-25 · B2-01.** The [ADR-0022 amendment](0022-v07-unified-protocol-multi-room-and-wan-sync.md#b2-01) specifies the entity ID returned by a successful handshake starting with server `v0.7.1`. Display names can repeat. Admission, session credentials and the controls below remain unchanged.
+
 To collect empirical WAN telemetry and `.loci` replays during Phase 7 (`v0.7`, see [phase7-multi-room-and-wan-spec.md](../../roadmap-specs/phase7-multi-room-and-wan-spec.md) and [ADR-0022](0022-v07-unified-protocol-multi-room-and-wan-sync.md)) without building full Phase 8 account infrastructure prematurely, this ADR is amended exclusively for **ephemeral, invite-only playtests** under the following mandatory controls:
 
 1. **Server-Side Room Creation Only:** Rooms are allocated exclusively on the server host via CLI/operator configuration (e.g., `--access-token <CODE>` or `--generate-access-token`); clients cannot create rooms over the network.
