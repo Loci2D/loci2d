@@ -76,10 +76,12 @@ fn disconnect_intent(reason: &str) -> ClientIntent {
     }
 }
 
-fn encode_game_packet(
+fn encode_game_packet_with_ack(
     seq: u64,
     room_id: u64,
     session_epoch: u32,
+    ack_snapshot_tick: u64,
+    request_keyframe: bool,
     intent: ClientIntent,
 ) -> Vec<u8> {
     GamePacket {
@@ -87,11 +89,20 @@ fn encode_game_packet(
         timestamp: 0,
         room_id,
         session_epoch,
-        ack_snapshot_tick: 0,
-        request_keyframe: false,
+        ack_snapshot_tick,
+        request_keyframe,
         intent: Some(intent),
     }
     .encode_to_vec()
+}
+
+fn encode_game_packet(
+    seq: u64,
+    room_id: u64,
+    session_epoch: u32,
+    intent: ClientIntent,
+) -> Vec<u8> {
+    encode_game_packet_with_ack(seq, room_id, session_epoch, 0, false, intent)
 }
 
 fn recv_server_packet(sock: &UdpSocket, timeout: Duration) -> Option<ServerPacket> {
@@ -9523,25 +9534,282 @@ fn test_b2_01_s6_credentials_hygiene_redaction_replay_strip_and_success_only_tok
     mgr.shutdown_all();
 }
 
-#[test]
-fn test_b2_01_s8_room_manager_live_udp_both_capabilities_and_replay_verify() {
-    use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
+#[derive(Debug, Clone)]
+struct S8PostMoveExpect {
+    room_id: u64,
+    wan_eid: u64,
+    leg_eid: u64,
+    wan_ep: u32,
+    leg_ep: u32,
+    k_baseline: u64,
+    obs_version: u32,
+    init_positions: std::collections::BTreeMap<u64, (i32, i32)>,
+}
+
+#[derive(Debug, Clone)]
+struct S8RunCapture {
+    expect: S8PostMoveExpect,
+    wan_delta_pkt: ServerPacket,
+    leg_full_pkt: ServerPacket,
+    wan_tick: u64,
+    leg_tick: u64,
+    same_tick: bool,
+}
+
+fn s8_check_displacements(
+    entities: &[loci2d::network::packets::EntityState],
+    expect: &S8PostMoveExpect,
+    label: &str,
+) -> Result<bool, String> {
+    let e_wan = entities
+        .iter()
+        .find(|e| e.id == expect.wan_eid)
+        .ok_or_else(|| format!("{label} missing wan_eid {}", expect.wan_eid))?;
+    let e_leg = entities
+        .iter()
+        .find(|e| e.id == expect.leg_eid)
+        .ok_or_else(|| format!("{label} missing leg_eid {}", expect.leg_eid))?;
+    let p_wan = e_wan
+        .position
+        .as_ref()
+        .ok_or_else(|| format!("{label} missing position for wan_eid"))?;
+    let p_leg = e_leg
+        .position
+        .as_ref()
+        .ok_or_else(|| format!("{label} missing position for leg_eid"))?;
+    let b_wan = expect.init_positions[&expect.wan_eid];
+    let b_leg = expect.init_positions[&expect.leg_eid];
+    let wan_dx = p_wan.x_bits - b_wan.0;
+    let wan_dy = p_wan.y_bits - b_wan.1;
+    let leg_dx = p_leg.x_bits - b_leg.0;
+    let leg_dy = p_leg.y_bits - b_leg.1;
+
+    // Any axis swap or cross-player displacement mismatch fails immediately.
+    if wan_dx < 0 || wan_dy != 0 {
+        return Err(format!(
+            "{label} incompatible WAN displacement for wan_eid={} (dx={wan_dx}, dy={wan_dy}; expected +X only)",
+            expect.wan_eid
+        ));
+    }
+    if leg_dx != 0 || leg_dy < 0 {
+        return Err(format!(
+            "{label} incompatible legacy displacement for leg_eid={} (dx={leg_dx}, dy={leg_dy}; expected +Y only)",
+            expect.leg_eid
+        ));
+    }
+    Ok(wan_dx > 0 && leg_dy > 0)
+}
+
+fn validate_s8_session_pair(
+    wan_packets: &[ServerPacket],
+    leg_packets: &[ServerPacket],
+    expect: &S8PostMoveExpect,
+) -> Result<(u64, u64, bool), String> {
+    use std::collections::BTreeMap;
+
+    let mut valid_wan_by_tick: BTreeMap<u64, &ServerPacket> = BTreeMap::new();
+    let mut valid_leg_by_tick: BTreeMap<u64, &ServerPacket> = BTreeMap::new();
+
+    for pkt in wan_packets {
+        if pkt.room_id != expect.room_id || pkt.session_epoch != expect.wan_ep {
+            return Err(format!(
+                "WAN packet scope mismatch: got {}/{}, expected {}/{}",
+                pkt.room_id, pkt.session_epoch, expect.room_id, expect.wan_ep
+            ));
+        }
+        let Some(server_packet::Payload::WorldState(ws)) = pkt.payload.as_ref() else {
+            continue;
+        };
+        if pkt.ack_movement_sequence_id == 11 {
+            return Err("WAN client observed swapped legacy movement ACK 11".to_string());
+        }
+        if ws.is_delta {
+            if ws.baseline_tick != expect.k_baseline {
+                return Err(format!(
+                    "WAN delta baseline_tick {} diverged from confirmed K={}",
+                    ws.baseline_tick, expect.k_baseline
+                ));
+            }
+            if ws.tick <= expect.k_baseline {
+                return Err(format!(
+                    "WAN delta tick {} is not greater than baseline K={}",
+                    ws.tick, expect.k_baseline
+                ));
+            }
+            if !ws.obstacles.is_empty() {
+                return Err("WAN delta must omit static obstacles".to_string());
+            }
+            if ws.obstacles_version != expect.obs_version {
+                return Err(format!(
+                    "WAN delta obstacles_version {} != expected {}",
+                    ws.obstacles_version, expect.obs_version
+                ));
+            }
+            if pkt.ack_movement_sequence_id == 10 {
+                if ws.entities.len() != 2 {
+                    return Err(format!(
+                        "WAN delta expected 2 entities, got {}",
+                        ws.entities.len()
+                    ));
+                }
+                for ent in &ws.entities {
+                    if !ent.name.is_empty() {
+                        return Err(format!(
+                            "WAN delta must omit unchanged name for entity {} (got '{}')",
+                            ent.id, ent.name
+                        ));
+                    }
+                }
+                if s8_check_displacements(&ws.entities, expect, "WAN delta")? {
+                    valid_wan_by_tick.insert(ws.tick, pkt);
+                }
+            }
+        }
+    }
+
+    for pkt in leg_packets {
+        if pkt.room_id != expect.room_id || pkt.session_epoch != expect.leg_ep {
+            return Err(format!(
+                "legacy packet scope mismatch: got {}/{}, expected {}/{}",
+                pkt.room_id, pkt.session_epoch, expect.room_id, expect.leg_ep
+            ));
+        }
+        let Some(server_packet::Payload::WorldState(ws)) = pkt.payload.as_ref() else {
+            continue;
+        };
+        if pkt.ack_movement_sequence_id == 10 {
+            return Err("legacy client observed swapped WAN movement ACK 10".to_string());
+        }
+        if ws.is_delta || ws.baseline_tick != 0 {
+            return Err(format!(
+                "legacy client received delta or non-zero baseline (is_delta={}, baseline_tick={})",
+                ws.is_delta, ws.baseline_tick
+            ));
+        }
+        if pkt.ack_movement_sequence_id == 11 {
+            if ws.obstacles.len() != 1 || ws.obstacles[0].blueprint != "pillar" {
+                return Err("legacy full snapshot missing expected embedded 'pillar' obstacle".to_string());
+            }
+            if ws.obstacles_version != expect.obs_version {
+                return Err(format!(
+                    "legacy snapshot obstacles_version {} != expected {}",
+                    ws.obstacles_version, expect.obs_version
+                ));
+            }
+            if ws.entities.len() != 2 {
+                return Err(format!(
+                    "legacy snapshot expected 2 entities, got {}",
+                    ws.entities.len()
+                ));
+            }
+            let e_wan = ws
+                .entities
+                .iter()
+                .find(|e| e.id == expect.wan_eid)
+                .ok_or_else(|| "legacy snapshot missing wan_eid".to_string())?;
+            let e_leg = ws
+                .entities
+                .iter()
+                .find(|e| e.id == expect.leg_eid)
+                .ok_or_else(|| "legacy snapshot missing leg_eid".to_string())?;
+            if e_wan.name != "WanPlayer" || e_leg.name != "LegPlayer" {
+                return Err(format!(
+                    "legacy snapshot full names mismatch (wan='{}', leg='{}')",
+                    e_wan.name, e_leg.name
+                ));
+            }
+            if s8_check_displacements(&ws.entities, expect, "legacy snapshot")? {
+                valid_leg_by_tick.insert(ws.tick, pkt);
+            }
+        }
+    }
+
+    if valid_wan_by_tick.is_empty() {
+        return Err(format!(
+            "no valid WAN delta observed after confirming baseline K={} (ack=10)",
+            expect.k_baseline
+        ));
+    }
+    if valid_leg_by_tick.is_empty() {
+        return Err(
+            "no valid legacy full snapshot observed with ack=11 and expected displacements"
+                .to_string(),
+        );
+    }
+
+    // Prefer exact same-tick comparison across both sessions.
+    for &t in valid_wan_by_tick.keys() {
+        if valid_leg_by_tick.contains_key(&t) {
+            return Ok((t, t, true));
+        }
+    }
+
+    // Otherwise require a legacy full snapshot strictly after the earliest validated WAN delta.
+    let min_wan_tick = *valid_wan_by_tick.keys().next().unwrap();
+    if let Some(&leg_tick) = valid_leg_by_tick.keys().rev().find(|&&t| t > min_wan_tick) {
+        return Ok((min_wan_tick, leg_tick, false));
+    }
+
+    Err(format!(
+        "legacy full snapshot tick did not match or follow validated WAN delta tick {min_wan_tick}"
+    ))
+}
+
+fn s8_recv_from_server(
+    sock: &UdpSocket,
+    expected_server: SocketAddr,
+    timeout: Duration,
+) -> Result<Option<ServerPacket>, String> {
+    match recv_server_packet_checked(sock, timeout) {
+        UdpReadOutcome::Packet { src, packet } => {
+            if src != expected_server {
+                return Err(format!(
+                    "unexpected sender {src} (expected {expected_server})"
+                ));
+            }
+            Ok(Some(packet))
+        }
+        UdpReadOutcome::TimedOut => Ok(None),
+        UdpReadOutcome::DecodeError { src, err } => {
+            Err(format!("malformed packet from {src}: {err}"))
+        }
+        UdpReadOutcome::IoError(err) => Err(format!("UDP read error: {err}")),
+    }
+}
+
+fn run_s8_room_manager_scenario(
+    wan_caps: u32,
+    confirm_positive_ack: bool,
+    post_move_timeout: Duration,
+    verify_replay: bool,
+) -> Result<S8RunCapture, String> {
+    use std::collections::BTreeMap;
 
     let dir = tempfile::tempdir().unwrap();
     let script_path = dir.path().join("s8_room.lua");
     std::fs::write(
         &script_path,
         r#"
+        local spawn_idx = 0
         function on_init()
             Loci.Commands.spawn_static_obstacle({
                 blueprint = "pillar",
                 shape = "aabb",
-                position = { x = 15.0, y = 0.0 },
+                position = { x = -150.0, y = -150.0 },
                 width = 2.0,
                 height = 2.0,
                 is_solid = true,
                 collision_type = "solid"
             })
+        end
+        function on_player_join(entity_id)
+            spawn_idx = spawn_idx + 1
+            if spawn_idx == 1 then
+                Loci.Commands.set_position(entity_id, { x = -60.0, y = -20.0 })
+            else
+                Loci.Commands.set_position(entity_id, { x = -20.0, y = -60.0 })
+            end
+            return true
         end
         function on_move_intent(entity_id, dx, dy)
             Loci.Commands.set_velocity(entity_id, { x = dx * 4.0, y = dy * 4.0 })
@@ -9577,115 +9845,371 @@ fn test_b2_01_s8_room_manager_live_udp_both_capabilities_and_replay_verify() {
     let leg = UdpSocket::bind("127.0.0.1:0").unwrap();
     let wan = UdpSocket::bind("127.0.0.1:0").unwrap();
 
-    // Join legacy (caps=0) via alias 0 and WAN (both caps) via explicit room_id=10.
+    // Join legacy (caps=0) via alias 0 and WAN via explicit room_id=10.
     leg.send_to(
         &encode_game_packet(1, 0, 0, join_intent("LegPlayer", "", 0, "")),
         server_addr,
     )
     .unwrap();
-    let leg_pkt = wait_for_response(&leg, Duration::from_secs(2)).expect("legacy join");
+    let leg_pkt = {
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            if Instant::now() >= dl {
+                mgr.shutdown_all();
+                return Err("timed out waiting for legacy join".to_string());
+            }
+            if let Some(p) = s8_recv_from_server(&leg, server_addr, Duration::from_millis(40))?
+                && matches!(p.payload, Some(server_packet::Payload::Response(_)))
+            {
+                break p;
+            }
+        }
+    };
     let (leg_eid, leg_ep) = match leg_pkt.payload.as_ref().unwrap() {
         server_packet::Payload::Response(r) => {
-            assert_eq!(b2_01_validate_response_scope(&leg_pkt, 10, r.session_epoch, true), Ok(()));
+            b2_01_validate_response_scope(&leg_pkt, 10, r.session_epoch, true)
+                .map_err(|e| format!("invalid legacy join response: {e}"))?;
             (r.entity_id, r.session_epoch)
         }
-        _ => panic!("expected response"),
+        _ => unreachable!(),
     };
 
     wan.send_to(
-        &encode_game_packet(
-            2,
-            10,
-            0,
-            join_intent("WanPlayer", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
-        ),
+        &encode_game_packet(2, 10, 0, join_intent("WanPlayer", "", wan_caps, "")),
         server_addr,
     )
     .unwrap();
-    let wan_pkt = wait_for_response(&wan, Duration::from_secs(2)).expect("wan join");
-    let (wan_eid, wan_ep) = match wan_pkt.payload.as_ref().unwrap() {
-        server_packet::Payload::Response(r) => {
-            assert_eq!(b2_01_validate_response_scope(&wan_pkt, 10, r.session_epoch, true), Ok(()));
-            (r.entity_id, r.session_epoch)
-        }
-        _ => panic!("expected response"),
-    };
-    assert_ne!(leg_eid, wan_eid);
-
-    // Wait for legacy snapshot (with obstacle) and WAN snapshot (compact, no obstacles).
-    let leg_ws = {
+    let wan_pkt = {
         let dl = Instant::now() + Duration::from_secs(2);
         loop {
-            assert!(Instant::now() < dl, "timed out waiting for legacy WorldState");
-            if let Some(p) = recv_server_packet(&leg, Duration::from_millis(40))
-                && let Some(server_packet::Payload::WorldState(ws)) = p.payload
-                && ws.entities.len() == 2
-                && ws.obstacles.len() == 1
+            if Instant::now() >= dl {
+                mgr.shutdown_all();
+                return Err("timed out waiting for WAN join".to_string());
+            }
+            if let Some(p) = s8_recv_from_server(&wan, server_addr, Duration::from_millis(40))?
+                && matches!(p.payload, Some(server_packet::Payload::Response(_)))
             {
-                break ws;
+                break p;
             }
         }
     };
+    let (wan_eid, wan_ep) = match wan_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            b2_01_validate_response_scope(&wan_pkt, 10, r.session_epoch, true)
+                .map_err(|e| format!("invalid WAN join response: {e}"))?;
+            (r.entity_id, r.session_epoch)
+        }
+        _ => unreachable!(),
+    };
+    if leg_eid == wan_eid {
+        mgr.shutdown_all();
+        return Err("legacy and WAN sessions received identical entity_id".to_string());
+    }
+
+    // Collect initial keyframes: WAN tick K > 0 without embedded obstacles; legacy with obstacle.
     let wan_kf = {
         let dl = Instant::now() + Duration::from_secs(2);
         loop {
-            assert!(Instant::now() < dl, "timed out waiting for WAN WorldState");
-            if let Some(p) = recv_server_packet(&wan, Duration::from_millis(40))
-                && let Some(server_packet::Payload::WorldState(ws)) = p.payload
-                && ws.entities.len() == 2
-                && ws.obstacles.is_empty()
-                && !ws.is_delta
-            {
-                break ws;
+            if Instant::now() >= dl {
+                mgr.shutdown_all();
+                return Err("timed out waiting for initial WAN keyframe with tick > 0".to_string());
+            }
+            if let Some(p) = s8_recv_from_server(&wan, server_addr, Duration::from_millis(40))? {
+                if p.room_id != 10 || p.session_epoch != wan_ep {
+                    mgr.shutdown_all();
+                    return Err("WAN initial packet scope mismatch".to_string());
+                }
+                if let Some(server_packet::Payload::WorldState(ws)) = p.payload
+                    && ws.tick > 0
+                    && !ws.is_delta
+                    && ws.baseline_tick == 0
+                    && ws.entities.len() == 2
+                    && ws.obstacles.is_empty()
+                    && ws.obstacles_version > 0
+                    && ws.entities.iter().any(|e| e.id == wan_eid && e.name == "WanPlayer")
+                    && ws.entities.iter().any(|e| e.id == leg_eid && e.name == "LegPlayer")
+                {
+                    break ws;
+                }
             }
         }
     };
-    let _ = leg_ws;
+    let k_baseline = wan_kf.tick;
+    let obs_version = wan_kf.obstacles_version;
+    let init_positions: BTreeMap<u64, (i32, i32)> = wan_kf
+        .entities
+        .iter()
+        .map(|e| {
+            let p = e.position.as_ref().unwrap();
+            (e.id, (p.x_bits, p.y_bits))
+        })
+        .collect();
 
-    // Move WAN player (+X) and confirm delta omits obstacles and moves wan_eid.
+    let leg_kf = {
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            if Instant::now() >= dl {
+                mgr.shutdown_all();
+                return Err("timed out waiting for initial legacy keyframe".to_string());
+            }
+            if let Some(p) = s8_recv_from_server(&leg, server_addr, Duration::from_millis(40))? {
+                if p.room_id != 10 || p.session_epoch != leg_ep {
+                    mgr.shutdown_all();
+                    return Err("legacy initial packet scope mismatch".to_string());
+                }
+                if let Some(server_packet::Payload::WorldState(ws)) = p.payload
+                    && !ws.is_delta
+                    && ws.baseline_tick == 0
+                    && ws.entities.len() == 2
+                    && ws.obstacles.len() == 1
+                    && ws.obstacles[0].blueprint == "pillar"
+                    && ws.obstacles_version == obs_version
+                    && ws.entities.iter().any(|e| e.id == wan_eid && e.name == "WanPlayer")
+                    && ws.entities.iter().any(|e| e.id == leg_eid && e.name == "LegPlayer")
+                {
+                    break ws;
+                }
+            }
+        }
+    };
+    for ent in &leg_kf.entities {
+        let p = ent.position.as_ref().unwrap();
+        if init_positions.get(&ent.id) != Some(&(p.x_bits, p.y_bits)) {
+            mgr.shutdown_all();
+            return Err("initial positions diverged between WAN and legacy keyframes".to_string());
+        }
+    }
+
+    // Confirm K on WAN (+X, seq=10); keep ACK=0 on legacy (+Y, seq=11).
+    let wan_ack = if confirm_positive_ack { k_baseline } else { 0 };
     wan.send_to(
-        &encode_game_packet(10, 10, wan_ep, move_intent(1.0, 0.0)),
+        &encode_game_packet_with_ack(10, 10, wan_ep, wan_ack, false, move_intent(1.0, 0.0)),
         server_addr,
     )
     .unwrap();
     leg.send_to(
-        &encode_game_packet(11, 10, leg_ep, move_intent(0.0, 1.0)),
+        &encode_game_packet_with_ack(11, 10, leg_ep, 0, false, move_intent(0.0, 1.0)),
         server_addr,
     )
     .unwrap();
-    let dl = Instant::now() + Duration::from_secs(2);
-    let mut moved_verified = false;
-    while Instant::now() < dl {
-        if let Some(p) = recv_server_packet(&leg, Duration::from_millis(40))
-            && let Some(server_packet::Payload::WorldState(ws)) = p.payload
-            && ws.entities.len() == 2
+
+    let expect = S8PostMoveExpect {
+        room_id: 10,
+        wan_eid,
+        leg_eid,
+        wan_ep,
+        leg_ep,
+        k_baseline,
+        obs_version,
+        init_positions,
+    };
+
+    // Bounded simultaneous collection across both sockets.
+    let deadline = Instant::now() + post_move_timeout;
+    let mut wan_packets: Vec<ServerPacket> = Vec::new();
+    let mut leg_packets: Vec<ServerPacket> = Vec::new();
+    let mut fallback_grace_end: Option<Instant> = None;
+    let max_packets_per_socket = 128usize;
+
+    let (wan_tick, leg_tick, same_tick) = loop {
+        let now = Instant::now();
+        if now >= deadline
+            || fallback_grace_end.is_some_and(|g| now >= g)
+            || (wan_packets.len() >= max_packets_per_socket
+                && leg_packets.len() >= max_packets_per_socket)
         {
-            let e_leg = ws.entities.iter().find(|e| e.id == leg_eid).unwrap();
-            let e_wan = ws.entities.iter().find(|e| e.id == wan_eid).unwrap();
-            if e_leg.position.as_ref().unwrap().y_bits > 0
-                && e_wan.position.as_ref().unwrap().x_bits > 0
-            {
-                moved_verified = true;
-                break;
+            match validate_s8_session_pair(&wan_packets, &leg_packets, &expect) {
+                Ok(res) => break res,
+                Err(e) => {
+                    mgr.shutdown_all();
+                    return Err(e);
+                }
             }
         }
-    }
-    assert!(moved_verified, "independent movement did not match authoritative entity IDs");
-    let _ = wan_kf;
+        let step = deadline.saturating_duration_since(now).min(Duration::from_millis(15));
+        if wan_packets.len() < max_packets_per_socket
+            && let Some(p) = s8_recv_from_server(&wan, server_addr, step)?
+        {
+            wan_packets.push(p);
+        }
+        if leg_packets.len() < max_packets_per_socket
+            && let Some(p) = s8_recv_from_server(&leg, server_addr, Duration::from_millis(15))?
+        {
+            leg_packets.push(p);
+        }
+        if let Ok((wt, lt, st)) = validate_s8_session_pair(&wan_packets, &leg_packets, &expect) {
+            if st {
+                break (wt, lt, st);
+            }
+            if fallback_grace_end.is_none() {
+                fallback_grace_end = Some((Instant::now() + Duration::from_millis(80)).min(deadline));
+            }
+        }
+    };
 
-    let outcome = mgr.destroy_room(10).unwrap();
-    assert!(!outcome.has_error);
-    let rp = room.replay_path.as_deref().unwrap();
-    let mut verify_args = vec!["--replay", rp, "--embedded-only", "--verify"];
-    let ft_str = outcome.final_tick.map(|t| t.to_string());
-    if let Some(ref ft) = ft_str {
-        verify_args.push("--expect-final-tick");
-        verify_args.push(ft);
+    let wan_delta_pkt = wan_packets
+        .iter()
+        .find(|p| {
+            p.ack_movement_sequence_id == 10
+                && matches!(
+                    p.payload.as_ref(),
+                    Some(server_packet::Payload::WorldState(ws))
+                        if ws.is_delta && ws.tick == wan_tick && ws.baseline_tick == k_baseline
+                )
+        })
+        .cloned()
+        .unwrap();
+    let leg_full_pkt = leg_packets
+        .iter()
+        .find(|p| {
+            p.ack_movement_sequence_id == 11
+                && matches!(
+                    p.payload.as_ref(),
+                    Some(server_packet::Payload::WorldState(ws))
+                        if !ws.is_delta && ws.tick == leg_tick && ws.baseline_tick == 0
+                )
+        })
+        .cloned()
+        .unwrap();
+
+    if verify_replay {
+        let outcome = mgr.destroy_room(10).unwrap();
+        assert!(!outcome.has_error);
+        let rp = room.replay_path.as_deref().unwrap();
+        let mut verify_args = vec!["--replay", rp, "--embedded-only", "--verify"];
+        let ft_str = outcome.final_tick.map(|t| t.to_string());
+        if let Some(ref ft) = ft_str {
+            verify_args.push("--expect-final-tick");
+            verify_args.push(ft);
+        }
+        assert!(
+            run_verify_cli(&verify_args).status.success(),
+            "RoomManager replay verification failed"
+        );
     }
-    assert!(
-        run_verify_cli(&verify_args).status.success(),
-        "RoomManager replay verification failed"
-    );
 
     mgr.shutdown_all();
+    Ok(S8RunCapture {
+        expect,
+        wan_delta_pkt,
+        leg_full_pkt,
+        wan_tick,
+        leg_tick,
+        same_tick,
+    })
+}
+
+#[test]
+fn test_b2_01_s8_room_manager_live_udp_both_capabilities_and_replay_verify() {
+    use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
+
+    let cap = run_s8_room_manager_scenario(
+        CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE,
+        true,
+        Duration::from_secs(2),
+        true,
+    )
+    .expect("S8 RoomManager live UDP WAN delta + legacy full snapshot + replay verify");
+    eprintln!(
+        "[S8 ok] K={}, wan_tick={}, leg_tick={}, same_tick={}",
+        cap.expect.k_baseline, cap.wan_tick, cap.leg_tick, cap.same_tick
+    );
+}
+
+#[test]
+fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
+    use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
+
+    // Control 1: remove ONLY CAP_DELTA_STATE from WAN join -> must fail due to absent delta.
+    let c1_err = run_s8_room_manager_scenario(
+        CAP_VERSIONED_OBSTACLES,
+        true,
+        Duration::from_millis(400),
+        false,
+    )
+    .expect_err("control 1 (no CAP_DELTA_STATE) must fail");
+    assert!(c1_err.contains("no valid WAN delta"), "unexpected control 1 error: {c1_err}");
+    eprintln!("[R-02 control 1 observed] {c1_err}");
+
+    // Control 2: send ack_snapshot_tick=0 from the start -> must fail due to no positive baseline.
+    let c2_err = run_s8_room_manager_scenario(
+        CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE,
+        false,
+        Duration::from_millis(400),
+        false,
+    )
+    .expect_err("control 2 (ack_snapshot_tick=0) must fail");
+    assert!(c2_err.contains("no valid WAN delta"), "unexpected control 2 error: {c2_err}");
+    eprintln!("[R-02 control 2 observed] {c2_err}");
+
+    // Capture a real valid S8 pair for packet-level negative controls 3-7.
+    let good = run_s8_room_manager_scenario(
+        CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE,
+        true,
+        Duration::from_secs(2),
+        false,
+    )
+    .expect("baseline valid S8 capture");
+
+    // Control 3: alter baseline_tick of observed WAN delta.
+    let mut bad_baseline = good.wan_delta_pkt.clone();
+    if let Some(server_packet::Payload::WorldState(ref mut ws)) = bad_baseline.payload {
+        ws.baseline_tick = good.expect.k_baseline + 1;
+    }
+    let c3_err = validate_s8_session_pair(&[bad_baseline], &[good.leg_full_pkt.clone()], &good.expect)
+        .expect_err("control 3 (altered baseline_tick) must fail");
+    assert!(c3_err.contains("diverged from confirmed K"), "unexpected control 3 error: {c3_err}");
+    eprintln!("[R-02 control 3 observed] {c3_err}");
+
+    // Control 4: swap assigned entity IDs between WAN and legacy players.
+    let mut swapped_expect = good.expect.clone();
+    std::mem::swap(&mut swapped_expect.wan_eid, &mut swapped_expect.leg_eid);
+    let c4_err = validate_s8_session_pair(
+        &[good.wan_delta_pkt.clone()],
+        &[good.leg_full_pkt.clone()],
+        &swapped_expect,
+    )
+    .expect_err("control 4 (swapped entity IDs) must fail");
+    assert!(c4_err.contains("incompatible"), "unexpected control 4 error: {c4_err}");
+    eprintln!("[R-02 control 4 observed] {c4_err}");
+
+    // Control 5: deliver delta to legacy client.
+    let mut leg_delta = good.leg_full_pkt.clone();
+    if let Some(server_packet::Payload::WorldState(ref mut ws)) = leg_delta.payload {
+        ws.is_delta = true;
+        ws.baseline_tick = good.expect.k_baseline;
+    }
+    let c5_err = validate_s8_session_pair(
+        &[good.wan_delta_pkt.clone()],
+        &[leg_delta],
+        &good.expect,
+    )
+    .expect_err("control 5 (delta delivered to legacy) must fail");
+    assert!(c5_err.contains("legacy client received delta"), "unexpected control 5 error: {c5_err}");
+    eprintln!("[R-02 control 5 observed] {c5_err}");
+
+    // Control 6: deliver only keyframes to WAN after confirmation.
+    let mut wan_only_kf = good.wan_delta_pkt.clone();
+    if let Some(server_packet::Payload::WorldState(ref mut ws)) = wan_only_kf.payload {
+        ws.is_delta = false;
+        ws.baseline_tick = 0;
+    }
+    let c6_err = validate_s8_session_pair(
+        &[wan_only_kf],
+        &[good.leg_full_pkt.clone()],
+        &good.expect,
+    )
+    .expect_err("control 6 (only keyframes to WAN) must fail");
+    assert!(c6_err.contains("no valid WAN delta"), "unexpected control 6 error: {c6_err}");
+    eprintln!("[R-02 control 6 observed] {c6_err}");
+
+    // Control 7: swap movement ACKs between sessions.
+    let mut wan_bad_ack = good.wan_delta_pkt.clone();
+    wan_bad_ack.ack_movement_sequence_id = 11;
+    let mut leg_bad_ack = good.leg_full_pkt.clone();
+    leg_bad_ack.ack_movement_sequence_id = 10;
+    let c7_err = validate_s8_session_pair(&[wan_bad_ack], &[leg_bad_ack], &good.expect)
+        .expect_err("control 7 (swapped movement ACKs) must fail");
+    assert!(c7_err.contains("swapped"), "unexpected control 7 error: {c7_err}");
+    eprintln!("[R-02 control 7 observed] {c7_err}");
 }
