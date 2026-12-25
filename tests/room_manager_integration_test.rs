@@ -8428,6 +8428,14 @@ enum ExpectedPositiveControl {
 }
 
 #[derive(Debug)]
+struct SilentDropWindow {
+    start: Instant,
+    control_timeout: Duration,
+    post_control_tail: Duration,
+    hard_timeout: Duration,
+}
+
+#[derive(Debug)]
 struct SilentDropClassifier {
     expected_server: SocketAddr,
     control: ExpectedPositiveControl,
@@ -8450,10 +8458,7 @@ impl SilentDropClassifier {
         allowed_session_scope: Option<(u64, u32)>,
         allow_obstacle_sync: bool,
         allow_fragments: bool,
-        start: Instant,
-        control_timeout: Duration,
-        post_control_tail: Duration,
-        hard_timeout: Duration,
+        window: SilentDropWindow,
     ) -> Self {
         Self {
             expected_server,
@@ -8465,9 +8470,9 @@ impl SilentDropClassifier {
             control_packet: None,
             control_count: 0,
             accepted_periodic_count: 0,
-            control_deadline: start + control_timeout,
-            post_control_tail,
-            hard_deadline: start + hard_timeout,
+            control_deadline: window.start + window.control_timeout,
+            post_control_tail: window.post_control_tail,
+            hard_deadline: window.start + window.hard_timeout,
         }
     }
 
@@ -8818,10 +8823,12 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
         None,
         false,
         false,
-        Instant::now(),
-        Duration::from_secs(2),
-        Duration::from_millis(180),
-        Duration::from_millis(2500),
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
     );
     c1.send_to(
         &encode_game_packet(1, 0, 0, join_intent("NoDefault", "", 0, "")),
@@ -8918,10 +8925,12 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
         Some((7, ep1)),
         false,
         false,
-        Instant::now(),
-        Duration::from_secs(2),
-        Duration::from_millis(180),
-        Duration::from_millis(2500),
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
     );
     c1.send_to(
         &encode_game_packet(300, 999, 0, join_intent("Ghost", "", 0, "")),
@@ -8955,10 +8964,12 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
         Some((7, ep2)),
         true,
         true,
-        Instant::now(),
-        Duration::from_secs(2),
-        Duration::from_millis(180),
-        Duration::from_millis(2500),
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
     );
     c2.send_to(&encode_game_packet(310, 7, stale_epoch, ping_intent(0)), server_addr)
         .unwrap();
@@ -9006,10 +9017,12 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
         Some((7, ep1)),
         false,
         false,
-        Instant::now(),
-        Duration::from_secs(2),
-        Duration::from_millis(50),
-        Duration::from_secs(2),
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(50),
+            hard_timeout: Duration::from_secs(2),
+        },
     );
     let c2_alive = SilentDropClassifier::new(
         server_addr,
@@ -9022,10 +9035,12 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
         Some((7, ep2)),
         true,
         true,
-        Instant::now(),
-        Duration::from_secs(2),
-        Duration::from_millis(50),
-        Duration::from_secs(2),
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(50),
+            hard_timeout: Duration::from_secs(2),
+        },
     );
     assert!(observe_udp_silent_drop(&c1, c1_alive).is_ok());
     assert!(observe_udp_silent_drop(&c2, c2_alive).is_ok());
@@ -9167,10 +9182,12 @@ fn test_b2_01_r01_silent_drop_classifier_matrix_and_live_negative_controls() {
             Some((7, 42)),
             false,
             false,
-            start,
-            Duration::from_secs(2),
-            Duration::from_millis(180),
-            Duration::from_millis(2500),
+            SilentDropWindow {
+                start,
+                control_timeout: Duration::from_secs(2),
+                post_control_tail: Duration::from_millis(180),
+                hard_timeout: Duration::from_millis(2500),
+            },
         )
     };
     let run_seq = |items: Vec<(Duration, SocketAddr, ServerPacket)>| -> Result<ServerPacket, String> {
@@ -9323,10 +9340,12 @@ fn test_b2_01_r01_silent_drop_classifier_matrix_and_live_negative_controls() {
         Some((7, ep)),
         false,
         false,
-        Instant::now(),
-        Duration::from_secs(2),
-        Duration::from_millis(180),
-        Duration::from_millis(2500),
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
     );
     client
         .send_to(&encode_game_packet(310, 7, ep, ping_intent(0)), server_addr)
@@ -9370,10 +9389,12 @@ fn test_b2_01_r01_silent_drop_classifier_matrix_and_live_negative_controls() {
         Some((7, ep2)),
         false,
         false,
-        Instant::now(),
-        Duration::from_secs(2),
-        Duration::from_millis(180),
-        Duration::from_millis(2500),
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
     );
     client2
         .send_to(
@@ -10156,8 +10177,12 @@ fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
     if let Some(server_packet::Payload::WorldState(ref mut ws)) = bad_baseline.payload {
         ws.baseline_tick = good.expect.k_baseline + 1;
     }
-    let c3_err = validate_s8_session_pair(&[bad_baseline], &[good.leg_full_pkt.clone()], &good.expect)
-        .expect_err("control 3 (altered baseline_tick) must fail");
+    let c3_err = validate_s8_session_pair(
+        &[bad_baseline],
+        std::slice::from_ref(&good.leg_full_pkt),
+        &good.expect,
+    )
+    .expect_err("control 3 (altered baseline_tick) must fail");
     assert!(c3_err.contains("diverged from confirmed K"), "unexpected control 3 error: {c3_err}");
     eprintln!("[R-02 control 3 observed] {c3_err}");
 
@@ -10165,8 +10190,8 @@ fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
     let mut swapped_expect = good.expect.clone();
     std::mem::swap(&mut swapped_expect.wan_eid, &mut swapped_expect.leg_eid);
     let c4_err = validate_s8_session_pair(
-        &[good.wan_delta_pkt.clone()],
-        &[good.leg_full_pkt.clone()],
+        std::slice::from_ref(&good.wan_delta_pkt),
+        std::slice::from_ref(&good.leg_full_pkt),
         &swapped_expect,
     )
     .expect_err("control 4 (swapped entity IDs) must fail");
@@ -10180,7 +10205,7 @@ fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
         ws.baseline_tick = good.expect.k_baseline;
     }
     let c5_err = validate_s8_session_pair(
-        &[good.wan_delta_pkt.clone()],
+        std::slice::from_ref(&good.wan_delta_pkt),
         &[leg_delta],
         &good.expect,
     )
@@ -10196,7 +10221,7 @@ fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
     }
     let c6_err = validate_s8_session_pair(
         &[wan_only_kf],
-        &[good.leg_full_pkt.clone()],
+        std::slice::from_ref(&good.leg_full_pkt),
         &good.expect,
     )
     .expect_err("control 6 (only keyframes to WAN) must fail");
