@@ -1291,6 +1291,188 @@ fn test_p11_room_and_zero_epoch_validation_and_legacy_compatibility() {
             .last_movement_sequence_id,
         Some(2)
     );
+
+    assert_r01_deterministic_invalid_epoch_ping_invariance();
+}
+
+fn assert_r01_deterministic_invalid_epoch_ping_invariance() {
+    let addr_v07: std::net::SocketAddr = "127.0.0.1:41201".parse().unwrap();
+    let addr_legacy: std::net::SocketAddr = "127.0.0.1:41202".parse().unwrap();
+    let mut inst = Instance::new(7, 30, 60, 42);
+    let t0 = Instant::now();
+
+    // Admit modern session and drain all handshake residuals.
+    let join_res = inst.apply_inbound_packet_at(
+        InboundClientPacket {
+            addr: addr_v07,
+            sequence_id: 1,
+            timestamp: 10,
+            room_id: 7,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: t0,
+            intent: join_intent("ModernR01", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
+        },
+        t0,
+    );
+    assert!(matches!(join_res, ApplyIntentResult::Ok(Some(_))));
+    let epoch = inst.get_session(&addr_v07).unwrap().session_epoch;
+    assert!(epoch > 0);
+    let _ = inst.drain_pending_responses();
+    let _ = inst.drain_pending_obstacle_chunks();
+    let _ = inst.drain_pending_pongs();
+    let _ = inst.drain_pending_session_events();
+
+    for tick in 1..=10u64 {
+        inst.tick_without_timeouts(tick).unwrap();
+    }
+
+    // Establish non-zero baseline and RTT at t1.
+    let t1 = t0 + Duration::from_secs(1);
+    let ping_pkt = |addr, room_id, session_epoch, seq, ack_tick, req_kf, rtt_us, at| {
+        InboundClientPacket {
+            addr,
+            sequence_id: seq,
+            timestamp: seq * 10,
+            room_id,
+            session_epoch,
+            ack_snapshot_tick: ack_tick,
+            request_keyframe: req_kf,
+            received_at: at,
+            intent: ClientIntent {
+                intent: Some(client_intent::Intent::Ping(PingIntent {
+                    client_rtt_us: rtt_us,
+                })),
+            },
+        }
+    };
+    assert!(matches!(
+        inst.apply_inbound_packet_at(ping_pkt(addr_v07, 7, epoch, 100, 4, false, 11_111, t1), t1),
+        ApplyIntentResult::Ok(None)
+    ));
+    let base_pongs = inst.drain_pending_pongs();
+    assert_eq!(base_pongs.len(), 1);
+    assert_eq!(base_pongs[0].pong.client_sequence_id, 100);
+    let _ = inst.drain_pending_session_events();
+    let _ = inst.drain_pending_responses();
+    let _ = inst.drain_pending_obstacle_chunks();
+
+    let s = inst.get_session(&addr_v07).unwrap();
+    assert_eq!(s.last_seen, t1);
+    assert_eq!(s.last_acked_snapshot_tick, 4);
+    assert_eq!(s.keyframe_floor_tick, 0);
+    assert_eq!(s.last_reported_rtt_us, Some(11_111));
+
+    // Invalid pings carrying state-mutating RTT, ACK, request_keyframe, and later timestamps.
+    let stale_epoch = if epoch == u32::MAX { 1 } else { epoch + 1 };
+    let t2 = t0 + Duration::from_secs(5);
+    let t3 = t0 + Duration::from_secs(7);
+    for (seq, rid, ep, ack, req_kf, rtt, at) in [
+        (310u64, 7u64, stale_epoch, 8u64, false, 22_222u32, t2),
+        (311u64, 7u64, 0u32, 9u64, true, 33_333u32, t3),
+        (319u64, 999u64, epoch, 9u64, true, 39_999u32, t3),
+    ] {
+        let res = inst.apply_inbound_packet_at(
+            ping_pkt(addr_v07, rid, ep, seq, ack, req_kf, rtt, at),
+            at,
+        );
+        assert!(matches!(res, ApplyIntentResult::Ok(None)), "invalid ping {seq} must be dropped");
+        assert!(inst.drain_pending_pongs().is_empty(), "invalid ping {seq} must queue no Pong");
+        assert!(
+            inst.drain_pending_responses().is_empty(),
+            "invalid ping {seq} must queue no ServerResponse"
+        );
+        assert!(
+            inst.drain_pending_session_events().is_empty(),
+            "invalid ping {seq} must emit no telemetry event"
+        );
+        assert!(
+            inst.drain_pending_obstacle_chunks().is_empty(),
+            "invalid ping {seq} must queue no obstacle chunk"
+        );
+        let sess = inst.get_session(&addr_v07).unwrap();
+        assert_eq!(sess.last_seen, t1, "invalid ping {seq} must not refresh last_seen");
+        assert_eq!(
+            sess.last_acked_snapshot_tick, 4,
+            "invalid ping {seq} must not mutate last_acked_snapshot_tick"
+        );
+        assert_eq!(
+            sess.keyframe_floor_tick, 0,
+            "invalid ping {seq} must not mutate keyframe_floor_tick"
+        );
+        assert_eq!(
+            sess.last_reported_rtt_us,
+            Some(11_111),
+            "invalid ping {seq} must not mutate last_reported_rtt_us"
+        );
+    }
+
+    // Valid control ping 312 produces exactly one Pong and mutates state as expected.
+    let t4 = t0 + Duration::from_secs(9);
+    assert!(matches!(
+        inst.apply_inbound_packet_at(ping_pkt(addr_v07, 7, epoch, 312, 8, false, 44_444, t4), t4),
+        ApplyIntentResult::Ok(None)
+    ));
+    let valid_pongs = inst.drain_pending_pongs();
+    assert_eq!(valid_pongs.len(), 1);
+    assert_eq!(valid_pongs[0].pong.client_sequence_id, 312);
+    assert_eq!(valid_pongs[0].session_epoch, epoch);
+    assert!(inst.drain_pending_responses().is_empty());
+    assert!(!inst.drain_pending_session_events().is_empty());
+    let sess_after = inst.get_session(&addr_v07).unwrap();
+    assert_eq!(sess_after.last_seen, t4);
+    assert_eq!(sess_after.last_acked_snapshot_tick, 8);
+    assert_eq!(sess_after.keyframe_floor_tick, 0);
+    assert_eq!(sess_after.last_reported_rtt_us, Some(44_444));
+
+    // Confirm valid request_keyframe=true mutates both baseline and floor (proving 311 would have).
+    assert!(matches!(
+        inst.apply_inbound_packet_at(ping_pkt(addr_v07, 7, epoch, 313, 0, true, 44_444, t4), t4),
+        ApplyIntentResult::Ok(None)
+    ));
+    let _ = inst.drain_pending_pongs();
+    let _ = inst.drain_pending_session_events();
+    let sess_kf = inst.get_session(&addr_v07).unwrap();
+    assert_eq!(sess_kf.last_acked_snapshot_tick, 0);
+    assert_eq!(sess_kf.keyframe_floor_tick, 11);
+
+    // Legacy zero-epoch path remains allowed for client_capabilities == 0 before seen_nonzero_epoch.
+    assert!(matches!(
+        inst.apply_inbound_packet_at(
+            InboundClientPacket {
+                addr: addr_legacy,
+                sequence_id: 1,
+                timestamp: 10,
+                room_id: 0,
+                session_epoch: 0,
+                ack_snapshot_tick: 0,
+                request_keyframe: false,
+                received_at: t0,
+                intent: join_intent("LegacyR01", "", 0, ""),
+            },
+            t0,
+        ),
+        ApplyIntentResult::Ok(Some(_))
+    ));
+    let _ = inst.drain_pending_responses();
+    let _ = inst.drain_pending_session_events();
+    let t5 = t0 + Duration::from_secs(2);
+    assert!(matches!(
+        inst.apply_inbound_packet_at(ping_pkt(addr_legacy, 0, 0, 400, 0, false, 7_777, t5), t5),
+        ApplyIntentResult::Ok(None)
+    ));
+    let leg_pongs = inst.drain_pending_pongs();
+    assert_eq!(leg_pongs.len(), 1);
+    assert_eq!(leg_pongs[0].pong.client_sequence_id, 400);
+    let leg_sess = inst.get_session(&addr_legacy).unwrap();
+    assert_eq!(leg_sess.last_seen, t5);
+    assert_eq!(leg_sess.last_reported_rtt_us, Some(7_777));
+}
+
+#[test]
+fn test_b2_01_r01_invalid_epoch_pings_preserve_session_state_and_queues() {
+    assert_r01_deterministic_invalid_epoch_ping_invariance();
 }
 
 #[test]

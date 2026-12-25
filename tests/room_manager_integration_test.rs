@@ -8342,17 +8342,392 @@ fn b2_01_validate_response_scope(
     Ok(())
 }
 
-fn b2_01_wait_for_pong(sock: &UdpSocket, expected_seq: u64, timeout: Duration) -> Option<ServerPacket> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(pkt) = recv_server_packet(sock, Duration::from_millis(40))
-            && let Some(server_packet::Payload::Pong(ref p)) = pkt.payload
-            && p.client_sequence_id == expected_seq
+enum UdpReadOutcome {
+    Packet {
+        src: SocketAddr,
+        packet: ServerPacket,
+    },
+    TimedOut,
+    DecodeError {
+        src: SocketAddr,
+        err: String,
+    },
+    IoError(io::Error),
+}
+
+struct ReadTimeoutGuard<'a> {
+    sock: &'a UdpSocket,
+    orig: Option<Duration>,
+}
+
+impl Drop for ReadTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.sock.set_read_timeout(self.orig);
+    }
+}
+
+fn recv_server_packet_checked(sock: &UdpSocket, timeout: Duration) -> UdpReadOutcome {
+    let orig = match sock.read_timeout() {
+        Ok(t) => t,
+        Err(e) => return UdpReadOutcome::IoError(e),
+    };
+    let effective_timeout = if timeout.is_zero() {
+        Duration::from_micros(1)
+    } else {
+        timeout
+    };
+    if let Err(e) = sock.set_read_timeout(Some(effective_timeout)) {
+        return UdpReadOutcome::IoError(e);
+    }
+    let _guard = ReadTimeoutGuard { sock, orig };
+    let mut buf = vec![0u8; 65_535];
+    match sock.recv_from(&mut buf) {
+        Ok((n, src)) => match ServerPacket::decode(&buf[..n]) {
+            Ok(packet) => UdpReadOutcome::Packet { src, packet },
+            Err(err) => UdpReadOutcome::DecodeError {
+                src,
+                err: err.to_string(),
+            },
+        },
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
         {
-            return Some(pkt);
+            UdpReadOutcome::TimedOut
+        }
+        Err(e) => UdpReadOutcome::IoError(e),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ExpectedPositiveControl {
+    Pong {
+        expected_seq: u64,
+        room_id: u64,
+        session_epoch: u32,
+        forbidden_seqs: Vec<u64>,
+    },
+    JoinSuccess {
+        expected_seq: u64,
+        expected_room_id: u64,
+        forbidden_seqs: Vec<u64>,
+    },
+}
+
+#[derive(Debug)]
+struct SilentDropClassifier {
+    expected_server: SocketAddr,
+    control: ExpectedPositiveControl,
+    allowed_session_scope: Option<(u64, u32)>,
+    allow_obstacle_sync: bool,
+    allow_fragments: bool,
+    first_control_at: Option<Instant>,
+    control_packet: Option<ServerPacket>,
+    control_count: usize,
+    accepted_periodic_count: usize,
+    control_deadline: Instant,
+    post_control_tail: Duration,
+    hard_deadline: Instant,
+}
+
+impl SilentDropClassifier {
+    fn new(
+        expected_server: SocketAddr,
+        control: ExpectedPositiveControl,
+        allowed_session_scope: Option<(u64, u32)>,
+        allow_obstacle_sync: bool,
+        allow_fragments: bool,
+        start: Instant,
+        control_timeout: Duration,
+        post_control_tail: Duration,
+        hard_timeout: Duration,
+    ) -> Self {
+        Self {
+            expected_server,
+            control,
+            allowed_session_scope,
+            allow_obstacle_sync,
+            allow_fragments,
+            first_control_at: None,
+            control_packet: None,
+            control_count: 0,
+            accepted_periodic_count: 0,
+            control_deadline: start + control_timeout,
+            post_control_tail,
+            hard_deadline: start + hard_timeout,
         }
     }
-    None
+
+    fn current_deadline(&self) -> Instant {
+        match self.first_control_at {
+            Some(t) => (t + self.post_control_tail).min(self.hard_deadline),
+            None => self.control_deadline.min(self.hard_deadline),
+        }
+    }
+
+    fn classify_datagram(
+        &mut self,
+        now: Instant,
+        src: SocketAddr,
+        pkt: ServerPacket,
+    ) -> Result<(), String> {
+        if src != self.expected_server {
+            return Err(format!(
+                "unexpected sender {src} (expected {})",
+                self.expected_server
+            ));
+        }
+        let Some(payload) = pkt.payload.as_ref() else {
+            return Err("received ServerPacket with missing payload".to_string());
+        };
+        match payload {
+            server_packet::Payload::WorldState(_) => {
+                if self.allowed_session_scope != Some((pkt.room_id, pkt.session_epoch)) {
+                    return Err(format!(
+                        "unexpected WorldState scope ({}/{}) expected {:?}",
+                        pkt.room_id, pkt.session_epoch, self.allowed_session_scope
+                    ));
+                }
+                self.accepted_periodic_count += 1;
+                Ok(())
+            }
+            server_packet::Payload::WorldStateFragment(_) => {
+                if !self.allow_fragments {
+                    return Err(format!(
+                        "unexpected WorldStateFragment in scenario (scope {}/{})",
+                        pkt.room_id, pkt.session_epoch
+                    ));
+                }
+                if self.allowed_session_scope != Some((pkt.room_id, pkt.session_epoch)) {
+                    return Err(format!(
+                        "unexpected WorldStateFragment scope ({}/{}) expected {:?}",
+                        pkt.room_id, pkt.session_epoch, self.allowed_session_scope
+                    ));
+                }
+                self.accepted_periodic_count += 1;
+                Ok(())
+            }
+            server_packet::Payload::ObstacleSync(_) => {
+                if !self.allow_obstacle_sync {
+                    return Err(format!(
+                        "unexpected ObstacleSync in scenario (scope {}/{})",
+                        pkt.room_id, pkt.session_epoch
+                    ));
+                }
+                if self.allowed_session_scope != Some((pkt.room_id, pkt.session_epoch)) {
+                    return Err(format!(
+                        "unexpected ObstacleSync scope ({}/{}) expected {:?}",
+                        pkt.room_id, pkt.session_epoch, self.allowed_session_scope
+                    ));
+                }
+                if pkt.ack_movement_sequence_id != 0 {
+                    return Err(format!(
+                        "non-zero ack_movement_sequence_id ({}) on ObstacleSync",
+                        pkt.ack_movement_sequence_id
+                    ));
+                }
+                self.accepted_periodic_count += 1;
+                Ok(())
+            }
+            server_packet::Payload::Pong(pong) => match &self.control {
+                ExpectedPositiveControl::JoinSuccess { .. } => Err(format!(
+                    "unexpected Pong (seq={}) while expecting JoinSuccess control",
+                    pong.client_sequence_id
+                )),
+                ExpectedPositiveControl::Pong {
+                    expected_seq,
+                    room_id,
+                    session_epoch,
+                    forbidden_seqs,
+                } => {
+                    if forbidden_seqs.contains(&pong.client_sequence_id)
+                        || forbidden_seqs.contains(&pkt.sequence_id)
+                    {
+                        return Err(format!(
+                            "forbidden Pong observed (outer_seq={}, client_sequence_id={}, scope={}/{})",
+                            pkt.sequence_id,
+                            pong.client_sequence_id,
+                            pkt.room_id,
+                            pkt.session_epoch
+                        ));
+                    }
+                    if pong.client_sequence_id != *expected_seq || pkt.sequence_id != *expected_seq
+                    {
+                        return Err(format!(
+                            "unexpected Pong sequence (outer_seq={}, client_sequence_id={}, expected={expected_seq})",
+                            pkt.sequence_id, pong.client_sequence_id
+                        ));
+                    }
+                    if pkt.room_id != *room_id
+                        || pkt.session_epoch != *session_epoch
+                        || pkt.ack_movement_sequence_id != 0
+                    {
+                        return Err(format!(
+                            "invalid Pong scope/ack (room={}, epoch={}, ack={}, expected={room_id}/{session_epoch}/0)",
+                            pkt.room_id, pkt.session_epoch, pkt.ack_movement_sequence_id
+                        ));
+                    }
+                    if self.first_control_at.is_none() {
+                        self.first_control_at = Some(now);
+                        self.control_packet = Some(pkt);
+                    }
+                    self.control_count += 1;
+                    Ok(())
+                }
+            },
+            server_packet::Payload::Response(resp) => match &self.control {
+                ExpectedPositiveControl::Pong { .. } => Err(format!(
+                    "forbidden ServerResponse observed (outer_seq={}, resp_seq={}, status='{}', scope={}/{})",
+                    pkt.sequence_id, resp.sequence_id, resp.status, pkt.room_id, pkt.session_epoch
+                )),
+                ExpectedPositiveControl::JoinSuccess {
+                    expected_seq,
+                    expected_room_id,
+                    forbidden_seqs,
+                } => {
+                    if forbidden_seqs.contains(&resp.sequence_id)
+                        || forbidden_seqs.contains(&pkt.sequence_id)
+                    {
+                        return Err(format!(
+                            "forbidden ServerResponse observed (outer_seq={}, resp_seq={}, status='{}', scope={}/{})",
+                            pkt.sequence_id,
+                            resp.sequence_id,
+                            resp.status,
+                            pkt.room_id,
+                            pkt.session_epoch
+                        ));
+                    }
+                    if resp.sequence_id != *expected_seq || pkt.sequence_id != *expected_seq {
+                        return Err(format!(
+                            "unexpected ServerResponse sequence (outer_seq={}, resp_seq={}, expected={expected_seq}, status='{}')",
+                            pkt.sequence_id, resp.sequence_id, resp.status
+                        ));
+                    }
+                    if pkt.ack_movement_sequence_id != 0
+                        || resp.status != "joined"
+                        || pkt.room_id != *expected_room_id
+                        || resp.room_id != *expected_room_id
+                        || pkt.session_epoch != resp.session_epoch
+                        || resp.session_epoch == 0
+                        || resp.entity_id == 0
+                        || resp.session_token.is_empty()
+                    {
+                        return Err(format!(
+                            "invalid JoinSuccess positive control (status='{}', outer_scope={}/{}, inner_scope={}/{}, ack={}, entity_id={}, has_token={})",
+                            resp.status,
+                            pkt.room_id,
+                            pkt.session_epoch,
+                            resp.room_id,
+                            resp.session_epoch,
+                            pkt.ack_movement_sequence_id,
+                            resp.entity_id,
+                            !resp.session_token.is_empty()
+                        ));
+                    }
+                    if self.first_control_at.is_none() {
+                        self.first_control_at = Some(now);
+                        self.allowed_session_scope = Some((resp.room_id, resp.session_epoch));
+                        self.control_packet = Some(pkt);
+                    }
+                    self.control_count += 1;
+                    Ok(())
+                }
+            },
+        }
+    }
+
+    fn finish(self) -> Result<ServerPacket, String> {
+        self.control_packet
+            .ok_or_else(|| "missing required positive control within observation window".to_string())
+    }
+}
+
+fn observe_udp_until_metric<F>(
+    sock: &UdpSocket,
+    classifier: &mut SilentDropClassifier,
+    metric_ready: F,
+    metric_name: &str,
+) -> Result<(), String>
+where
+    F: Fn() -> bool,
+{
+    loop {
+        let now = Instant::now();
+        let deadline = classifier.current_deadline();
+        if metric_ready() {
+            return Ok(());
+        }
+        if now >= deadline {
+            return Err(format!(
+                "timed out waiting for metric '{metric_name}' while observing silent drop"
+            ));
+        }
+        let step = deadline.saturating_duration_since(now).min(Duration::from_millis(20));
+        match recv_server_packet_checked(sock, step) {
+            UdpReadOutcome::Packet { src, packet } => {
+                classifier.classify_datagram(Instant::now(), src, packet)?;
+            }
+            UdpReadOutcome::TimedOut => {}
+            UdpReadOutcome::DecodeError { src, err } => {
+                return Err(format!("malformed datagram from {src}: {err}"));
+            }
+            UdpReadOutcome::IoError(err) => {
+                return Err(format!("UDP read error: {err}"));
+            }
+        }
+    }
+}
+
+fn observe_udp_silent_drop_with_metric<F>(
+    sock: &UdpSocket,
+    mut classifier: SilentDropClassifier,
+    metric_ready: Option<(F, &str)>,
+) -> Result<ServerPacket, String>
+where
+    F: Fn() -> bool,
+{
+    loop {
+        let now = Instant::now();
+        let deadline = classifier.current_deadline();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let step = if metric_ready.as_ref().is_some_and(|(f, _)| !f()) {
+            remaining.min(Duration::from_millis(20))
+        } else {
+            remaining
+        };
+        match recv_server_packet_checked(sock, step) {
+            UdpReadOutcome::Packet { src, packet } => {
+                classifier.classify_datagram(Instant::now(), src, packet)?;
+            }
+            UdpReadOutcome::TimedOut => {}
+            UdpReadOutcome::DecodeError { src, err } => {
+                return Err(format!("malformed datagram from {src}: {err}"));
+            }
+            UdpReadOutcome::IoError(err) => {
+                return Err(format!("UDP read error: {err}"));
+            }
+        }
+    }
+    if let Some((ready, name)) = metric_ready
+        && !ready()
+    {
+        return Err(format!(
+            "demux metric '{name}' did not increment within observation window"
+        ));
+    }
+    classifier.finish()
+}
+
+fn observe_udp_silent_drop(
+    sock: &UdpSocket,
+    classifier: SilentDropClassifier,
+) -> Result<ServerPacket, String> {
+    observe_udp_silent_drop_with_metric::<fn() -> bool>(sock, classifier, None)
 }
 
 #[test]
@@ -8416,22 +8791,39 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
     )
     .unwrap();
 
-    // 1. Silence: alias 0 without default room drops silently and increments unknown_room_dropped.
+    // 1. Silence: alias 0 without default room drops silently and increments unknown_room_dropped;
+    // keep the SAME collector open across room creation and the subsequent valid Join 10.
     let c1 = UdpSocket::bind("127.0.0.1:0").unwrap();
     let c2 = UdpSocket::bind("127.0.0.1:0").unwrap();
     let c3 = UdpSocket::bind("127.0.0.1:0").unwrap();
     let before_alias_drop = mgr.edge_metrics_snapshot().unknown_room_dropped;
+    let mut alias_collector = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::JoinSuccess {
+            expected_seq: 10,
+            expected_room_id: 7,
+            forbidden_seqs: vec![1],
+        },
+        None,
+        false,
+        false,
+        Instant::now(),
+        Duration::from_secs(2),
+        Duration::from_millis(180),
+        Duration::from_millis(2500),
+    );
     c1.send_to(
         &encode_game_packet(1, 0, 0, join_intent("NoDefault", "", 0, "")),
         server_addr,
     )
     .unwrap();
-    let dl = Instant::now() + Duration::from_millis(200);
-    while mgr.edge_metrics_snapshot().unknown_room_dropped <= before_alias_drop {
-        assert!(Instant::now() < dl, "expected unknown_room_dropped for alias without default");
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(wait_for_response(&c1, Duration::from_millis(120)).is_none());
+    observe_udp_until_metric(
+        &c1,
+        &mut alias_collector,
+        || mgr.edge_metrics_snapshot().unknown_room_dropped > before_alias_drop,
+        "unknown_room_dropped (alias 0 without default)",
+    )
+    .expect("alias 0 drop before creating room");
 
     // Create default room 7 with invite and capacity 2.
     mgr.create_room(RoomCreateSpec {
@@ -8446,13 +8838,14 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
     })
     .unwrap();
 
-    // 2. Success via alias 0 resolves to room_id=7.
+    // 2. Success via alias 0 resolves to room_id=7 inside the SAME collector.
     c1.send_to(
         &encode_game_packet(10, 0, 0, join_intent("C1", "", 0, "synthetic_s4_invite")),
         server_addr,
     )
     .unwrap();
-    let r1_pkt = wait_for_response(&c1, Duration::from_secs(2)).expect("c1 join via alias");
+    let r1_pkt = observe_udp_silent_drop(&c1, alias_collector)
+        .expect("c1 join 10 positive control after silent alias 0 drop");
     let (eid1, ep1, tok1) = match r1_pkt.payload.as_ref().unwrap() {
         server_packet::Payload::Response(r) => {
             assert_eq!(r.status, "joined");
@@ -8501,8 +8894,24 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
     };
     assert_ne!(eid1, eid2);
 
-    // 4. Silence: unknown room 999 with positive UDP delivery control on c1.
+    // 4. Silence: unknown room 999 with single collector and positive Pong 301 control on c1.
     let before_unknown = mgr.edge_metrics_snapshot().unknown_room_dropped;
+    let unknown_collector = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 301,
+            room_id: 7,
+            session_epoch: ep1,
+            forbidden_seqs: vec![300],
+        },
+        Some((7, ep1)),
+        false,
+        false,
+        Instant::now(),
+        Duration::from_secs(2),
+        Duration::from_millis(180),
+        Duration::from_millis(2500),
+    );
     c1.send_to(
         &encode_game_packet(300, 999, 0, join_intent("Ghost", "", 0, "")),
         server_addr,
@@ -8510,25 +8919,45 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
     .unwrap();
     c1.send_to(&encode_game_packet(301, 7, ep1, ping_intent(0)), server_addr)
         .unwrap();
-    let pong_ctrl = b2_01_wait_for_pong(&c1, 301, Duration::from_secs(2))
-        .expect("positive UDP control Pong for unknown room check");
+    let pong_ctrl = observe_udp_silent_drop_with_metric(
+        &c1,
+        unknown_collector,
+        Some((
+            || mgr.edge_metrics_snapshot().unknown_room_dropped > before_unknown,
+            "unknown_room_dropped (room 999)",
+        )),
+    )
+    .expect("unknown room 999 silent drop + Pong 301 positive control");
     assert_eq!(pong_ctrl.room_id, 7);
     assert_eq!(pong_ctrl.session_epoch, ep1);
-    assert!(mgr.edge_metrics_snapshot().unknown_room_dropped > before_unknown);
-    assert!(wait_for_response(&c1, Duration::from_millis(80)).is_none());
 
-    // 5. Silence: stale gameplay epoch (and epoch=0 on v0.7 session) with positive control.
-    c2.send_to(&encode_game_packet(310, 7, ep2.wrapping_add(99), ping_intent(0)), server_addr)
+    // 5. Silence: stale gameplay epoch (310) and zero epoch (311) on modern session with single collector.
+    let stale_epoch = if ep2 == u32::MAX { 1 } else { ep2 + 1 };
+    let epoch_collector = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 312,
+            room_id: 7,
+            session_epoch: ep2,
+            forbidden_seqs: vec![310, 311],
+        },
+        Some((7, ep2)),
+        true,
+        true,
+        Instant::now(),
+        Duration::from_secs(2),
+        Duration::from_millis(180),
+        Duration::from_millis(2500),
+    );
+    c2.send_to(&encode_game_packet(310, 7, stale_epoch, ping_intent(0)), server_addr)
         .unwrap();
     c2.send_to(&encode_game_packet(311, 7, 0, ping_intent(0)), server_addr)
         .unwrap();
     c2.send_to(&encode_game_packet(312, 7, ep2, ping_intent(0)), server_addr)
         .unwrap();
-    let pong_c2 = b2_01_wait_for_pong(&c2, 312, Duration::from_secs(2))
-        .expect("positive UDP control Pong for stale epoch check");
+    let pong_c2 = observe_udp_silent_drop(&c2, epoch_collector)
+        .expect("stale/zero epoch silent drop + Pong 312 positive control");
     assert_eq!(pong_c2.session_epoch, ep2);
-    assert!(b2_01_wait_for_pong(&c2, 310, Duration::from_millis(60)).is_none());
-    assert!(b2_01_wait_for_pong(&c2, 311, Duration::from_millis(60)).is_none());
 
     // 6. Full explicit room 7 -> Unbound (0/0), entity_id=0, empty token.
     c3.send_to(
@@ -8555,8 +8984,40 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
         .unwrap();
     c2.send_to(&encode_game_packet(511, 7, ep2, ping_intent(0)), server_addr)
         .unwrap();
-    assert!(b2_01_wait_for_pong(&c1, 510, Duration::from_secs(2)).is_some());
-    assert!(b2_01_wait_for_pong(&c2, 511, Duration::from_secs(2)).is_some());
+    let c1_alive = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 510,
+            room_id: 7,
+            session_epoch: ep1,
+            forbidden_seqs: vec![],
+        },
+        Some((7, ep1)),
+        false,
+        false,
+        Instant::now(),
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+        Duration::from_secs(2),
+    );
+    let c2_alive = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 511,
+            room_id: 7,
+            session_epoch: ep2,
+            forbidden_seqs: vec![],
+        },
+        Some((7, ep2)),
+        true,
+        true,
+        Instant::now(),
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+        Duration::from_secs(2),
+    );
+    assert!(observe_udp_silent_drop(&c1, c1_alive).is_ok());
+    assert!(observe_udp_silent_drop(&c2, c2_alive).is_ok());
 
     // 8. Asynchronous oversized state error on room 7 -> SessionBound (7, ep2, seq=tick).
     c2.send_to(
@@ -8653,6 +9114,274 @@ fn occ_like_error_template(seq: u64) -> ServerPacket {
             },
         )),
     }
+}
+
+#[test]
+fn test_b2_01_r01_silent_drop_classifier_matrix_and_live_negative_controls() {
+    use loci2d::network::packets::{Pong, WorldState};
+
+    let srv: SocketAddr = "127.0.0.1:49000".parse().unwrap();
+    let other_srv: SocketAddr = "127.0.0.1:49001".parse().unwrap();
+    let make_pong = |seq: u64, room_id: u64, epoch: u32| ServerPacket {
+        sequence_id: seq,
+        ack_movement_sequence_id: 0,
+        room_id,
+        session_epoch: epoch,
+        payload: Some(server_packet::Payload::Pong(Pong {
+            client_sequence_id: seq,
+            client_timestamp: 0,
+            server_tick: 1,
+            server_hold_us: 10,
+        })),
+    };
+    let make_ws = |tick: u64, room_id: u64, epoch: u32| ServerPacket {
+        sequence_id: tick,
+        ack_movement_sequence_id: 0,
+        room_id,
+        session_epoch: epoch,
+        payload: Some(server_packet::Payload::WorldState(WorldState {
+            tick,
+            ..Default::default()
+        })),
+    };
+    let make_cls = |start: Instant| {
+        SilentDropClassifier::new(
+            srv,
+            ExpectedPositiveControl::Pong {
+                expected_seq: 312,
+                room_id: 7,
+                session_epoch: 42,
+                forbidden_seqs: vec![310, 311],
+            },
+            Some((7, 42)),
+            false,
+            false,
+            start,
+            Duration::from_secs(2),
+            Duration::from_millis(180),
+            Duration::from_millis(2500),
+        )
+    };
+    let run_seq = |items: Vec<(Duration, SocketAddr, ServerPacket)>| -> Result<ServerPacket, String> {
+        let t0 = Instant::now();
+        let mut cls = make_cls(t0);
+        for (offset, src, pkt) in items {
+            cls.classify_datagram(t0 + offset, src, pkt)?;
+        }
+        cls.finish()
+    };
+
+    // 1. [312] -> accept
+    assert!(run_seq(vec![(Duration::from_millis(10), srv, make_pong(312, 7, 42))]).is_ok());
+
+    // 2. [310, 311, 312] -> reject at 310
+    let err = run_seq(vec![
+        (Duration::from_millis(10), srv, make_pong(310, 7, 42)),
+        (Duration::from_millis(20), srv, make_pong(311, 7, 42)),
+        (Duration::from_millis(30), srv, make_pong(312, 7, 42)),
+    ])
+    .unwrap_err();
+    assert!(err.contains("310"), "expected 310 in error: {err}");
+
+    // 3. [312, 310, 311] -> reject at 310 even after positive control
+    let err = run_seq(vec![
+        (Duration::from_millis(10), srv, make_pong(312, 7, 42)),
+        (Duration::from_millis(20), srv, make_pong(310, 7, 42)),
+        (Duration::from_millis(30), srv, make_pong(311, 7, 42)),
+    ])
+    .unwrap_err();
+    assert!(err.contains("310"), "expected 310 in error: {err}");
+
+    // 4. [311, 312, 310] -> reject at 311
+    let err = run_seq(vec![
+        (Duration::from_millis(10), srv, make_pong(311, 7, 42)),
+        (Duration::from_millis(20), srv, make_pong(312, 7, 42)),
+        (Duration::from_millis(30), srv, make_pong(310, 7, 42)),
+    ])
+    .unwrap_err();
+    assert!(err.contains("311"), "expected 311 in error: {err}");
+
+    // 5. [312, 312] -> accept valid duplicate WITHOUT extending deadline
+    {
+        let t0 = Instant::now();
+        let mut cls = make_cls(t0);
+        cls.classify_datagram(t0 + Duration::from_millis(10), srv, make_pong(312, 7, 42))
+            .unwrap();
+        let deadline_after_first = cls.current_deadline();
+        cls.classify_datagram(t0 + Duration::from_millis(120), srv, make_pong(312, 7, 42))
+            .unwrap();
+        assert_eq!(cls.current_deadline(), deadline_after_first);
+        assert!(cls.finish().is_ok());
+    }
+
+    // 6. [snapshot(tick=310), 312, snapshot(tick=312)] -> accept periodic snapshots without extending deadline
+    {
+        let t0 = Instant::now();
+        let mut cls = make_cls(t0);
+        cls.classify_datagram(t0 + Duration::from_millis(5), srv, make_ws(310, 7, 42))
+            .unwrap();
+        cls.classify_datagram(t0 + Duration::from_millis(10), srv, make_pong(312, 7, 42))
+            .unwrap();
+        let deadline_after_ctrl = cls.current_deadline();
+        cls.classify_datagram(t0 + Duration::from_millis(150), srv, make_ws(312, 7, 42))
+            .unwrap();
+        assert_eq!(cls.current_deadline(), deadline_after_ctrl);
+        assert_eq!(cls.accepted_periodic_count, 2);
+        assert!(cls.finish().is_ok());
+    }
+
+    // 7. [rejected: 310, 312] -> reject unexpected ServerResponse
+    let err = run_seq(vec![
+        (Duration::from_millis(10), srv, occ_like_error_template(310)),
+        (Duration::from_millis(20), srv, make_pong(312, 7, 42)),
+    ])
+    .unwrap_err();
+    assert!(err.contains("ServerResponse") && err.contains("310"), "unexpected error: {err}");
+
+    // 8. [312 with wrong epoch] -> reject invalid scope
+    let err = run_seq(vec![(Duration::from_millis(10), srv, make_pong(312, 7, 99))]).unwrap_err();
+    assert!(err.contains("scope") || err.contains("epoch"), "unexpected error: {err}");
+
+    // 9. [] -> reject missing positive control
+    let err = run_seq(vec![]).unwrap_err();
+    assert!(err.contains("missing required positive control"), "unexpected error: {err}");
+
+    // Extra integrity checks: wrong sender, invalid snapshot scope, missing payload.
+    assert!(run_seq(vec![(Duration::from_millis(5), other_srv, make_pong(312, 7, 42))]).is_err());
+    assert!(run_seq(vec![(Duration::from_millis(5), srv, make_ws(1, 7, 99))]).is_err());
+    assert!(
+        run_seq(vec![(
+            Duration::from_millis(5),
+            srv,
+            ServerPacket {
+                sequence_id: 1,
+                ack_movement_sequence_id: 0,
+                room_id: 7,
+                session_epoch: 42,
+                payload: None,
+            },
+        )])
+        .is_err()
+    );
+
+    // Live UDP negative controls against RoomManager reproducing the original false positives.
+    let dir = tempfile::tempdir().unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    mgr.create_room(RoomCreateSpec {
+        explicit_room_id: Some(7),
+        map_name: "r01_neg".into(),
+        access_token: Some("synthetic_r01_invite".into()),
+        set_default: true,
+        tick_rate: Some(60),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .send_to(
+            &encode_game_packet(1, 7, 0, join_intent("Neg", "", 0, "synthetic_r01_invite")),
+            server_addr,
+        )
+        .unwrap();
+    let join_pkt = wait_for_response(&client, Duration::from_secs(2)).expect("neg join");
+    let ep = match join_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => r.session_epoch,
+        _ => panic!("expected join response"),
+    };
+
+    // Live negative control A: send forbidden pings 310 & 311 with VALID epoch before 312.
+    let neg_epoch_cls = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 312,
+            room_id: 7,
+            session_epoch: ep,
+            forbidden_seqs: vec![310, 311],
+        },
+        Some((7, ep)),
+        false,
+        false,
+        Instant::now(),
+        Duration::from_secs(2),
+        Duration::from_millis(180),
+        Duration::from_millis(2500),
+    );
+    client
+        .send_to(&encode_game_packet(310, 7, ep, ping_intent(0)), server_addr)
+        .unwrap();
+    client
+        .send_to(&encode_game_packet(311, 7, ep, ping_intent(0)), server_addr)
+        .unwrap();
+    client
+        .send_to(&encode_game_packet(312, 7, ep, ping_intent(0)), server_addr)
+        .unwrap();
+    let neg_epoch_err = observe_udp_silent_drop(&client, neg_epoch_cls)
+        .expect_err("live negative control must catch forbidden valid-epoch Pong 310/311");
+    assert!(
+        neg_epoch_err.contains("forbidden Pong")
+            && (neg_epoch_err.contains("310") || neg_epoch_err.contains("311")),
+        "unexpected live negative control error: {neg_epoch_err}"
+    );
+    eprintln!("[R-01 negative control A observed] {neg_epoch_err}");
+
+    // Live negative control B: send join 300 to EXISTING room 7 (wrong invite -> rejected:) before Pong 301.
+    let client2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client2
+        .send_to(
+            &encode_game_packet(2, 7, 0, join_intent("Neg2", "", 0, "synthetic_r01_invite")),
+            server_addr,
+        )
+        .unwrap();
+    let j2 = wait_for_response(&client2, Duration::from_secs(2)).expect("neg2 join");
+    let ep2 = match j2.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => r.session_epoch,
+        _ => panic!("expected join2 response"),
+    };
+    let neg_resp_cls = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 301,
+            room_id: 7,
+            session_epoch: ep2,
+            forbidden_seqs: vec![300],
+        },
+        Some((7, ep2)),
+        false,
+        false,
+        Instant::now(),
+        Duration::from_secs(2),
+        Duration::from_millis(180),
+        Duration::from_millis(2500),
+    );
+    client2
+        .send_to(
+            &encode_game_packet(300, 7, 0, join_intent("BadJoin", "", 0, "wrong")),
+            server_addr,
+        )
+        .unwrap();
+    client2
+        .send_to(&encode_game_packet(301, 7, ep2, ping_intent(0)), server_addr)
+        .unwrap();
+    let neg_resp_err = observe_udp_silent_drop(&client2, neg_resp_cls)
+        .expect_err("live negative control must catch forbidden ServerResponse 300");
+    assert!(
+        neg_resp_err.contains("forbidden ServerResponse") && neg_resp_err.contains("300"),
+        "unexpected live negative control error: {neg_resp_err}"
+    );
+    eprintln!("[R-01 negative control B observed] {neg_resp_err}");
+
+    mgr.shutdown_all();
 }
 
 #[test]
