@@ -1,6 +1,6 @@
 # Phase 7 · B2-01 — Authoritative local player identity
 
-> **Status** — The ADR-0022 amendment and this plan were approved for implementation on `2026-12-25`. The review confirmed option C and its eight safeguards, incorporating [R-01](#r-01), [R-02](#r-02) and [R-03](#r-03). This PR covers documentation only. Server implementation and runtime verification follow in a separate PR based on updated `develop` after merge.
+> **Status** — The ADR-0022 amendment and this plan were approved for implementation on `2026-12-25` in [PR #91](https://github.com/Loci2D/loci2d/pull/91). The review confirmed option C and its eight safeguards, incorporating [R-01](#r-01), [R-02](#r-02) and [R-03](#r-03). [PR #93](https://github.com/Loci2D/loci2d/pull/93) merged the server change and S1–S8 tests into `develop` for `v0.7.1`. K1–K8 remain SDK work.
 >
 > **Decision** — [ADR-0022 amendment](../adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md#b2-01) · [PT-BR](../adr/pt/0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md#b2-01) · [ADR-0009](../adr/en/0009-simplified-authentication-and-auto-join-strategy.md) · [Phase 7 spec](phase7-multi-room-and-wan-spec.md)
 >

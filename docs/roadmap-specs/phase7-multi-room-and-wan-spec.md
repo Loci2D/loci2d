@@ -1,7 +1,7 @@
 # Phase 7 Specification: Multi-Instance Room Manager & WAN Playtest Readiness
 
 > **Status:** Accepted — Step 1 Protocol Contract Frozen via [ADR-0022](../adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md) & [ADR-0009 (2026-12-20 Amendment)](../adr/en/0009-simplified-authentication-and-auto-join-strategy.md)
-> **Server baseline** — `loci2d v0.7.0` published. The [B2-01 amendment](../adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md#b2-01) and [correction plan](phase7-b2-01-authoritative-entity-id-plan.md) were approved on `2026-12-25` for server `v0.7.1`. SDK and Arena delivery remain in Blocks 2 and 3.
+> **Server baseline** — `loci2d v0.7.0` delivered Block 1. [PR #93](https://github.com/Loci2D/loci2d/pull/93) implements the [B2-01 amendment](../adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md#b2-01) for server `v0.7.1`. The [correction plan](phase7-b2-01-authoritative-entity-id-plan.md) defines the SDK acceptance criteria for Block 2. Arena integration follows in Block 3.
 > **Prerequisite:** [Phase 6.5 Validation Report](../phase6.5-validation-report.md) (ADR-0015 pause lifted with documented caveats)
 > **Related Roadmap:** [roadmap.md](../roadmap.md#phase-7-multi-instance--room-management)
 
