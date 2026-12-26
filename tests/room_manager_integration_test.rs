@@ -76,10 +76,12 @@ fn disconnect_intent(reason: &str) -> ClientIntent {
     }
 }
 
-fn encode_game_packet(
+fn encode_game_packet_with_ack(
     seq: u64,
     room_id: u64,
     session_epoch: u32,
+    ack_snapshot_tick: u64,
+    request_keyframe: bool,
     intent: ClientIntent,
 ) -> Vec<u8> {
     GamePacket {
@@ -87,11 +89,20 @@ fn encode_game_packet(
         timestamp: 0,
         room_id,
         session_epoch,
-        ack_snapshot_tick: 0,
-        request_keyframe: false,
+        ack_snapshot_tick,
+        request_keyframe,
         intent: Some(intent),
     }
     .encode_to_vec()
+}
+
+fn encode_game_packet(
+    seq: u64,
+    room_id: u64,
+    session_epoch: u32,
+    intent: ClientIntent,
+) -> Vec<u8> {
+    encode_game_packet_with_ack(seq, room_id, session_epoch, 0, false, intent)
 }
 
 fn recv_server_packet(sock: &UdpSocket, timeout: Duration) -> Option<ServerPacket> {
@@ -834,6 +845,13 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
     let bad_resp = wait_for_response(&client_a, Duration::from_secs(2)).expect("explicit reject");
     assert_eq!(bad_resp.room_id, 0);
     assert_eq!(bad_resp.session_epoch, 0);
+    match bad_resp.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.entity_id, 0);
+            assert!(r.session_token.is_empty());
+        }
+        _ => panic!("expected response"),
+    }
 
     // Join Alice and Bob with valid invite.
     client_a
@@ -843,10 +861,11 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
         )
         .unwrap();
     let resp_a = wait_for_response(&client_a, Duration::from_secs(2)).unwrap();
-    let (tok_a, epoch_a) = match resp_a.payload.unwrap() {
-        server_packet::Payload::Response(r) => (r.session_token, r.session_epoch),
+    let (tok_a, epoch_a, eid_a) = match resp_a.payload.unwrap() {
+        server_packet::Payload::Response(r) => (r.session_token, r.session_epoch, r.entity_id),
         _ => panic!("expected response"),
     };
+    assert!(eid_a > 0);
 
     client_b
         .send_to(
@@ -855,10 +874,12 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
         )
         .unwrap();
     let resp_b = wait_for_response(&client_b, Duration::from_secs(2)).unwrap();
-    let epoch_b = match resp_b.payload.unwrap() {
-        server_packet::Payload::Response(r) => r.session_epoch,
+    let (epoch_b, eid_b) = match resp_b.payload.unwrap() {
+        server_packet::Payload::Response(r) => (r.session_epoch, r.entity_id),
         _ => panic!("expected response"),
     };
+    assert!(eid_b > 0);
+    assert_ne!(eid_b, eid_a);
 
     // R4-04 wire rejection on BOTH direct route and alias 0 route.
     for (seq, rid) in [(77, 1), (79, 0)] {
@@ -877,6 +898,7 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
                 assert!(r.status.starts_with("rejected:"));
                 assert!(r.session_token.is_empty());
                 assert_eq!(r.session_epoch, 0);
+                assert_eq!(r.entity_id, 0, "unbound rejection must not expose occupant entity_id");
                 assert!(!r.status.contains(&epoch_b.to_string()));
             }
             _ => panic!("expected ServerResponse"),
@@ -894,6 +916,7 @@ fn test_p1_3_playtest_profile_wire_rejection_and_r404_recovery() {
     match retry_pkt.payload.unwrap() {
         server_packet::Payload::Response(r) => {
             assert_eq!(r.status, "resumed");
+            assert_eq!(r.entity_id, eid_a);
             assert_ne!(r.session_epoch, epoch_a);
             assert_ne!(r.session_epoch, epoch_b);
         }
@@ -3230,10 +3253,11 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         )
         .unwrap();
     let resp_a1 = wait_for_response(&client, Duration::from_secs(2)).unwrap();
-    let epoch_a1 = match resp_a1.payload.unwrap() {
+    let (epoch_a1, eid_a1) = match resp_a1.payload.unwrap() {
         server_packet::Payload::Response(r) => {
             assert_eq!(r.status, "joined");
-            r.session_epoch
+            assert!(r.entity_id > 0);
+            (r.session_epoch, r.entity_id)
         }
         _ => panic!("expected response"),
     };
@@ -3253,7 +3277,10 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         .unwrap();
     let resp_b = wait_for_response(&client, Duration::from_secs(2)).unwrap();
     match resp_b.payload.unwrap() {
-        server_packet::Payload::Response(r) => assert_eq!(r.status, "joined"),
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.status, "joined");
+            assert!(r.entity_id > 0);
+        }
         _ => panic!("expected joined on B"),
     }
 
@@ -3280,7 +3307,11 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         .unwrap();
     let rej_old = wait_for_response(&client, Duration::from_secs(2)).unwrap();
     match rej_old.payload.unwrap() {
-        server_packet::Payload::Response(r) => assert!(r.status.starts_with("rejected:")),
+        server_packet::Payload::Response(r) => {
+            assert!(r.status.starts_with("rejected:"));
+            assert_eq!(r.entity_id, 0);
+            assert!(r.session_token.is_empty());
+        }
         _ => panic!("expected reject"),
     }
 
@@ -3292,13 +3323,15 @@ fn test_r05_matrix_1_same_socket_recycling_across_a_b_new_a() {
         )
         .unwrap();
     let resp_a2 = wait_for_response(&client, Duration::from_secs(2)).unwrap();
-    let epoch_a2 = match resp_a2.payload.unwrap() {
+    let (epoch_a2, eid_a2) = match resp_a2.payload.unwrap() {
         server_packet::Payload::Response(r) => {
             assert_eq!(r.status, "joined");
-            r.session_epoch
+            assert!(r.entity_id > 0);
+            (r.session_epoch, r.entity_id)
         }
         _ => panic!("expected joined on A2"),
     };
+    assert_eq!(eid_a2, eid_a1, "recycled room may reuse numeric entity_id");
     assert_ne!(epoch_a2, epoch_a1);
 
     // Inject stale packet carrying old epoch_a1 -> ignored with zero effect on A2 or B.
@@ -8280,4 +8313,3284 @@ fn test_r5_02_publication_wins_before_first_tick() {
     assert_eq!(joins.load(Ordering::Acquire), 1);
     assert_eq!(ticks.load(Ordering::Acquire), 0);
     assert!(!manager.should_exit_nonzero());
+}
+
+// ============================================================================
+// Phase 7 · B2-01 Server Scope Matrix (S4), Credentials (S6), RoomManager (S8)
+// ============================================================================
+
+fn b2_01_validate_response_scope(
+    pkt: &ServerPacket,
+    expected_room: u64,
+    expected_epoch: u32,
+    expect_success: bool,
+) -> Result<(), &'static str> {
+    if pkt.ack_movement_sequence_id != 0 {
+        return Err("non-zero ack_movement_sequence_id");
+    }
+    let Some(server_packet::Payload::Response(r)) = pkt.payload.as_ref() else {
+        return Err("missing ServerResponse");
+    };
+    if pkt.sequence_id != r.sequence_id {
+        return Err("sequence_id mismatch");
+    }
+    if pkt.room_id != r.room_id || pkt.session_epoch != r.session_epoch {
+        return Err("envelope/response scope mismatch");
+    }
+    if pkt.room_id != expected_room || pkt.session_epoch != expected_epoch {
+        return Err("unexpected room_id or session_epoch");
+    }
+    if (pkt.room_id == 0) != (pkt.session_epoch == 0) {
+        return Err("mixed zero/nonzero scope");
+    }
+    if expect_success {
+        if r.entity_id == 0 || r.session_token.is_empty() || r.session_epoch == 0 {
+            return Err("malformed success response");
+        }
+    } else if r.entity_id != 0 || !r.session_token.is_empty() {
+        return Err("malformed rejection/error response");
+    }
+    Ok(())
+}
+
+enum UdpReadOutcome {
+    Packet {
+        src: SocketAddr,
+        packet: ServerPacket,
+    },
+    TimedOut,
+    DecodeError {
+        src: SocketAddr,
+        err: String,
+    },
+    IoError(io::Error),
+}
+
+struct ReadTimeoutGuard<'a> {
+    sock: &'a UdpSocket,
+    orig: Option<Duration>,
+}
+
+impl Drop for ReadTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.sock.set_read_timeout(self.orig);
+    }
+}
+
+fn recv_server_packet_checked(sock: &UdpSocket, timeout: Duration) -> UdpReadOutcome {
+    let orig = match sock.read_timeout() {
+        Ok(t) => t,
+        Err(e) => return UdpReadOutcome::IoError(e),
+    };
+    let effective_timeout = if timeout.is_zero() {
+        Duration::from_micros(1)
+    } else {
+        timeout
+    };
+    if let Err(e) = sock.set_read_timeout(Some(effective_timeout)) {
+        return UdpReadOutcome::IoError(e);
+    }
+    let _guard = ReadTimeoutGuard { sock, orig };
+    let mut buf = vec![0u8; 65_535];
+    match sock.recv_from(&mut buf) {
+        Ok((n, src)) => match ServerPacket::decode(&buf[..n]) {
+            Ok(packet) => UdpReadOutcome::Packet { src, packet },
+            Err(err) => UdpReadOutcome::DecodeError {
+                src,
+                err: err.to_string(),
+            },
+        },
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            UdpReadOutcome::TimedOut
+        }
+        Err(e) => UdpReadOutcome::IoError(e),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ExpectedPositiveControl {
+    Pong {
+        expected_seq: u64,
+        room_id: u64,
+        session_epoch: u32,
+        forbidden_seqs: Vec<u64>,
+    },
+    JoinSuccess {
+        expected_seq: u64,
+        expected_room_id: u64,
+        forbidden_seqs: Vec<u64>,
+    },
+}
+
+#[derive(Debug)]
+struct SilentDropWindow {
+    start: Instant,
+    control_timeout: Duration,
+    post_control_tail: Duration,
+    hard_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasJoinPhase {
+    BeforeValidJoinSent,
+    AwaitingConfirmation {
+        provisional_scope: Option<(u64, u32)>,
+        provisional_snapshot_count: usize,
+    },
+    Confirmed {
+        room_id: u64,
+        session_epoch: u32,
+        entity_id: u64,
+    },
+}
+
+#[derive(Debug)]
+struct SilentDropClassifier {
+    expected_server: SocketAddr,
+    control: ExpectedPositiveControl,
+    alias_phase: Option<AliasJoinPhase>,
+    allowed_session_scope: Option<(u64, u32)>,
+    allow_obstacle_sync: bool,
+    allow_fragments: bool,
+    first_control_at: Option<Instant>,
+    control_packet: Option<ServerPacket>,
+    control_count: usize,
+    accepted_periodic_count: usize,
+    control_deadline: Instant,
+    post_control_tail: Duration,
+    hard_deadline: Instant,
+}
+
+impl SilentDropClassifier {
+    fn new(
+        expected_server: SocketAddr,
+        control: ExpectedPositiveControl,
+        allowed_session_scope: Option<(u64, u32)>,
+        allow_obstacle_sync: bool,
+        allow_fragments: bool,
+        window: SilentDropWindow,
+    ) -> Self {
+        let alias_phase = match &control {
+            ExpectedPositiveControl::JoinSuccess { .. } => {
+                Some(AliasJoinPhase::BeforeValidJoinSent)
+            }
+            ExpectedPositiveControl::Pong { .. } => None,
+        };
+        Self {
+            expected_server,
+            control,
+            alias_phase,
+            allowed_session_scope,
+            allow_obstacle_sync,
+            allow_fragments,
+            first_control_at: None,
+            control_packet: None,
+            control_count: 0,
+            accepted_periodic_count: 0,
+            control_deadline: window.start + window.control_timeout,
+            post_control_tail: window.post_control_tail,
+            hard_deadline: window.start + window.hard_timeout,
+        }
+    }
+
+    fn mark_valid_join_sent(&mut self) {
+        if let Some(AliasJoinPhase::BeforeValidJoinSent) = self.alias_phase {
+            self.alias_phase = Some(AliasJoinPhase::AwaitingConfirmation {
+                provisional_scope: None,
+                provisional_snapshot_count: 0,
+            });
+        } else {
+            panic!(
+                "mark_valid_join_sent called in invalid phase {:?}",
+                self.alias_phase
+            );
+        }
+    }
+
+    fn current_deadline(&self) -> Instant {
+        match self.first_control_at {
+            Some(t) => (t + self.post_control_tail).min(self.hard_deadline),
+            None => self.control_deadline.min(self.hard_deadline),
+        }
+    }
+
+    fn classify_datagram(
+        &mut self,
+        now: Instant,
+        src: SocketAddr,
+        pkt: ServerPacket,
+    ) -> Result<(), String> {
+        if src != self.expected_server {
+            return Err(format!(
+                "unexpected sender {src} (expected {})",
+                self.expected_server
+            ));
+        }
+        let Some(payload) = pkt.payload.as_ref() else {
+            return Err("received ServerPacket with missing payload".to_string());
+        };
+        match payload {
+            server_packet::Payload::WorldState(_) => match &mut self.alias_phase {
+                Some(AliasJoinPhase::BeforeValidJoinSent) => Err(format!(
+                    "unexpected WorldState ({}/{}) received before valid join was sent",
+                    pkt.room_id, pkt.session_epoch
+                )),
+                Some(AliasJoinPhase::AwaitingConfirmation {
+                    provisional_scope,
+                    provisional_snapshot_count,
+                }) => {
+                    let ExpectedPositiveControl::JoinSuccess {
+                        expected_room_id, ..
+                    } = &self.control
+                    else {
+                        unreachable!();
+                    };
+                    if pkt.room_id != *expected_room_id || pkt.session_epoch == 0 {
+                        return Err(format!(
+                            "invalid pending WorldState scope ({}/{}) expected room {expected_room_id} and positive epoch",
+                            pkt.room_id, pkt.session_epoch
+                        ));
+                    }
+                    if pkt.ack_movement_sequence_id != 0 {
+                        return Err(format!(
+                            "non-zero ack_movement_sequence_id ({}) on pending WorldState",
+                            pkt.ack_movement_sequence_id
+                        ));
+                    }
+                    let scope = (pkt.room_id, pkt.session_epoch);
+                    match provisional_scope {
+                        None => {
+                            *provisional_scope = Some(scope);
+                            *provisional_snapshot_count = 1;
+                        }
+                        Some(existing) if *existing == scope => {
+                            *provisional_snapshot_count += 1;
+                        }
+                        Some(existing) => {
+                            return Err(format!(
+                                "divergent pending WorldState scope ({}/{}) conflicts with provisional ({}/{})",
+                                scope.0, scope.1, existing.0, existing.1
+                            ));
+                        }
+                    }
+                    self.accepted_periodic_count += 1;
+                    Ok(())
+                }
+                Some(AliasJoinPhase::Confirmed {
+                    room_id,
+                    session_epoch,
+                    ..
+                }) => {
+                    if (pkt.room_id, pkt.session_epoch) != (*room_id, *session_epoch) {
+                        return Err(format!(
+                            "unexpected post-confirm WorldState scope ({}/{}) expected ({room_id}/{session_epoch})",
+                            pkt.room_id, pkt.session_epoch
+                        ));
+                    }
+                    self.accepted_periodic_count += 1;
+                    Ok(())
+                }
+                None => {
+                    if self.allowed_session_scope != Some((pkt.room_id, pkt.session_epoch)) {
+                        return Err(format!(
+                            "unexpected WorldState scope ({}/{}) expected {:?}",
+                            pkt.room_id, pkt.session_epoch, self.allowed_session_scope
+                        ));
+                    }
+                    self.accepted_periodic_count += 1;
+                    Ok(())
+                }
+            },
+            server_packet::Payload::WorldStateFragment(_) => {
+                if !self.allow_fragments {
+                    return Err(format!(
+                        "unexpected WorldStateFragment in scenario (scope {}/{})",
+                        pkt.room_id, pkt.session_epoch
+                    ));
+                }
+                if self.allowed_session_scope != Some((pkt.room_id, pkt.session_epoch)) {
+                    return Err(format!(
+                        "unexpected WorldStateFragment scope ({}/{}) expected {:?}",
+                        pkt.room_id, pkt.session_epoch, self.allowed_session_scope
+                    ));
+                }
+                self.accepted_periodic_count += 1;
+                Ok(())
+            }
+            server_packet::Payload::ObstacleSync(_) => {
+                if !self.allow_obstacle_sync {
+                    return Err(format!(
+                        "unexpected ObstacleSync in scenario (scope {}/{})",
+                        pkt.room_id, pkt.session_epoch
+                    ));
+                }
+                if self.allowed_session_scope != Some((pkt.room_id, pkt.session_epoch)) {
+                    return Err(format!(
+                        "unexpected ObstacleSync scope ({}/{}) expected {:?}",
+                        pkt.room_id, pkt.session_epoch, self.allowed_session_scope
+                    ));
+                }
+                if pkt.ack_movement_sequence_id != 0 {
+                    return Err(format!(
+                        "non-zero ack_movement_sequence_id ({}) on ObstacleSync",
+                        pkt.ack_movement_sequence_id
+                    ));
+                }
+                self.accepted_periodic_count += 1;
+                Ok(())
+            }
+            server_packet::Payload::Pong(pong) => match &self.control {
+                ExpectedPositiveControl::JoinSuccess { .. } => Err(format!(
+                    "unexpected Pong (seq={}) while expecting JoinSuccess control",
+                    pong.client_sequence_id
+                )),
+                ExpectedPositiveControl::Pong {
+                    expected_seq,
+                    room_id,
+                    session_epoch,
+                    forbidden_seqs,
+                } => {
+                    if forbidden_seqs.contains(&pong.client_sequence_id)
+                        || forbidden_seqs.contains(&pkt.sequence_id)
+                    {
+                        return Err(format!(
+                            "forbidden Pong observed (outer_seq={}, client_sequence_id={}, scope={}/{})",
+                            pkt.sequence_id,
+                            pong.client_sequence_id,
+                            pkt.room_id,
+                            pkt.session_epoch
+                        ));
+                    }
+                    if pong.client_sequence_id != *expected_seq || pkt.sequence_id != *expected_seq
+                    {
+                        return Err(format!(
+                            "unexpected Pong sequence (outer_seq={}, client_sequence_id={}, expected={expected_seq})",
+                            pkt.sequence_id, pong.client_sequence_id
+                        ));
+                    }
+                    if pkt.room_id != *room_id
+                        || pkt.session_epoch != *session_epoch
+                        || pkt.ack_movement_sequence_id != 0
+                    {
+                        return Err(format!(
+                            "invalid Pong scope/ack (room={}, epoch={}, ack={}, expected={room_id}/{session_epoch}/0)",
+                            pkt.room_id, pkt.session_epoch, pkt.ack_movement_sequence_id
+                        ));
+                    }
+                    if self.first_control_at.is_none() {
+                        self.first_control_at = Some(now);
+                        self.control_packet = Some(pkt);
+                    }
+                    self.control_count += 1;
+                    Ok(())
+                }
+            },
+            server_packet::Payload::Response(resp) => match &self.control {
+                ExpectedPositiveControl::Pong { .. } => Err(format!(
+                    "forbidden ServerResponse observed (outer_seq={}, resp_seq={}, status='{}', scope={}/{})",
+                    pkt.sequence_id, resp.sequence_id, resp.status, pkt.room_id, pkt.session_epoch
+                )),
+                ExpectedPositiveControl::JoinSuccess {
+                    expected_seq,
+                    expected_room_id,
+                    forbidden_seqs,
+                } => {
+                    if forbidden_seqs.contains(&resp.sequence_id)
+                        || forbidden_seqs.contains(&pkt.sequence_id)
+                    {
+                        return Err(format!(
+                            "forbidden ServerResponse observed (outer_seq={}, resp_seq={}, status='{}', scope={}/{})",
+                            pkt.sequence_id,
+                            resp.sequence_id,
+                            resp.status,
+                            pkt.room_id,
+                            pkt.session_epoch
+                        ));
+                    }
+                    if resp.sequence_id != *expected_seq || pkt.sequence_id != *expected_seq {
+                        return Err(format!(
+                            "unexpected ServerResponse sequence (outer_seq={}, resp_seq={}, expected={expected_seq}, status='{}')",
+                            pkt.sequence_id, resp.sequence_id, resp.status
+                        ));
+                    }
+                    if matches!(self.alias_phase, Some(AliasJoinPhase::BeforeValidJoinSent)) {
+                        return Err(format!(
+                            "premature ServerResponse (seq={}, status='{}') before valid join was sent",
+                            resp.sequence_id, resp.status
+                        ));
+                    }
+                    if pkt.ack_movement_sequence_id != 0
+                        || resp.status != "joined"
+                        || pkt.room_id != *expected_room_id
+                        || resp.room_id != *expected_room_id
+                        || pkt.session_epoch != resp.session_epoch
+                        || resp.session_epoch == 0
+                        || resp.entity_id == 0
+                        || resp.session_token.is_empty()
+                    {
+                        return Err(format!(
+                            "invalid JoinSuccess positive control (status='{}', outer_scope={}/{}, inner_scope={}/{}, ack={}, entity_id={}, has_token={})",
+                            resp.status,
+                            pkt.room_id,
+                            pkt.session_epoch,
+                            resp.room_id,
+                            resp.session_epoch,
+                            pkt.ack_movement_sequence_id,
+                            resp.entity_id,
+                            !resp.session_token.is_empty()
+                        ));
+                    }
+                    match self.alias_phase {
+                        Some(AliasJoinPhase::AwaitingConfirmation {
+                            provisional_scope, ..
+                        }) => {
+                            if let Some(prov) = provisional_scope
+                                && prov != (resp.room_id, resp.session_epoch)
+                            {
+                                return Err(format!(
+                                    "JoinSuccess scope ({}/{}) conflicts with provisional WorldState scope ({}/{})",
+                                    resp.room_id, resp.session_epoch, prov.0, prov.1
+                                ));
+                            }
+                            self.alias_phase = Some(AliasJoinPhase::Confirmed {
+                                room_id: resp.room_id,
+                                session_epoch: resp.session_epoch,
+                                entity_id: resp.entity_id,
+                            });
+                            self.first_control_at = Some(now);
+                            self.allowed_session_scope = Some((resp.room_id, resp.session_epoch));
+                            self.control_packet = Some(pkt);
+                            self.control_count += 1;
+                            Ok(())
+                        }
+                        Some(AliasJoinPhase::Confirmed {
+                            room_id,
+                            session_epoch,
+                            entity_id,
+                        }) => {
+                            let orig_token_matches = self
+                                .control_packet
+                                .as_ref()
+                                .and_then(|p| match p.payload.as_ref() {
+                                    Some(server_packet::Payload::Response(orig)) => {
+                                        Some(orig.session_token == resp.session_token)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(false);
+                            if (resp.room_id, resp.session_epoch) != (room_id, session_epoch) {
+                                return Err(format!(
+                                    "conflicting duplicate JoinSuccess scope ({}/{}) expected ({room_id}/{session_epoch})",
+                                    resp.room_id, resp.session_epoch
+                                ));
+                            }
+                            if resp.entity_id != entity_id {
+                                return Err(format!(
+                                    "conflicting duplicate JoinSuccess entity_id ({}) expected ({entity_id})",
+                                    resp.entity_id
+                                ));
+                            }
+                            if !orig_token_matches {
+                                return Err(
+                                    "conflicting duplicate JoinSuccess session_token mismatch (redacted)"
+                                        .to_string(),
+                                );
+                            }
+                            self.control_count += 1;
+                            Ok(())
+                        }
+                        Some(AliasJoinPhase::BeforeValidJoinSent) | None => unreachable!(),
+                    }
+                }
+            },
+        }
+    }
+
+    fn finish(self) -> Result<ServerPacket, String> {
+        self.control_packet
+            .ok_or_else(|| "missing required positive control within observation window".to_string())
+    }
+}
+
+fn observe_udp_until_metric<F>(
+    sock: &UdpSocket,
+    classifier: &mut SilentDropClassifier,
+    metric_ready: F,
+    metric_name: &str,
+) -> Result<(), String>
+where
+    F: Fn() -> bool,
+{
+    loop {
+        let now = Instant::now();
+        let deadline = classifier.current_deadline();
+        if metric_ready() {
+            return Ok(());
+        }
+        if now >= deadline {
+            return Err(format!(
+                "timed out waiting for metric '{metric_name}' while observing silent drop"
+            ));
+        }
+        let step = deadline.saturating_duration_since(now).min(Duration::from_millis(20));
+        match recv_server_packet_checked(sock, step) {
+            UdpReadOutcome::Packet { src, packet } => {
+                classifier.classify_datagram(Instant::now(), src, packet)?;
+            }
+            UdpReadOutcome::TimedOut => {}
+            UdpReadOutcome::DecodeError { src, err } => {
+                return Err(format!("malformed datagram from {src}: {err}"));
+            }
+            UdpReadOutcome::IoError(err) => {
+                return Err(format!("UDP read error: {err}"));
+            }
+        }
+    }
+}
+
+fn observe_udp_silent_drop_with_metric<F>(
+    sock: &UdpSocket,
+    mut classifier: SilentDropClassifier,
+    metric_ready: Option<(F, &str)>,
+) -> Result<ServerPacket, String>
+where
+    F: Fn() -> bool,
+{
+    loop {
+        let now = Instant::now();
+        let deadline = classifier.current_deadline();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let step = if metric_ready.as_ref().is_some_and(|(f, _)| !f()) {
+            remaining.min(Duration::from_millis(20))
+        } else {
+            remaining
+        };
+        match recv_server_packet_checked(sock, step) {
+            UdpReadOutcome::Packet { src, packet } => {
+                classifier.classify_datagram(Instant::now(), src, packet)?;
+            }
+            UdpReadOutcome::TimedOut => {}
+            UdpReadOutcome::DecodeError { src, err } => {
+                return Err(format!("malformed datagram from {src}: {err}"));
+            }
+            UdpReadOutcome::IoError(err) => {
+                return Err(format!("UDP read error: {err}"));
+            }
+        }
+    }
+    if let Some((ready, name)) = metric_ready
+        && !ready()
+    {
+        return Err(format!(
+            "demux metric '{name}' did not increment within observation window"
+        ));
+    }
+    classifier.finish()
+}
+
+fn observe_udp_silent_drop(
+    sock: &UdpSocket,
+    classifier: SilentDropClassifier,
+) -> Result<ServerPacket, String> {
+    observe_udp_silent_drop_with_metric::<fn() -> bool>(sock, classifier, None)
+}
+
+#[test]
+fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
+    use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("s4_scope.lua");
+    std::fs::write(
+        &script_path,
+        r#"
+        function on_move_intent(entity_id, dx, dy)
+            if Loci.get_global("reject_move") == "true" then
+                return false, "move_blocked"
+            end
+            Loci.Commands.set_velocity(entity_id, { x = dx, y = dy })
+            return true
+        end
+        function on_action(entity_id, ability_id, dx, dy)
+            if ability_id == 99 then
+                Loci.Commands.set_global("huge_state", string.rep("z", 75000))
+                return true
+            end
+            return true
+        end
+    "#,
+    )
+    .unwrap();
+    let fatal_script = dir.path().join("s4_fatal.lua");
+    std::fs::write(
+        &fatal_script,
+        r#"
+        local joined = false
+        local countdown = 0
+        function on_player_join(entity_id)
+            joined = true
+            return true
+        end
+        function on_tick(t)
+            if joined then
+                countdown = countdown + 1
+                if countdown >= 2 then
+                    error("s4_fatal_boom")
+                end
+            end
+        end
+    "#,
+    )
+    .unwrap();
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            default_max_players: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Silence: alias 0 without default room drops silently and increments unknown_room_dropped;
+    // keep the SAME collector open across room creation and the subsequent valid Join 10.
+    let c1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c3 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let before_alias_drop = mgr.edge_metrics_snapshot().unknown_room_dropped;
+    let mut alias_collector = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::JoinSuccess {
+            expected_seq: 10,
+            expected_room_id: 7,
+            forbidden_seqs: vec![1],
+        },
+        None,
+        false,
+        false,
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
+    );
+    c1.send_to(
+        &encode_game_packet(1, 0, 0, join_intent("NoDefault", "", 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    observe_udp_until_metric(
+        &c1,
+        &mut alias_collector,
+        || mgr.edge_metrics_snapshot().unknown_room_dropped > before_alias_drop,
+        "unknown_room_dropped (alias 0 without default)",
+    )
+    .expect("alias 0 drop before creating room");
+
+    // Create default room 7 with invite and capacity 2.
+    mgr.create_room(RoomCreateSpec {
+        explicit_room_id: Some(7),
+        map_name: "s4_room".into(),
+        script_path: Some(script_path.to_str().unwrap().to_string()),
+        access_token: Some("synthetic_s4_invite".into()),
+        max_players: Some(2),
+        set_default: true,
+        tick_rate: Some(60),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 2. Success via alias 0 resolves to room_id=7 inside the SAME collector.
+    c1.send_to(
+        &encode_game_packet(10, 0, 0, join_intent("C1", "", 0, "synthetic_s4_invite")),
+        server_addr,
+    )
+    .unwrap();
+    alias_collector.mark_valid_join_sent();
+    let r1_pkt = observe_udp_silent_drop(&c1, alias_collector)
+        .expect("c1 join 10 positive control after silent alias 0 drop");
+    let (eid1, ep1, tok1) = match r1_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.status, "joined");
+            assert_eq!(r.sequence_id, 10);
+            assert_eq!(r1_pkt.room_id, 7);
+            assert_eq!(b2_01_validate_response_scope(&r1_pkt, 7, r.session_epoch, true), Ok(()));
+            (r.entity_id, r.session_epoch, r.session_token.clone())
+        }
+        _ => panic!("expected c1 response"),
+    };
+
+    // 3. Invalid invite on explicit room 7 -> Unbound (0/0), entity_id=0, empty token; then retry succeeds.
+    c2.send_to(
+        &encode_game_packet(200, 7, 0, join_intent("C2", "", CAP_DELTA_STATE | CAP_VERSIONED_OBSTACLES, "wrong")),
+        server_addr,
+    )
+    .unwrap();
+    let bad_inv_pkt = wait_for_response(&c2, Duration::from_secs(2)).expect("bad invite rej");
+    assert_eq!(b2_01_validate_response_scope(&bad_inv_pkt, 0, 0, false), Ok(()));
+    assert_eq!(bad_inv_pkt.sequence_id, 200);
+
+    c2.send_to(
+        &encode_game_packet(
+            201,
+            7,
+            0,
+            join_intent(
+                "C2",
+                "",
+                CAP_DELTA_STATE | CAP_VERSIONED_OBSTACLES,
+                "synthetic_s4_invite",
+            ),
+        ),
+        server_addr,
+    )
+    .unwrap();
+    let r2_pkt = wait_for_response(&c2, Duration::from_secs(2)).expect("c2 join explicit");
+    let (eid2, ep2) = match r2_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(r.status, "joined");
+            assert_eq!(r.sequence_id, 201);
+            assert_eq!(b2_01_validate_response_scope(&r2_pkt, 7, r.session_epoch, true), Ok(()));
+            (r.entity_id, r.session_epoch)
+        }
+        _ => panic!("expected c2 response"),
+    };
+    assert_ne!(eid1, eid2);
+
+    // 4. Silence: unknown room 999 with single collector and positive Pong 301 control on c1.
+    let before_unknown = mgr.edge_metrics_snapshot().unknown_room_dropped;
+    let unknown_collector = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 301,
+            room_id: 7,
+            session_epoch: ep1,
+            forbidden_seqs: vec![300],
+        },
+        Some((7, ep1)),
+        false,
+        false,
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
+    );
+    c1.send_to(
+        &encode_game_packet(300, 999, 0, join_intent("Ghost", "", 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    c1.send_to(&encode_game_packet(301, 7, ep1, ping_intent(0)), server_addr)
+        .unwrap();
+    let pong_ctrl = observe_udp_silent_drop_with_metric(
+        &c1,
+        unknown_collector,
+        Some((
+            || mgr.edge_metrics_snapshot().unknown_room_dropped > before_unknown,
+            "unknown_room_dropped (room 999)",
+        )),
+    )
+    .expect("unknown room 999 silent drop + Pong 301 positive control");
+    assert_eq!(pong_ctrl.room_id, 7);
+    assert_eq!(pong_ctrl.session_epoch, ep1);
+
+    // 5. Silence: stale gameplay epoch (310) and zero epoch (311) on modern session with single collector.
+    let stale_epoch = if ep2 == u32::MAX { 1 } else { ep2 + 1 };
+    let epoch_collector = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 312,
+            room_id: 7,
+            session_epoch: ep2,
+            forbidden_seqs: vec![310, 311],
+        },
+        Some((7, ep2)),
+        true,
+        true,
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
+    );
+    c2.send_to(&encode_game_packet(310, 7, stale_epoch, ping_intent(0)), server_addr)
+        .unwrap();
+    c2.send_to(&encode_game_packet(311, 7, 0, ping_intent(0)), server_addr)
+        .unwrap();
+    c2.send_to(&encode_game_packet(312, 7, ep2, ping_intent(0)), server_addr)
+        .unwrap();
+    let pong_c2 = observe_udp_silent_drop(&c2, epoch_collector)
+        .expect("stale/zero epoch silent drop + Pong 312 positive control");
+    assert_eq!(pong_c2.session_epoch, ep2);
+
+    // 6. Full explicit room 7 -> Unbound (0/0), entity_id=0, empty token.
+    c3.send_to(
+        &encode_game_packet(400, 7, 0, join_intent("C3", "", 0, "synthetic_s4_invite")),
+        server_addr,
+    )
+    .unwrap();
+    let full_pkt = wait_for_response(&c3, Duration::from_secs(2)).expect("full room rej");
+    assert_eq!(b2_01_validate_response_scope(&full_pkt, 0, 0, false), Ok(()));
+    assert_eq!(full_pkt.sequence_id, 400);
+
+    // 7. Rebind to occupied address (explicit room 7 and alias 0) -> Unbound (0/0), both sessions stay alive.
+    for (seq, rid) in [(500, 7), (501, 0)] {
+        c2.send_to(
+            &encode_game_packet(seq, rid, 0, join_intent("C1", &tok1, 0, "")),
+            server_addr,
+        )
+        .unwrap();
+        let occ_pkt = wait_for_response(&c2, Duration::from_secs(2)).expect("occupied addr rej");
+        assert_eq!(b2_01_validate_response_scope(&occ_pkt, 0, 0, false), Ok(()));
+        assert_eq!(occ_pkt.sequence_id, seq);
+    }
+    c1.send_to(&encode_game_packet(510, 7, ep1, ping_intent(0)), server_addr)
+        .unwrap();
+    c2.send_to(&encode_game_packet(511, 7, ep2, ping_intent(0)), server_addr)
+        .unwrap();
+    let c1_alive = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 510,
+            room_id: 7,
+            session_epoch: ep1,
+            forbidden_seqs: vec![],
+        },
+        Some((7, ep1)),
+        false,
+        false,
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(50),
+            hard_timeout: Duration::from_secs(2),
+        },
+    );
+    let c2_alive = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 511,
+            room_id: 7,
+            session_epoch: ep2,
+            forbidden_seqs: vec![],
+        },
+        Some((7, ep2)),
+        true,
+        true,
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(50),
+            hard_timeout: Duration::from_secs(2),
+        },
+    );
+    assert!(observe_udp_silent_drop(&c1, c1_alive).is_ok());
+    assert!(observe_udp_silent_drop(&c2, c2_alive).is_ok());
+
+    // 8. Asynchronous oversized state error on room 7 -> SessionBound (7, ep2, seq=tick).
+    c2.send_to(
+        &encode_game_packet(
+            600,
+            7,
+            ep2,
+            ClientIntent {
+                intent: Some(client_intent::Intent::Action(ActionIntent {
+                    ability_id: 99,
+                    target_direction: None,
+                })),
+            },
+        ),
+        server_addr,
+    )
+    .unwrap();
+    let async_err = wait_for_response(&c2, Duration::from_secs(2)).expect("oversized state error");
+    assert_eq!(b2_01_validate_response_scope(&async_err, 7, ep2, false), Ok(()));
+    if let Some(server_packet::Payload::Response(r)) = async_err.payload.as_ref() {
+        assert!(r.status.starts_with("error:"));
+    }
+
+    // 9. Negative controls: injected entity_id, token, mixed scope, and envelope mismatch MUST fail validator.
+    let mut bad_id = occ_like_error_template(500);
+    if let Some(server_packet::Payload::Response(ref mut r)) = bad_id.payload {
+        r.entity_id = eid1;
+    }
+    assert!(b2_01_validate_response_scope(&bad_id, 0, 0, false).is_err());
+
+    let mut bad_tok = occ_like_error_template(500);
+    if let Some(server_packet::Payload::Response(ref mut r)) = bad_tok.payload {
+        r.session_token = "synthetic_leaked".to_string();
+    }
+    assert!(b2_01_validate_response_scope(&bad_tok, 0, 0, false).is_err());
+
+    let mut mixed_scope = occ_like_error_template(500);
+    mixed_scope.room_id = 7;
+    if let Some(server_packet::Payload::Response(ref mut r)) = mixed_scope.payload {
+        r.room_id = 7;
+    }
+    assert!(b2_01_validate_response_scope(&mixed_scope, 7, 0, false).is_err());
+
+    let mut mismatch = occ_like_error_template(500);
+    mismatch.room_id = 7;
+    assert!(b2_01_validate_response_scope(&mismatch, 0, 0, false).is_err());
+
+    // 10. Fatal simulation disconnect on separate room 8 -> SessionBound (8, ep8), entity_id=0.
+    mgr.create_room(RoomCreateSpec {
+        explicit_room_id: Some(8),
+        map_name: "s4_fatal".into(),
+        script_path: Some(fatal_script.to_str().unwrap().to_string()),
+        tick_rate: Some(60),
+        ..Default::default()
+    })
+    .unwrap();
+    let cf = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cf.send_to(
+        &encode_game_packet(700, 8, 0, join_intent("FatalUser", "", 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    let rf_pkt = wait_for_response(&cf, Duration::from_secs(2)).expect("cf join");
+    let ep_f = match rf_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(b2_01_validate_response_scope(&rf_pkt, 8, r.session_epoch, true), Ok(()));
+            r.session_epoch
+        }
+        _ => panic!("expected cf join response"),
+    };
+    let fatal_pkt = wait_for_response(&cf, Duration::from_secs(2)).expect("fatal disconnect");
+    assert_eq!(b2_01_validate_response_scope(&fatal_pkt, 8, ep_f, false), Ok(()));
+    if let Some(server_packet::Payload::Response(r)) = fatal_pkt.payload.as_ref() {
+        assert_eq!(r.status, "Disconnect: Server Error");
+    }
+
+    mgr.shutdown_all();
+}
+
+fn occ_like_error_template(seq: u64) -> ServerPacket {
+    ServerPacket {
+        sequence_id: seq,
+        ack_movement_sequence_id: 0,
+        room_id: 0,
+        session_epoch: 0,
+        payload: Some(server_packet::Payload::Response(
+            loci2d::network::packets::ServerResponse {
+                sequence_id: seq,
+                status: "rejected: occupied".to_string(),
+                session_token: String::new(),
+                room_id: 0,
+                session_epoch: 0,
+                entity_id: 0,
+            },
+        )),
+    }
+}
+
+#[test]
+fn test_b2_01_r01_silent_drop_classifier_matrix_and_live_negative_controls() {
+    use loci2d::network::packets::{Pong, WorldState};
+
+    let srv: SocketAddr = "127.0.0.1:49000".parse().unwrap();
+    let other_srv: SocketAddr = "127.0.0.1:49001".parse().unwrap();
+    let make_pong = |seq: u64, room_id: u64, epoch: u32| ServerPacket {
+        sequence_id: seq,
+        ack_movement_sequence_id: 0,
+        room_id,
+        session_epoch: epoch,
+        payload: Some(server_packet::Payload::Pong(Pong {
+            client_sequence_id: seq,
+            client_timestamp: 0,
+            server_tick: 1,
+            server_hold_us: 10,
+        })),
+    };
+    let make_ws = |tick: u64, room_id: u64, epoch: u32| ServerPacket {
+        sequence_id: tick,
+        ack_movement_sequence_id: 0,
+        room_id,
+        session_epoch: epoch,
+        payload: Some(server_packet::Payload::WorldState(WorldState {
+            tick,
+            ..Default::default()
+        })),
+    };
+    let make_cls = |start: Instant| {
+        SilentDropClassifier::new(
+            srv,
+            ExpectedPositiveControl::Pong {
+                expected_seq: 312,
+                room_id: 7,
+                session_epoch: 42,
+                forbidden_seqs: vec![310, 311],
+            },
+            Some((7, 42)),
+            false,
+            false,
+            SilentDropWindow {
+                start,
+                control_timeout: Duration::from_secs(2),
+                post_control_tail: Duration::from_millis(180),
+                hard_timeout: Duration::from_millis(2500),
+            },
+        )
+    };
+    let run_seq = |items: Vec<(Duration, SocketAddr, ServerPacket)>| -> Result<ServerPacket, String> {
+        let t0 = Instant::now();
+        let mut cls = make_cls(t0);
+        for (offset, src, pkt) in items {
+            cls.classify_datagram(t0 + offset, src, pkt)?;
+        }
+        cls.finish()
+    };
+
+    // 1. [312] -> accept
+    assert!(run_seq(vec![(Duration::from_millis(10), srv, make_pong(312, 7, 42))]).is_ok());
+
+    // 2. [310, 311, 312] -> reject at 310
+    let err = run_seq(vec![
+        (Duration::from_millis(10), srv, make_pong(310, 7, 42)),
+        (Duration::from_millis(20), srv, make_pong(311, 7, 42)),
+        (Duration::from_millis(30), srv, make_pong(312, 7, 42)),
+    ])
+    .unwrap_err();
+    assert!(err.contains("310"), "expected 310 in error: {err}");
+
+    // 3. [312, 310, 311] -> reject at 310 even after positive control
+    let err = run_seq(vec![
+        (Duration::from_millis(10), srv, make_pong(312, 7, 42)),
+        (Duration::from_millis(20), srv, make_pong(310, 7, 42)),
+        (Duration::from_millis(30), srv, make_pong(311, 7, 42)),
+    ])
+    .unwrap_err();
+    assert!(err.contains("310"), "expected 310 in error: {err}");
+
+    // 4. [311, 312, 310] -> reject at 311
+    let err = run_seq(vec![
+        (Duration::from_millis(10), srv, make_pong(311, 7, 42)),
+        (Duration::from_millis(20), srv, make_pong(312, 7, 42)),
+        (Duration::from_millis(30), srv, make_pong(310, 7, 42)),
+    ])
+    .unwrap_err();
+    assert!(err.contains("311"), "expected 311 in error: {err}");
+
+    // 5. [312, 312] -> accept valid duplicate WITHOUT extending deadline
+    {
+        let t0 = Instant::now();
+        let mut cls = make_cls(t0);
+        cls.classify_datagram(t0 + Duration::from_millis(10), srv, make_pong(312, 7, 42))
+            .unwrap();
+        let deadline_after_first = cls.current_deadline();
+        cls.classify_datagram(t0 + Duration::from_millis(120), srv, make_pong(312, 7, 42))
+            .unwrap();
+        assert_eq!(cls.current_deadline(), deadline_after_first);
+        assert!(cls.finish().is_ok());
+    }
+
+    // 6. [snapshot(tick=310), 312, snapshot(tick=312)] -> accept periodic snapshots without extending deadline
+    {
+        let t0 = Instant::now();
+        let mut cls = make_cls(t0);
+        cls.classify_datagram(t0 + Duration::from_millis(5), srv, make_ws(310, 7, 42))
+            .unwrap();
+        cls.classify_datagram(t0 + Duration::from_millis(10), srv, make_pong(312, 7, 42))
+            .unwrap();
+        let deadline_after_ctrl = cls.current_deadline();
+        cls.classify_datagram(t0 + Duration::from_millis(150), srv, make_ws(312, 7, 42))
+            .unwrap();
+        assert_eq!(cls.current_deadline(), deadline_after_ctrl);
+        assert_eq!(cls.accepted_periodic_count, 2);
+        assert!(cls.finish().is_ok());
+    }
+
+    // 7. [rejected: 310, 312] -> reject unexpected ServerResponse
+    let err = run_seq(vec![
+        (Duration::from_millis(10), srv, occ_like_error_template(310)),
+        (Duration::from_millis(20), srv, make_pong(312, 7, 42)),
+    ])
+    .unwrap_err();
+    assert!(err.contains("ServerResponse") && err.contains("310"), "unexpected error: {err}");
+
+    // 8. [312 with wrong epoch] -> reject invalid scope
+    let err = run_seq(vec![(Duration::from_millis(10), srv, make_pong(312, 7, 99))]).unwrap_err();
+    assert!(err.contains("scope") || err.contains("epoch"), "unexpected error: {err}");
+
+    // 9. [] -> reject missing positive control
+    let err = run_seq(vec![]).unwrap_err();
+    assert!(err.contains("missing required positive control"), "unexpected error: {err}");
+
+    // Extra integrity checks: wrong sender, invalid snapshot scope, missing payload.
+    assert!(run_seq(vec![(Duration::from_millis(5), other_srv, make_pong(312, 7, 42))]).is_err());
+    assert!(run_seq(vec![(Duration::from_millis(5), srv, make_ws(1, 7, 99))]).is_err());
+    assert!(
+        run_seq(vec![(
+            Duration::from_millis(5),
+            srv,
+            ServerPacket {
+                sequence_id: 1,
+                ack_movement_sequence_id: 0,
+                room_id: 7,
+                session_epoch: 42,
+                payload: None,
+            },
+        )])
+        .is_err()
+    );
+
+    // Live UDP negative controls against RoomManager reproducing the original false positives.
+    let dir = tempfile::tempdir().unwrap();
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    mgr.create_room(RoomCreateSpec {
+        explicit_room_id: Some(7),
+        map_name: "r01_neg".into(),
+        access_token: Some("synthetic_r01_invite".into()),
+        set_default: true,
+        tick_rate: Some(60),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .send_to(
+            &encode_game_packet(1, 7, 0, join_intent("Neg", "", 0, "synthetic_r01_invite")),
+            server_addr,
+        )
+        .unwrap();
+    let join_pkt = wait_for_response(&client, Duration::from_secs(2)).expect("neg join");
+    let ep = match join_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => r.session_epoch,
+        _ => panic!("expected join response"),
+    };
+
+    // Live negative control A: send forbidden pings 310 & 311 with VALID epoch before 312.
+    let neg_epoch_cls = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 312,
+            room_id: 7,
+            session_epoch: ep,
+            forbidden_seqs: vec![310, 311],
+        },
+        Some((7, ep)),
+        false,
+        false,
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
+    );
+    client
+        .send_to(&encode_game_packet(310, 7, ep, ping_intent(0)), server_addr)
+        .unwrap();
+    client
+        .send_to(&encode_game_packet(311, 7, ep, ping_intent(0)), server_addr)
+        .unwrap();
+    client
+        .send_to(&encode_game_packet(312, 7, ep, ping_intent(0)), server_addr)
+        .unwrap();
+    let neg_epoch_err = observe_udp_silent_drop(&client, neg_epoch_cls)
+        .expect_err("live negative control must catch forbidden valid-epoch Pong 310/311");
+    assert!(
+        neg_epoch_err.contains("forbidden Pong")
+            && (neg_epoch_err.contains("310") || neg_epoch_err.contains("311")),
+        "unexpected live negative control error: {neg_epoch_err}"
+    );
+    eprintln!("[R-01 negative control A observed] {neg_epoch_err}");
+
+    // Live negative control B: send join 300 to EXISTING room 7 (wrong invite -> rejected:) before Pong 301.
+    let client2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client2
+        .send_to(
+            &encode_game_packet(2, 7, 0, join_intent("Neg2", "", 0, "synthetic_r01_invite")),
+            server_addr,
+        )
+        .unwrap();
+    let j2 = wait_for_response(&client2, Duration::from_secs(2)).expect("neg2 join");
+    let ep2 = match j2.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => r.session_epoch,
+        _ => panic!("expected join2 response"),
+    };
+    let neg_resp_cls = SilentDropClassifier::new(
+        server_addr,
+        ExpectedPositiveControl::Pong {
+            expected_seq: 301,
+            room_id: 7,
+            session_epoch: ep2,
+            forbidden_seqs: vec![300],
+        },
+        Some((7, ep2)),
+        false,
+        false,
+        SilentDropWindow {
+            start: Instant::now(),
+            control_timeout: Duration::from_secs(2),
+            post_control_tail: Duration::from_millis(180),
+            hard_timeout: Duration::from_millis(2500),
+        },
+    );
+    client2
+        .send_to(
+            &encode_game_packet(300, 7, 0, join_intent("BadJoin", "", 0, "wrong")),
+            server_addr,
+        )
+        .unwrap();
+    client2
+        .send_to(&encode_game_packet(301, 7, ep2, ping_intent(0)), server_addr)
+        .unwrap();
+    let neg_resp_err = observe_udp_silent_drop(&client2, neg_resp_cls)
+        .expect_err("live negative control must catch forbidden ServerResponse 300");
+    assert!(
+        neg_resp_err.contains("forbidden ServerResponse") && neg_resp_err.contains("300"),
+        "unexpected live negative control error: {neg_resp_err}"
+    );
+    eprintln!("[R-01 negative control B observed] {neg_resp_err}");
+
+    mgr.shutdown_all();
+}
+
+#[test]
+fn test_b2_01_s6_credentials_hygiene_redaction_replay_strip_and_success_only_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("s6_script.lua");
+    std::fs::write(
+        &script_path,
+        r#"
+        function on_move_intent(entity_id, dx, dy)
+            return false, "denied"
+        end
+    "#,
+    )
+    .unwrap();
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            default_max_players: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let invite = "synthetic_s6_invite_code";
+    let room = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(1),
+            map_name: "s6_room".into(),
+            script_path: Some(script_path.to_str().unwrap().to_string()),
+            access_token: Some(invite.into()),
+            max_players: Some(2),
+            tick_rate: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let c1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c3 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut issued_tokens: Vec<String> = Vec::new();
+
+    // Invalid invite -> no token, entity_id=0.
+    c1.send_to(
+        &encode_game_packet(1, 1, 0, join_intent("Bad", "", 0, "wrong_synthetic")),
+        server_addr,
+    )
+    .unwrap();
+    let bad_pkt = wait_for_response(&c1, Duration::from_secs(2)).unwrap();
+    assert_eq!(b2_01_validate_response_scope(&bad_pkt, 0, 0, false), Ok(()));
+
+    // Valid joins -> non-empty token and positive entity_id.
+    c1.send_to(
+        &encode_game_packet(2, 1, 0, join_intent("S6A", "", 0, invite)),
+        server_addr,
+    )
+    .unwrap();
+    let r1 = wait_for_response(&c1, Duration::from_secs(2)).unwrap();
+    let (tok1, ep1) = match r1.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(b2_01_validate_response_scope(&r1, 1, r.session_epoch, true), Ok(()));
+            (r.session_token.clone(), r.session_epoch)
+        }
+        _ => panic!("expected response"),
+    };
+    issued_tokens.push(tok1.clone());
+
+    c2.send_to(
+        &encode_game_packet(3, 1, 0, join_intent("S6B", "", 0, invite)),
+        server_addr,
+    )
+    .unwrap();
+    let r2 = wait_for_response(&c2, Duration::from_secs(2)).unwrap();
+    let tok2 = match r2.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            assert_eq!(b2_01_validate_response_scope(&r2, 1, r.session_epoch, true), Ok(()));
+            r.session_token.clone()
+        }
+        _ => panic!("expected response"),
+    };
+    issued_tokens.push(tok2);
+
+    // Full room -> no token, entity_id=0.
+    c3.send_to(
+        &encode_game_packet(4, 1, 0, join_intent("S6C", "", 0, invite)),
+        server_addr,
+    )
+    .unwrap();
+    let full = wait_for_response(&c3, Duration::from_secs(2)).unwrap();
+    assert_eq!(b2_01_validate_response_scope(&full, 0, 0, false), Ok(()));
+
+    // Occupied address -> no token, entity_id=0.
+    c2.send_to(
+        &encode_game_packet(5, 1, 0, join_intent("S6A", &tok1, 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    let occ = wait_for_response(&c2, Duration::from_secs(2)).unwrap();
+    assert_eq!(b2_01_validate_response_scope(&occ, 0, 0, false), Ok(()));
+
+    // Lua rejected move -> no token, entity_id=0.
+    c1.send_to(&encode_game_packet(6, 1, ep1, move_intent(1.0, 0.0)), server_addr)
+        .unwrap();
+    let rej_move = wait_for_response(&c1, Duration::from_secs(2)).unwrap();
+    assert_eq!(b2_01_validate_response_scope(&rej_move, 1, ep1, false), Ok(()));
+
+    let _ = mgr.destroy_room(1).unwrap();
+
+    // Console output must never expose invite or issued session tokens.
+    let mut inspect = Vec::new();
+    execute_console_line(&mgr, "rooms --history", true, &mut inspect);
+    execute_console_line(&mgr, "metrics 1", true, &mut inspect);
+    let inspect_text = String::from_utf8(inspect).unwrap();
+    assert!(!inspect_text.contains(invite), "invite leaked in console output");
+    for tok in &issued_tokens {
+        assert!(!inspect_text.contains(tok), "session token leaked in console output");
+    }
+
+    // Recorded replay bytes must never contain invite or issued session tokens.
+    let replay_bytes = std::fs::read(room.replay_path.as_ref().unwrap()).unwrap();
+    assert!(
+        !replay_bytes
+            .windows(invite.len())
+            .any(|w| w == invite.as_bytes()),
+        "invite leaked in replay bytes"
+    );
+    for tok in &issued_tokens {
+        assert!(
+            !replay_bytes.windows(tok.len()).any(|w| w == tok.as_bytes()),
+            "session token leaked in replay bytes"
+        );
+    }
+
+    mgr.shutdown_all();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum S8WanStatePolicy {
+    DeltaFrom(u64),
+    KeyframesOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum S8ValidationViolation {
+    WanScopeMismatch {
+        room_id: u64,
+        session_epoch: u32,
+    },
+    LegacyScopeMismatch {
+        room_id: u64,
+        session_epoch: u32,
+    },
+    WanSwappedMovementAck {
+        ack: u64,
+    },
+    LegacySwappedMovementAck {
+        ack: u64,
+    },
+    ForbiddenWanDelta {
+        tick: u64,
+        baseline_tick: u64,
+    },
+    WanDeltaBaselineMismatch {
+        got: u64,
+        expected: u64,
+    },
+    WanDeltaTickNotAfterBaseline {
+        tick: u64,
+        baseline: u64,
+    },
+    WanDeltaEmbeddedObstacles {
+        count: usize,
+    },
+    WanKeyframeEmbeddedObstacles {
+        count: usize,
+    },
+    WanObstaclesVersionMismatch {
+        got: u32,
+        expected: u32,
+    },
+    WanEntityCountMismatch {
+        count: usize,
+    },
+    WanDeltaUnexpectedName {
+        entity_id: u64,
+    },
+    WanKeyframeNameMismatch,
+    WanMissingEntity {
+        entity_id: u64,
+    },
+    LegacyReceivedDelta {
+        is_delta: bool,
+        baseline_tick: u64,
+    },
+    LegacyMissingObstacle,
+    LegacyObstaclesVersionMismatch {
+        got: u32,
+        expected: u32,
+    },
+    LegacyEntityCountMismatch {
+        count: usize,
+    },
+    LegacyNameMismatch,
+    LegacyMissingEntity {
+        entity_id: u64,
+    },
+    IncompatibleWanDisplacement {
+        entity_id: u64,
+        dx: i32,
+        dy: i32,
+    },
+    IncompatibleLegacyDisplacement {
+        entity_id: u64,
+        dx: i32,
+        dy: i32,
+    },
+    MissingPosition {
+        label: &'static str,
+        entity_id: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum S8PendingReason {
+    EmptyBoth,
+    EmptyWan {
+        leg_valid_seen: usize,
+    },
+    EmptyLegacy {
+        wan_valid_seen: usize,
+    },
+    MissingPostMoveWan {
+        wan_world_states_seen: usize,
+        leg_valid_seen: usize,
+    },
+    MissingPostMoveLegacy {
+        wan_valid_seen: usize,
+        leg_world_states_seen: usize,
+    },
+    MissingRequiredWanDelta {
+        wan_valid_keyframes_seen: usize,
+        leg_valid_seen: usize,
+    },
+    LegacyTickBeforeWan {
+        min_wan_tick: u64,
+        max_leg_tick: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct S8ValidatedPair {
+    wan_tick: u64,
+    leg_tick: u64,
+    same_tick: bool,
+    wan_policy: S8WanStatePolicy,
+    wan_packet: ServerPacket,
+    leg_packet: ServerPacket,
+    wan_valid_seen: usize,
+    leg_valid_seen: usize,
+}
+
+#[derive(Debug, Clone)]
+enum S8ValidationStatus {
+    Pending(S8PendingReason),
+    Validated(Box<S8ValidatedPair>),
+    Violation(S8ValidationViolation),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct S8ObservationWindow {
+    hard_timeout: Duration,
+    post_pair_tail: Option<Duration>,
+}
+
+#[derive(Debug, Clone)]
+struct S8ScenarioConfig {
+    wan_caps: u32,
+    confirm_positive_ack: bool,
+    expect_delta: bool,
+    window: S8ObservationWindow,
+    verify_replay: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+enum S8ScenarioError {
+    Violation(S8ValidationViolation),
+    Pending(S8PendingReason),
+    InsufficientTailTime {
+        tail_required: Duration,
+        remaining_before_hard_deadline: Duration,
+    },
+    StorageLimitExceeded {
+        wan_count: usize,
+        leg_count: usize,
+        limit: usize,
+    },
+    TransportOrSetup(String),
+}
+
+#[derive(Debug, Clone)]
+struct S8PostMoveExpect {
+    room_id: u64,
+    wan_eid: u64,
+    leg_eid: u64,
+    wan_ep: u32,
+    leg_ep: u32,
+    k_observed: u64,
+    wan_policy: S8WanStatePolicy,
+    obs_version: u32,
+    init_positions: std::collections::BTreeMap<u64, (i32, i32)>,
+}
+
+#[derive(Debug, Clone)]
+struct S8RunCapture {
+    expect: S8PostMoveExpect,
+    wan_caps: u32,
+    wan_ack_sent: u64,
+    validated: S8ValidatedPair,
+    all_wan_packets: Vec<ServerPacket>,
+    all_leg_packets: Vec<ServerPacket>,
+    window_elapsed: Duration,
+    tail_observed: Option<Duration>,
+}
+
+fn s8_check_displacements(
+    entities: &[loci2d::network::packets::EntityState],
+    expect: &S8PostMoveExpect,
+    label: &'static str,
+) -> Result<bool, S8ValidationViolation> {
+    let e_wan = entities
+        .iter()
+        .find(|e| e.id == expect.wan_eid)
+        .ok_or(if label == "WAN" {
+            S8ValidationViolation::WanMissingEntity {
+                entity_id: expect.wan_eid,
+            }
+        } else {
+            S8ValidationViolation::LegacyMissingEntity {
+                entity_id: expect.wan_eid,
+            }
+        })?;
+    let e_leg = entities
+        .iter()
+        .find(|e| e.id == expect.leg_eid)
+        .ok_or(if label == "WAN" {
+            S8ValidationViolation::WanMissingEntity {
+                entity_id: expect.leg_eid,
+            }
+        } else {
+            S8ValidationViolation::LegacyMissingEntity {
+                entity_id: expect.leg_eid,
+            }
+        })?;
+    let p_wan = e_wan
+        .position
+        .as_ref()
+        .ok_or(S8ValidationViolation::MissingPosition {
+            label,
+            entity_id: expect.wan_eid,
+        })?;
+    let p_leg = e_leg
+        .position
+        .as_ref()
+        .ok_or(S8ValidationViolation::MissingPosition {
+            label,
+            entity_id: expect.leg_eid,
+        })?;
+    let b_wan = expect.init_positions[&expect.wan_eid];
+    let b_leg = expect.init_positions[&expect.leg_eid];
+    let wan_dx = p_wan.x_bits - b_wan.0;
+    let wan_dy = p_wan.y_bits - b_wan.1;
+    let leg_dx = p_leg.x_bits - b_leg.0;
+    let leg_dy = p_leg.y_bits - b_leg.1;
+
+    // Any axis swap or cross-player displacement mismatch fails immediately.
+    if wan_dx < 0 || wan_dy != 0 {
+        return Err(S8ValidationViolation::IncompatibleWanDisplacement {
+            entity_id: expect.wan_eid,
+            dx: wan_dx,
+            dy: wan_dy,
+        });
+    }
+    if leg_dx != 0 || leg_dy < 0 {
+        return Err(S8ValidationViolation::IncompatibleLegacyDisplacement {
+            entity_id: expect.leg_eid,
+            dx: leg_dx,
+            dy: leg_dy,
+        });
+    }
+    Ok(wan_dx > 0 && leg_dy > 0)
+}
+
+#[derive(Debug)]
+struct S8SessionPairValidator {
+    expect: S8PostMoveExpect,
+    first_violation: Option<S8ValidationViolation>,
+    wan_world_states_seen: usize,
+    leg_world_states_seen: usize,
+    wan_valid_keyframes_seen: usize,
+    valid_wan_by_tick: std::collections::BTreeMap<u64, ServerPacket>,
+    valid_leg_by_tick: std::collections::BTreeMap<u64, ServerPacket>,
+}
+
+impl S8SessionPairValidator {
+    fn new(expect: S8PostMoveExpect) -> Self {
+        Self {
+            expect,
+            first_violation: None,
+            wan_world_states_seen: 0,
+            leg_world_states_seen: 0,
+            wan_valid_keyframes_seen: 0,
+            valid_wan_by_tick: std::collections::BTreeMap::new(),
+            valid_leg_by_tick: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn record_violation(&mut self, v: S8ValidationViolation) {
+        if self.first_violation.is_none() {
+            self.first_violation = Some(v);
+        }
+    }
+
+    fn observe_wan(&mut self, pkt: &ServerPacket) {
+        if self.first_violation.is_some() {
+            return;
+        }
+        if pkt.room_id != self.expect.room_id || pkt.session_epoch != self.expect.wan_ep {
+            self.record_violation(S8ValidationViolation::WanScopeMismatch {
+                room_id: pkt.room_id,
+                session_epoch: pkt.session_epoch,
+            });
+            return;
+        }
+        let Some(server_packet::Payload::WorldState(ws)) = pkt.payload.as_ref() else {
+            return;
+        };
+        self.wan_world_states_seen += 1;
+        if pkt.ack_movement_sequence_id == 11 {
+            self.record_violation(S8ValidationViolation::WanSwappedMovementAck { ack: 11 });
+            return;
+        }
+
+        // In KeyframesOnly, ANY delta or non-zero baseline is forbidden regardless of ACK or tick.
+        if matches!(self.expect.wan_policy, S8WanStatePolicy::KeyframesOnly)
+            && (ws.is_delta || ws.baseline_tick != 0)
+        {
+            self.record_violation(S8ValidationViolation::ForbiddenWanDelta {
+                tick: ws.tick,
+                baseline_tick: ws.baseline_tick,
+            });
+            return;
+        }
+
+        if ws.is_delta {
+            let S8WanStatePolicy::DeltaFrom(expected_k) = self.expect.wan_policy else {
+                unreachable!();
+            };
+            if ws.baseline_tick != expected_k {
+                self.record_violation(S8ValidationViolation::WanDeltaBaselineMismatch {
+                    got: ws.baseline_tick,
+                    expected: expected_k,
+                });
+                return;
+            }
+            if ws.tick <= expected_k {
+                self.record_violation(S8ValidationViolation::WanDeltaTickNotAfterBaseline {
+                    tick: ws.tick,
+                    baseline: expected_k,
+                });
+                return;
+            }
+            if !ws.obstacles.is_empty() {
+                self.record_violation(S8ValidationViolation::WanDeltaEmbeddedObstacles {
+                    count: ws.obstacles.len(),
+                });
+                return;
+            }
+            if ws.obstacles_version != self.expect.obs_version {
+                self.record_violation(S8ValidationViolation::WanObstaclesVersionMismatch {
+                    got: ws.obstacles_version,
+                    expected: self.expect.obs_version,
+                });
+                return;
+            }
+            if pkt.ack_movement_sequence_id == 10 {
+                if ws.entities.len() != 2 {
+                    self.record_violation(S8ValidationViolation::WanEntityCountMismatch {
+                        count: ws.entities.len(),
+                    });
+                    return;
+                }
+                for ent in &ws.entities {
+                    if !ent.name.is_empty() {
+                        self.record_violation(S8ValidationViolation::WanDeltaUnexpectedName {
+                            entity_id: ent.id,
+                        });
+                        return;
+                    }
+                }
+                match s8_check_displacements(&ws.entities, &self.expect, "WAN") {
+                    Ok(true) => {
+                        self.valid_wan_by_tick
+                            .entry(ws.tick)
+                            .or_insert_with(|| pkt.clone());
+                    }
+                    Ok(false) => {}
+                    Err(v) => self.record_violation(v),
+                }
+            }
+            return;
+        }
+
+        // Non-delta WAN keyframe.
+        if ws.tick > self.expect.k_observed && pkt.ack_movement_sequence_id == 10 {
+            if ws.baseline_tick != 0 {
+                self.record_violation(S8ValidationViolation::ForbiddenWanDelta {
+                    tick: ws.tick,
+                    baseline_tick: ws.baseline_tick,
+                });
+                return;
+            }
+            if !ws.obstacles.is_empty() {
+                self.record_violation(S8ValidationViolation::WanKeyframeEmbeddedObstacles {
+                    count: ws.obstacles.len(),
+                });
+                return;
+            }
+            if ws.obstacles_version != self.expect.obs_version {
+                self.record_violation(S8ValidationViolation::WanObstaclesVersionMismatch {
+                    got: ws.obstacles_version,
+                    expected: self.expect.obs_version,
+                });
+                return;
+            }
+            if ws.entities.len() != 2 {
+                self.record_violation(S8ValidationViolation::WanEntityCountMismatch {
+                    count: ws.entities.len(),
+                });
+                return;
+            }
+            let Some(e_wan) = ws.entities.iter().find(|e| e.id == self.expect.wan_eid) else {
+                self.record_violation(S8ValidationViolation::WanMissingEntity {
+                    entity_id: self.expect.wan_eid,
+                });
+                return;
+            };
+            let Some(e_leg) = ws.entities.iter().find(|e| e.id == self.expect.leg_eid) else {
+                self.record_violation(S8ValidationViolation::WanMissingEntity {
+                    entity_id: self.expect.leg_eid,
+                });
+                return;
+            };
+            if e_wan.name != "WanPlayer" || e_leg.name != "LegPlayer" {
+                self.record_violation(S8ValidationViolation::WanKeyframeNameMismatch);
+                return;
+            }
+            match s8_check_displacements(&ws.entities, &self.expect, "WAN") {
+                Ok(true) => match self.expect.wan_policy {
+                    S8WanStatePolicy::KeyframesOnly => {
+                        self.valid_wan_by_tick
+                            .entry(ws.tick)
+                            .or_insert_with(|| pkt.clone());
+                    }
+                    S8WanStatePolicy::DeltaFrom(_) => {
+                        self.wan_valid_keyframes_seen += 1;
+                    }
+                },
+                Ok(false) => {}
+                Err(v) => self.record_violation(v),
+            }
+        }
+    }
+
+    fn observe_legacy(&mut self, pkt: &ServerPacket) {
+        if self.first_violation.is_some() {
+            return;
+        }
+        if pkt.room_id != self.expect.room_id || pkt.session_epoch != self.expect.leg_ep {
+            self.record_violation(S8ValidationViolation::LegacyScopeMismatch {
+                room_id: pkt.room_id,
+                session_epoch: pkt.session_epoch,
+            });
+            return;
+        }
+        let Some(server_packet::Payload::WorldState(ws)) = pkt.payload.as_ref() else {
+            return;
+        };
+        self.leg_world_states_seen += 1;
+        if pkt.ack_movement_sequence_id == 10 {
+            self.record_violation(S8ValidationViolation::LegacySwappedMovementAck { ack: 10 });
+            return;
+        }
+        if ws.is_delta || ws.baseline_tick != 0 {
+            self.record_violation(S8ValidationViolation::LegacyReceivedDelta {
+                is_delta: ws.is_delta,
+                baseline_tick: ws.baseline_tick,
+            });
+            return;
+        }
+        if ws.tick > self.expect.k_observed && pkt.ack_movement_sequence_id == 11 {
+            if ws.obstacles.len() != 1 || ws.obstacles[0].blueprint != "pillar" {
+                self.record_violation(S8ValidationViolation::LegacyMissingObstacle);
+                return;
+            }
+            if ws.obstacles_version != self.expect.obs_version {
+                self.record_violation(S8ValidationViolation::LegacyObstaclesVersionMismatch {
+                    got: ws.obstacles_version,
+                    expected: self.expect.obs_version,
+                });
+                return;
+            }
+            if ws.entities.len() != 2 {
+                self.record_violation(S8ValidationViolation::LegacyEntityCountMismatch {
+                    count: ws.entities.len(),
+                });
+                return;
+            }
+            let Some(e_wan) = ws.entities.iter().find(|e| e.id == self.expect.wan_eid) else {
+                self.record_violation(S8ValidationViolation::LegacyMissingEntity {
+                    entity_id: self.expect.wan_eid,
+                });
+                return;
+            };
+            let Some(e_leg) = ws.entities.iter().find(|e| e.id == self.expect.leg_eid) else {
+                self.record_violation(S8ValidationViolation::LegacyMissingEntity {
+                    entity_id: self.expect.leg_eid,
+                });
+                return;
+            };
+            if e_wan.name != "WanPlayer" || e_leg.name != "LegPlayer" {
+                self.record_violation(S8ValidationViolation::LegacyNameMismatch);
+                return;
+            }
+            match s8_check_displacements(&ws.entities, &self.expect, "legacy") {
+                Ok(true) => {
+                    self.valid_leg_by_tick
+                        .entry(ws.tick)
+                        .or_insert_with(|| pkt.clone());
+                }
+                Ok(false) => {}
+                Err(v) => self.record_violation(v),
+            }
+        }
+    }
+
+    fn status(&self) -> S8ValidationStatus {
+        if let Some(ref v) = self.first_violation {
+            return S8ValidationStatus::Violation(v.clone());
+        }
+        if self.wan_world_states_seen == 0 && self.leg_world_states_seen == 0 {
+            return S8ValidationStatus::Pending(S8PendingReason::EmptyBoth);
+        }
+        if self.wan_world_states_seen == 0 {
+            return S8ValidationStatus::Pending(S8PendingReason::EmptyWan {
+                leg_valid_seen: self.valid_leg_by_tick.len(),
+            });
+        }
+        if self.leg_world_states_seen == 0 {
+            return S8ValidationStatus::Pending(S8PendingReason::EmptyLegacy {
+                wan_valid_seen: self.valid_wan_by_tick.len(),
+            });
+        }
+        if self.valid_wan_by_tick.is_empty() {
+            if matches!(self.expect.wan_policy, S8WanStatePolicy::DeltaFrom(_))
+                && self.wan_valid_keyframes_seen > 0
+            {
+                return S8ValidationStatus::Pending(S8PendingReason::MissingRequiredWanDelta {
+                    wan_valid_keyframes_seen: self.wan_valid_keyframes_seen,
+                    leg_valid_seen: self.valid_leg_by_tick.len(),
+                });
+            }
+            return S8ValidationStatus::Pending(S8PendingReason::MissingPostMoveWan {
+                wan_world_states_seen: self.wan_world_states_seen,
+                leg_valid_seen: self.valid_leg_by_tick.len(),
+            });
+        }
+        if self.valid_leg_by_tick.is_empty() {
+            return S8ValidationStatus::Pending(S8PendingReason::MissingPostMoveLegacy {
+                wan_valid_seen: self.valid_wan_by_tick.len(),
+                leg_world_states_seen: self.leg_world_states_seen,
+            });
+        }
+
+        // Prefer exact same-tick comparison across both sessions.
+        for (&t, wan_pkt) in &self.valid_wan_by_tick {
+            if let Some(leg_pkt) = self.valid_leg_by_tick.get(&t) {
+                return S8ValidationStatus::Validated(Box::new(S8ValidatedPair {
+                    wan_tick: t,
+                    leg_tick: t,
+                    same_tick: true,
+                    wan_policy: self.expect.wan_policy,
+                    wan_packet: wan_pkt.clone(),
+                    leg_packet: leg_pkt.clone(),
+                    wan_valid_seen: self.valid_wan_by_tick.len(),
+                    leg_valid_seen: self.valid_leg_by_tick.len(),
+                }));
+            }
+        }
+
+        // Otherwise require a legacy full snapshot strictly after the earliest validated WAN state.
+        let (&min_wan_tick, wan_pkt) = self.valid_wan_by_tick.iter().next().unwrap();
+        if let Some((&leg_tick, leg_pkt)) = self
+            .valid_leg_by_tick
+            .iter()
+            .rev()
+            .find(|&(&t, _)| t > min_wan_tick)
+        {
+            return S8ValidationStatus::Validated(Box::new(S8ValidatedPair {
+                wan_tick: min_wan_tick,
+                leg_tick,
+                same_tick: false,
+                wan_policy: self.expect.wan_policy,
+                wan_packet: wan_pkt.clone(),
+                leg_packet: leg_pkt.clone(),
+                wan_valid_seen: self.valid_wan_by_tick.len(),
+                leg_valid_seen: self.valid_leg_by_tick.len(),
+            }));
+        }
+
+        let max_leg_tick = *self.valid_leg_by_tick.keys().next_back().unwrap();
+        S8ValidationStatus::Pending(S8PendingReason::LegacyTickBeforeWan {
+            min_wan_tick,
+            max_leg_tick,
+        })
+    }
+}
+
+fn validate_s8_session_pair(
+    wan_packets: &[ServerPacket],
+    leg_packets: &[ServerPacket],
+    expect: &S8PostMoveExpect,
+) -> S8ValidationStatus {
+    let mut validator = S8SessionPairValidator::new(expect.clone());
+    for pkt in wan_packets {
+        validator.observe_wan(pkt);
+    }
+    for pkt in leg_packets {
+        validator.observe_legacy(pkt);
+    }
+    validator.status()
+}
+
+fn s8_recv_from_server(
+    sock: &UdpSocket,
+    expected_server: SocketAddr,
+    timeout: Duration,
+) -> Result<Option<ServerPacket>, String> {
+    match recv_server_packet_checked(sock, timeout) {
+        UdpReadOutcome::Packet { src, packet } => {
+            if src != expected_server {
+                return Err(format!(
+                    "unexpected sender {src} (expected {expected_server})"
+                ));
+            }
+            Ok(Some(packet))
+        }
+        UdpReadOutcome::TimedOut => Ok(None),
+        UdpReadOutcome::DecodeError { src, err } => {
+            Err(format!("malformed packet from {src}: {err}"))
+        }
+        UdpReadOutcome::IoError(err) => Err(format!("UDP read error: {err}")),
+    }
+}
+
+fn run_s8_room_manager_scenario(cfg: S8ScenarioConfig) -> Result<S8RunCapture, S8ScenarioError> {
+    use std::collections::BTreeMap;
+
+    const MAX_CAPTURE_PACKETS: usize = 512;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("s8_room.lua");
+    std::fs::write(
+        &script_path,
+        r#"
+        local spawn_idx = 0
+        function on_init()
+            Loci.Commands.spawn_static_obstacle({
+                blueprint = "pillar",
+                shape = "aabb",
+                position = { x = -150.0, y = -150.0 },
+                width = 2.0,
+                height = 2.0,
+                is_solid = true,
+                collision_type = "solid"
+            })
+        end
+        function on_player_join(entity_id)
+            spawn_idx = spawn_idx + 1
+            if spawn_idx == 1 then
+                Loci.Commands.set_position(entity_id, { x = -60.0, y = -20.0 })
+            else
+                Loci.Commands.set_position(entity_id, { x = -20.0, y = -60.0 })
+            end
+            return true
+        end
+        function on_move_intent(entity_id, dx, dy)
+            Loci.Commands.set_velocity(entity_id, { x = dx * 4.0, y = dy * 4.0 })
+            return true
+        end
+    "#,
+    )
+    .unwrap();
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = sock.local_addr().unwrap();
+    let mgr = RoomManager::start(
+        sock,
+        RoomManagerConfig {
+            multi_room: true,
+            replays_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let room = mgr
+        .create_room(RoomCreateSpec {
+            explicit_room_id: Some(10),
+            map_name: "s8_room".into(),
+            script_path: Some(script_path.to_str().unwrap().to_string()),
+            set_default: true,
+            tick_rate: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let leg = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wan = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    // Join legacy (caps=0) via alias 0 and WAN via explicit room_id=10.
+    leg.send_to(
+        &encode_game_packet(1, 0, 0, join_intent("LegPlayer", "", 0, "")),
+        server_addr,
+    )
+    .unwrap();
+    let leg_pkt = {
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            let now = Instant::now();
+            if now >= dl {
+                mgr.shutdown_all();
+                return Err(S8ScenarioError::TransportOrSetup(
+                    "timed out waiting for legacy join".to_string(),
+                ));
+            }
+            let step = dl.saturating_duration_since(now).min(Duration::from_millis(40));
+            match s8_recv_from_server(&leg, server_addr, step) {
+                Ok(Some(p)) if matches!(p.payload, Some(server_packet::Payload::Response(_))) => {
+                    break p;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::TransportOrSetup(e));
+                }
+            }
+        }
+    };
+    let (leg_eid, leg_ep) = match leg_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            if let Err(e) = b2_01_validate_response_scope(&leg_pkt, 10, r.session_epoch, true) {
+                mgr.shutdown_all();
+                return Err(S8ScenarioError::TransportOrSetup(format!(
+                    "invalid legacy join response: {e}"
+                )));
+            }
+            (r.entity_id, r.session_epoch)
+        }
+        _ => unreachable!(),
+    };
+
+    wan.send_to(
+        &encode_game_packet(2, 10, 0, join_intent("WanPlayer", "", cfg.wan_caps, "")),
+        server_addr,
+    )
+    .unwrap();
+    let wan_pkt = {
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            let now = Instant::now();
+            if now >= dl {
+                mgr.shutdown_all();
+                return Err(S8ScenarioError::TransportOrSetup(
+                    "timed out waiting for WAN join".to_string(),
+                ));
+            }
+            let step = dl.saturating_duration_since(now).min(Duration::from_millis(40));
+            match s8_recv_from_server(&wan, server_addr, step) {
+                Ok(Some(p)) if matches!(p.payload, Some(server_packet::Payload::Response(_))) => {
+                    break p;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::TransportOrSetup(e));
+                }
+            }
+        }
+    };
+    let (wan_eid, wan_ep) = match wan_pkt.payload.as_ref().unwrap() {
+        server_packet::Payload::Response(r) => {
+            if let Err(e) = b2_01_validate_response_scope(&wan_pkt, 10, r.session_epoch, true) {
+                mgr.shutdown_all();
+                return Err(S8ScenarioError::TransportOrSetup(format!(
+                    "invalid WAN join response: {e}"
+                )));
+            }
+            (r.entity_id, r.session_epoch)
+        }
+        _ => unreachable!(),
+    };
+    if leg_eid == wan_eid {
+        mgr.shutdown_all();
+        return Err(S8ScenarioError::TransportOrSetup(
+            "legacy and WAN sessions received identical entity_id".to_string(),
+        ));
+    }
+
+    // Collect initial keyframes: WAN tick K > 0 without embedded obstacles; legacy with obstacle.
+    let wan_kf = {
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            let now = Instant::now();
+            if now >= dl {
+                mgr.shutdown_all();
+                return Err(S8ScenarioError::TransportOrSetup(
+                    "timed out waiting for initial WAN keyframe with tick > 0".to_string(),
+                ));
+            }
+            let step = dl.saturating_duration_since(now).min(Duration::from_millis(40));
+            let pkt = match s8_recv_from_server(&wan, server_addr, step) {
+                Ok(p) => p,
+                Err(e) => {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::TransportOrSetup(e));
+                }
+            };
+            if let Some(p) = pkt {
+                if p.room_id != 10 || p.session_epoch != wan_ep {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::Violation(
+                        S8ValidationViolation::WanScopeMismatch {
+                            room_id: p.room_id,
+                            session_epoch: p.session_epoch,
+                        },
+                    ));
+                }
+                if let Some(server_packet::Payload::WorldState(ws)) = p.payload
+                    && ws.tick > 0
+                    && !ws.is_delta
+                    && ws.baseline_tick == 0
+                    && ws.entities.len() == 2
+                    && ws.obstacles.is_empty()
+                    && ws.obstacles_version > 0
+                    && ws
+                        .entities
+                        .iter()
+                        .any(|e| e.id == wan_eid && e.name == "WanPlayer")
+                    && ws
+                        .entities
+                        .iter()
+                        .any(|e| e.id == leg_eid && e.name == "LegPlayer")
+                {
+                    break ws;
+                }
+            }
+        }
+    };
+    let k_observed = wan_kf.tick;
+    let obs_version = wan_kf.obstacles_version;
+    let init_positions: BTreeMap<u64, (i32, i32)> = wan_kf
+        .entities
+        .iter()
+        .map(|e| {
+            let p = e.position.as_ref().unwrap();
+            (e.id, (p.x_bits, p.y_bits))
+        })
+        .collect();
+
+    let leg_kf = {
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            let now = Instant::now();
+            if now >= dl {
+                mgr.shutdown_all();
+                return Err(S8ScenarioError::TransportOrSetup(
+                    "timed out waiting for initial legacy keyframe".to_string(),
+                ));
+            }
+            let step = dl.saturating_duration_since(now).min(Duration::from_millis(40));
+            let pkt = match s8_recv_from_server(&leg, server_addr, step) {
+                Ok(p) => p,
+                Err(e) => {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::TransportOrSetup(e));
+                }
+            };
+            if let Some(p) = pkt {
+                if p.room_id != 10 || p.session_epoch != leg_ep {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::Violation(
+                        S8ValidationViolation::LegacyScopeMismatch {
+                            room_id: p.room_id,
+                            session_epoch: p.session_epoch,
+                        },
+                    ));
+                }
+                if let Some(server_packet::Payload::WorldState(ws)) = p.payload
+                    && !ws.is_delta
+                    && ws.baseline_tick == 0
+                    && ws.entities.len() == 2
+                    && ws.obstacles.len() == 1
+                    && ws.obstacles[0].blueprint == "pillar"
+                    && ws.obstacles_version == obs_version
+                    && ws
+                        .entities
+                        .iter()
+                        .any(|e| e.id == wan_eid && e.name == "WanPlayer")
+                    && ws
+                        .entities
+                        .iter()
+                        .any(|e| e.id == leg_eid && e.name == "LegPlayer")
+                {
+                    break ws;
+                }
+            }
+        }
+    };
+    for ent in &leg_kf.entities {
+        let p = ent.position.as_ref().unwrap();
+        if init_positions.get(&ent.id) != Some(&(p.x_bits, p.y_bits)) {
+            mgr.shutdown_all();
+            return Err(S8ScenarioError::TransportOrSetup(
+                "initial positions diverged between WAN and legacy keyframes".to_string(),
+            ));
+        }
+    }
+
+    // Confirm K on WAN (+X, seq=10) or send ack_snapshot_tick=0; keep ACK=0 on legacy (+Y, seq=11).
+    let wan_ack_sent = if cfg.confirm_positive_ack {
+        k_observed
+    } else {
+        0
+    };
+    wan.send_to(
+        &encode_game_packet_with_ack(10, 10, wan_ep, wan_ack_sent, false, move_intent(1.0, 0.0)),
+        server_addr,
+    )
+    .unwrap();
+    leg.send_to(
+        &encode_game_packet_with_ack(11, 10, leg_ep, 0, false, move_intent(0.0, 1.0)),
+        server_addr,
+    )
+    .unwrap();
+
+    let wan_policy = if cfg.expect_delta {
+        S8WanStatePolicy::DeltaFrom(k_observed)
+    } else {
+        S8WanStatePolicy::KeyframesOnly
+    };
+    let expect = S8PostMoveExpect {
+        room_id: 10,
+        wan_eid,
+        leg_eid,
+        wan_ep,
+        leg_ep,
+        k_observed,
+        wan_policy,
+        obs_version,
+        init_positions,
+    };
+
+    // Bounded monotonic collection across both sockets.
+    let window_start = Instant::now();
+    let hard_deadline = window_start + cfg.window.hard_timeout;
+    let mut validator = S8SessionPairValidator::new(expect.clone());
+    let mut all_wan_packets: Vec<ServerPacket> = Vec::new();
+    let mut all_leg_packets: Vec<ServerPacket> = Vec::new();
+    let mut first_pair_at: Option<Instant> = None;
+    let mut active_deadline = hard_deadline;
+
+    let validated = loop {
+        let now = Instant::now();
+        if now >= active_deadline {
+            match validator.status() {
+                S8ValidationStatus::Validated(pair) => break *pair,
+                S8ValidationStatus::Violation(v) => {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::Violation(v));
+                }
+                S8ValidationStatus::Pending(p) => {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::Pending(p));
+                }
+            }
+        }
+
+        let remaining = active_deadline.saturating_duration_since(now);
+        let step = remaining.min(Duration::from_millis(15));
+        match s8_recv_from_server(&wan, server_addr, step) {
+            Ok(Some(p)) => {
+                if all_wan_packets.len() >= MAX_CAPTURE_PACKETS {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::StorageLimitExceeded {
+                        wan_count: all_wan_packets.len(),
+                        leg_count: all_leg_packets.len(),
+                        limit: MAX_CAPTURE_PACKETS,
+                    });
+                }
+                validator.observe_wan(&p);
+                all_wan_packets.push(p);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                mgr.shutdown_all();
+                return Err(S8ScenarioError::TransportOrSetup(e));
+            }
+        }
+
+        let now_after_wan = Instant::now();
+        if now_after_wan < active_deadline {
+            let leg_step = active_deadline
+                .saturating_duration_since(now_after_wan)
+                .min(Duration::from_millis(15));
+            match s8_recv_from_server(&leg, server_addr, leg_step) {
+                Ok(Some(p)) => {
+                    if all_leg_packets.len() >= MAX_CAPTURE_PACKETS {
+                        mgr.shutdown_all();
+                        return Err(S8ScenarioError::StorageLimitExceeded {
+                            wan_count: all_wan_packets.len(),
+                            leg_count: all_leg_packets.len(),
+                            limit: MAX_CAPTURE_PACKETS,
+                        });
+                    }
+                    validator.observe_legacy(&p);
+                    all_leg_packets.push(p);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    mgr.shutdown_all();
+                    return Err(S8ScenarioError::TransportOrSetup(e));
+                }
+            }
+        }
+
+        match validator.status() {
+            S8ValidationStatus::Violation(v) => {
+                mgr.shutdown_all();
+                return Err(S8ScenarioError::Violation(v));
+            }
+            S8ValidationStatus::Pending(_) => {}
+            S8ValidationStatus::Validated(pair) => {
+                if let Some(tail) = cfg.window.post_pair_tail {
+                    if first_pair_at.is_none() {
+                        let t0 = Instant::now();
+                        let remaining_hard = hard_deadline.saturating_duration_since(t0);
+                        if remaining_hard < tail {
+                            mgr.shutdown_all();
+                            return Err(S8ScenarioError::InsufficientTailTime {
+                                tail_required: tail,
+                                remaining_before_hard_deadline: remaining_hard,
+                            });
+                        }
+                        first_pair_at = Some(t0);
+                        active_deadline = t0 + tail;
+                    }
+                } else {
+                    if pair.same_tick {
+                        break *pair;
+                    }
+                    if first_pair_at.is_none() {
+                        let t0 = Instant::now();
+                        first_pair_at = Some(t0);
+                        active_deadline = (t0 + Duration::from_millis(80)).min(hard_deadline);
+                    }
+                }
+            }
+        }
+    };
+
+    let window_elapsed = window_start.elapsed();
+    let tail_observed = first_pair_at.map(|t0| t0.elapsed());
+
+    if cfg.verify_replay {
+        let outcome = mgr.destroy_room(10).unwrap();
+        assert!(!outcome.has_error);
+        let rp = room.replay_path.as_deref().unwrap();
+        let mut verify_args = vec!["--replay", rp, "--embedded-only", "--verify"];
+        let ft_str = outcome.final_tick.map(|t| t.to_string());
+        if let Some(ref ft) = ft_str {
+            verify_args.push("--expect-final-tick");
+            verify_args.push(ft);
+        }
+        assert!(
+            run_verify_cli(&verify_args).status.success(),
+            "RoomManager replay verification failed"
+        );
+    }
+
+    mgr.shutdown_all();
+    Ok(S8RunCapture {
+        expect,
+        wan_caps: cfg.wan_caps,
+        wan_ack_sent,
+        validated,
+        all_wan_packets,
+        all_leg_packets,
+        window_elapsed,
+        tail_observed,
+    })
+}
+
+#[test]
+fn test_b2_01_s8_room_manager_live_udp_both_capabilities_and_replay_verify() {
+    use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
+
+    let cap = run_s8_room_manager_scenario(S8ScenarioConfig {
+        wan_caps: CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE,
+        confirm_positive_ack: true,
+        expect_delta: true,
+        window: S8ObservationWindow {
+            hard_timeout: Duration::from_secs(2),
+            post_pair_tail: None,
+        },
+        verify_replay: true,
+    })
+    .expect("S8 RoomManager live UDP WAN delta + legacy full snapshot + replay verify");
+    eprintln!(
+        "[S8 ok] caps=0x{:x}, K={}, wan_ack_sent={}, wan_tick={}, leg_tick={}, same_tick={}, wan_pkts={}, leg_pkts={}, wan_valid={}, leg_valid={}, elapsed_ms={}",
+        cap.wan_caps,
+        cap.expect.k_observed,
+        cap.wan_ack_sent,
+        cap.validated.wan_tick,
+        cap.validated.leg_tick,
+        cap.validated.same_tick,
+        cap.all_wan_packets.len(),
+        cap.all_leg_packets.len(),
+        cap.validated.wan_valid_seen,
+        cap.validated.leg_valid_seen,
+        cap.window_elapsed.as_millis()
+    );
+}
+
+#[test]
+fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
+    use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
+
+    const POST_PAIR_TAIL: Duration = Duration::from_millis(250);
+
+    // Control 1: remove ONLY CAP_DELTA_STATE from WAN join -> must positively deliver
+    // post-movement WAN keyframes (full names, no delta during full tail) and legacy snapshots,
+    // and then fail with MissingRequiredWanDelta when DeltaFrom(K) is reapplied.
+    let c1 = run_s8_room_manager_scenario(S8ScenarioConfig {
+        wan_caps: CAP_VERSIONED_OBSTACLES,
+        confirm_positive_ack: true,
+        expect_delta: false,
+        window: S8ObservationWindow {
+            hard_timeout: Duration::from_secs(2),
+            post_pair_tail: Some(POST_PAIR_TAIL),
+        },
+        verify_replay: false,
+    })
+    .expect("control 1 (no CAP_DELTA_STATE) must positively validate KeyframesOnly over full tail");
+    assert_eq!(c1.validated.wan_policy, S8WanStatePolicy::KeyframesOnly);
+    assert!(
+        c1.tail_observed.is_some_and(|d| d >= POST_PAIR_TAIL),
+        "control 1 required at least {POST_PAIR_TAIL:?} after the pair, observed {:?}",
+        c1.tail_observed
+    );
+    let mut c1_delta_expect = c1.expect.clone();
+    c1_delta_expect.wan_policy = S8WanStatePolicy::DeltaFrom(c1.expect.k_observed);
+    let c1_recheck =
+        validate_s8_session_pair(&c1.all_wan_packets, &c1.all_leg_packets, &c1_delta_expect);
+    assert!(
+        matches!(
+            c1_recheck,
+            S8ValidationStatus::Pending(S8PendingReason::MissingRequiredWanDelta {
+                wan_valid_keyframes_seen,
+                leg_valid_seen,
+            }) if wan_valid_keyframes_seen > 0 && leg_valid_seen > 0
+        ),
+        "expected MissingRequiredWanDelta with positive traffic on control 1, got {c1_recheck:?}"
+    );
+    eprintln!(
+        "[R2-01 control 1 ok] caps=0x{:x}, K={}, wan_ack_sent={}, wan_tick={}, leg_tick={}, same_tick={}, wan_pkts={}, leg_pkts={}, tail_ms={:?}, elapsed_ms={}",
+        c1.wan_caps,
+        c1.expect.k_observed,
+        c1.wan_ack_sent,
+        c1.validated.wan_tick,
+        c1.validated.leg_tick,
+        c1.validated.same_tick,
+        c1.all_wan_packets.len(),
+        c1.all_leg_packets.len(),
+        c1.tail_observed.map(|d| d.as_millis()),
+        c1.window_elapsed.as_millis()
+    );
+
+    // Control 2: fresh session with ack_snapshot_tick=0 from start -> must positively validate
+    // KeyframesOnly over full tail, and fail with MissingRequiredWanDelta under DeltaFrom(K).
+    let c2 = run_s8_room_manager_scenario(S8ScenarioConfig {
+        wan_caps: CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE,
+        confirm_positive_ack: false,
+        expect_delta: false,
+        window: S8ObservationWindow {
+            hard_timeout: Duration::from_secs(2),
+            post_pair_tail: Some(POST_PAIR_TAIL),
+        },
+        verify_replay: false,
+    })
+    .expect("control 2 (ack_snapshot_tick=0) must positively validate KeyframesOnly over full tail");
+    assert_eq!(c2.wan_ack_sent, 0);
+    assert_eq!(c2.validated.wan_policy, S8WanStatePolicy::KeyframesOnly);
+    assert!(
+        c2.tail_observed.is_some_and(|d| d >= POST_PAIR_TAIL),
+        "control 2 required at least {POST_PAIR_TAIL:?} after the pair, observed {:?}",
+        c2.tail_observed
+    );
+    let mut c2_delta_expect = c2.expect.clone();
+    c2_delta_expect.wan_policy = S8WanStatePolicy::DeltaFrom(c2.expect.k_observed);
+    let c2_recheck =
+        validate_s8_session_pair(&c2.all_wan_packets, &c2.all_leg_packets, &c2_delta_expect);
+    assert!(
+        matches!(
+            c2_recheck,
+            S8ValidationStatus::Pending(S8PendingReason::MissingRequiredWanDelta {
+                wan_valid_keyframes_seen,
+                leg_valid_seen,
+            }) if wan_valid_keyframes_seen > 0 && leg_valid_seen > 0
+        ),
+        "expected MissingRequiredWanDelta with positive traffic on control 2, got {c2_recheck:?}"
+    );
+    eprintln!(
+        "[R2-01 control 2 ok] caps=0x{:x}, K={}, wan_ack_sent={}, wan_tick={}, leg_tick={}, same_tick={}, wan_pkts={}, leg_pkts={}, tail_ms={:?}, elapsed_ms={}",
+        c2.wan_caps,
+        c2.expect.k_observed,
+        c2.wan_ack_sent,
+        c2.validated.wan_tick,
+        c2.validated.leg_tick,
+        c2.validated.same_tick,
+        c2.all_wan_packets.len(),
+        c2.all_leg_packets.len(),
+        c2.tail_observed.map(|d| d.as_millis()),
+        c2.window_elapsed.as_millis()
+    );
+
+    // Capture a real valid S8 pair for packet-level negative controls 3-7.
+    let good = run_s8_room_manager_scenario(S8ScenarioConfig {
+        wan_caps: CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE,
+        confirm_positive_ack: true,
+        expect_delta: true,
+        window: S8ObservationWindow {
+            hard_timeout: Duration::from_secs(2),
+            post_pair_tail: None,
+        },
+        verify_replay: false,
+    })
+    .expect("baseline valid S8 capture");
+
+    // Control 3: alter baseline_tick of observed WAN delta.
+    let mut bad_baseline = good.validated.wan_packet.clone();
+    if let Some(server_packet::Payload::WorldState(ref mut ws)) = bad_baseline.payload {
+        ws.baseline_tick = good.expect.k_observed + 1;
+    }
+    let c3 = validate_s8_session_pair(
+        &[bad_baseline],
+        std::slice::from_ref(&good.validated.leg_packet),
+        &good.expect,
+    );
+    assert!(
+        matches!(
+            c3,
+            S8ValidationStatus::Violation(S8ValidationViolation::WanDeltaBaselineMismatch { .. })
+        ),
+        "unexpected control 3 status: {c3:?}"
+    );
+    eprintln!("[R-02 control 3 observed] {c3:?}");
+
+    // Control 4: swap assigned entity IDs between WAN and legacy players.
+    let mut swapped_expect = good.expect.clone();
+    std::mem::swap(&mut swapped_expect.wan_eid, &mut swapped_expect.leg_eid);
+    let c4 = validate_s8_session_pair(
+        std::slice::from_ref(&good.validated.wan_packet),
+        std::slice::from_ref(&good.validated.leg_packet),
+        &swapped_expect,
+    );
+    assert!(
+        matches!(
+            c4,
+            S8ValidationStatus::Violation(
+                S8ValidationViolation::IncompatibleWanDisplacement { .. }
+            )
+        ),
+        "unexpected control 4 status: {c4:?}"
+    );
+    eprintln!("[R-02 control 4 observed] {c4:?}");
+
+    // Control 5: deliver delta to legacy client.
+    let mut leg_delta = good.validated.leg_packet.clone();
+    if let Some(server_packet::Payload::WorldState(ref mut ws)) = leg_delta.payload {
+        ws.is_delta = true;
+        ws.baseline_tick = good.expect.k_observed;
+    }
+    let c5 = validate_s8_session_pair(
+        std::slice::from_ref(&good.validated.wan_packet),
+        &[leg_delta],
+        &good.expect,
+    );
+    assert!(
+        matches!(
+            c5,
+            S8ValidationStatus::Violation(S8ValidationViolation::LegacyReceivedDelta {
+                is_delta: true,
+                ..
+            })
+        ),
+        "unexpected control 5 status: {c5:?}"
+    );
+    eprintln!("[R-02 control 5 observed] {c5:?}");
+
+    // Control 6: deliver only keyframes to WAN after confirmation.
+    let mut wan_only_kf = good.validated.wan_packet.clone();
+    if let Some(server_packet::Payload::WorldState(ref mut ws)) = wan_only_kf.payload {
+        ws.is_delta = false;
+        ws.baseline_tick = 0;
+        for ent in &mut ws.entities {
+            if ent.id == good.expect.wan_eid {
+                ent.name = "WanPlayer".to_string();
+            } else if ent.id == good.expect.leg_eid {
+                ent.name = "LegPlayer".to_string();
+            }
+        }
+    }
+    let c6 = validate_s8_session_pair(
+        &[wan_only_kf],
+        std::slice::from_ref(&good.validated.leg_packet),
+        &good.expect,
+    );
+    assert!(
+        matches!(
+            c6,
+            S8ValidationStatus::Pending(S8PendingReason::MissingRequiredWanDelta {
+                wan_valid_keyframes_seen: 1,
+                leg_valid_seen: 1,
+            })
+        ),
+        "unexpected control 6 status: {c6:?}"
+    );
+    eprintln!("[R-02 control 6 observed] {c6:?}");
+
+    // Control 7: swap movement ACKs between sessions.
+    let mut wan_bad_ack = good.validated.wan_packet.clone();
+    wan_bad_ack.ack_movement_sequence_id = 11;
+    let mut leg_bad_ack = good.validated.leg_packet.clone();
+    leg_bad_ack.ack_movement_sequence_id = 10;
+    let c7 = validate_s8_session_pair(&[wan_bad_ack], &[leg_bad_ack], &good.expect);
+    assert!(
+        matches!(
+            c7,
+            S8ValidationStatus::Violation(S8ValidationViolation::WanSwappedMovementAck { ack: 11 })
+        ),
+        "unexpected control 7 status: {c7:?}"
+    );
+    eprintln!("[R-02 control 7 observed] {c7:?}");
+}
+
+#[test]
+fn test_b2_01_r2_01_s8_validator_regression_matrix() {
+    use loci2d::network::packets::{EntityState, StaticObstacleState, Vector2, WorldState};
+    use std::collections::BTreeMap;
+
+    let mut init_positions = BTreeMap::new();
+    init_positions.insert(101u64, (-60_i32, -20_i32));
+    init_positions.insert(102u64, (-20_i32, -60_i32));
+    let k = 5u64;
+    let obs_version = 1u32;
+
+    let expect_kf = S8PostMoveExpect {
+        room_id: 10,
+        wan_eid: 101,
+        leg_eid: 102,
+        wan_ep: 2,
+        leg_ep: 1,
+        k_observed: k,
+        wan_policy: S8WanStatePolicy::KeyframesOnly,
+        obs_version,
+        init_positions: init_positions.clone(),
+    };
+    let mut expect_delta = expect_kf.clone();
+    expect_delta.wan_policy = S8WanStatePolicy::DeltaFrom(k);
+
+    let make_pkt = |epoch: u32,
+                    ack: u64,
+                    tick: u64,
+                    is_delta: bool,
+                    baseline_tick: u64,
+                    with_names: bool,
+                    with_obstacle: bool,
+                    moved: bool|
+     -> ServerPacket {
+        let (wan_x, leg_y) = if moved { (-50, -50) } else { (-60, -60) };
+        let entities = vec![
+            EntityState {
+                id: 101,
+                name: if with_names { "WanPlayer".into() } else { String::new() },
+                position: Some(Vector2 { x_bits: wan_x, y_bits: -20 }),
+                ..Default::default()
+            },
+            EntityState {
+                id: 102,
+                name: if with_names { "LegPlayer".into() } else { String::new() },
+                position: Some(Vector2 { x_bits: -20, y_bits: leg_y }),
+                ..Default::default()
+            },
+        ];
+        let obstacles = if with_obstacle {
+            vec![StaticObstacleState {
+                blueprint: "pillar".into(),
+                ..Default::default()
+            }]
+        } else {
+            vec![]
+        };
+        ServerPacket {
+            room_id: 10,
+            session_epoch: epoch,
+            ack_movement_sequence_id: ack,
+            payload: Some(server_packet::Payload::WorldState(WorldState {
+                tick,
+                is_delta,
+                baseline_tick,
+                entities,
+                obstacles,
+                obstacles_version: obs_version,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    };
+
+    let valid_wan_kf = make_pkt(2, 10, k + 2, false, 0, true, false, true);
+    let valid_leg = make_pkt(1, 11, k + 2, false, 0, true, true, true);
+    let forbidden_delta_early = make_pkt(2, 0, k + 1, true, k + 99, false, false, false);
+    let forbidden_delta_late = make_pkt(2, 10, k + 3, true, k, false, false, true);
+
+    // 1. Both empty.
+    assert!(matches!(
+        validate_s8_session_pair(&[], &[], &expect_kf),
+        S8ValidationStatus::Pending(S8PendingReason::EmptyBoth)
+    ));
+    // 2. Only WAN empty.
+    assert!(matches!(
+        validate_s8_session_pair(&[], std::slice::from_ref(&valid_leg), &expect_kf),
+        S8ValidationStatus::Pending(S8PendingReason::EmptyWan { leg_valid_seen: 1 })
+    ));
+    // 3. Only legacy empty.
+    assert!(matches!(
+        validate_s8_session_pair(std::slice::from_ref(&valid_wan_kf), &[], &expect_kf),
+        S8ValidationStatus::Pending(S8PendingReason::EmptyLegacy { wan_valid_seen: 1 })
+    ));
+    // 4. Only pre-movement snapshots (tick <= K, ack=0).
+    let pre_wan = make_pkt(2, 0, k, false, 0, true, false, false);
+    let pre_leg = make_pkt(1, 0, k, false, 0, true, true, false);
+    assert!(matches!(
+        validate_s8_session_pair(&[pre_wan], &[pre_leg], &expect_kf),
+        S8ValidationStatus::Pending(S8PendingReason::MissingPostMoveWan { .. })
+    ));
+    // 5. Correct ACK without actual displacement.
+    let no_move_wan = make_pkt(2, 10, k + 2, false, 0, true, false, false);
+    assert!(matches!(
+        validate_s8_session_pair(&[no_move_wan], std::slice::from_ref(&valid_leg), &expect_kf),
+        S8ValidationStatus::Pending(S8PendingReason::MissingPostMoveWan { .. })
+    ));
+    // 6. Correct displacement with wrong ACK (e.g. 0 instead of 10).
+    let wrong_ack_wan = make_pkt(2, 0, k + 2, false, 0, true, false, true);
+    assert!(matches!(
+        validate_s8_session_pair(
+            &[wrong_ack_wan],
+            std::slice::from_ref(&valid_leg),
+            &expect_kf
+        ),
+        S8ValidationStatus::Pending(S8PendingReason::MissingPostMoveWan { .. })
+    ));
+    // 7. Forbidden WAN delta BEFORE valid pair in KeyframesOnly (even with invalid baseline & ACK 0).
+    assert!(matches!(
+        validate_s8_session_pair(
+            &[forbidden_delta_early, valid_wan_kf.clone()],
+            std::slice::from_ref(&valid_leg),
+            &expect_kf
+        ),
+        S8ValidationStatus::Violation(S8ValidationViolation::ForbiddenWanDelta {
+            tick: 6,
+            baseline_tick: 104,
+        })
+    ));
+    // 8. Forbidden WAN delta AFTER same-tick valid pair in KeyframesOnly.
+    let mut validator = S8SessionPairValidator::new(expect_kf.clone());
+    validator.observe_wan(&valid_wan_kf);
+    validator.observe_legacy(&valid_leg);
+    assert!(matches!(
+        validator.status(),
+        S8ValidationStatus::Validated(pair)
+            if pair.same_tick && pair.wan_tick == k + 2 && pair.leg_tick == k + 2
+    ));
+    validator.observe_wan(&forbidden_delta_late);
+    assert!(matches!(
+        validator.status(),
+        S8ValidationStatus::Violation(S8ValidationViolation::ForbiddenWanDelta {
+            tick: 8,
+            baseline_tick: 5,
+        })
+    ));
+    // 9. Only valid keyframes under DeltaFrom(K).
+    assert!(matches!(
+        validate_s8_session_pair(
+            std::slice::from_ref(&valid_wan_kf),
+            std::slice::from_ref(&valid_leg),
+            &expect_delta
+        ),
+        S8ValidationStatus::Pending(S8PendingReason::MissingRequiredWanDelta {
+            wan_valid_keyframes_seen: 1,
+            leg_valid_seen: 1,
+        })
+    ));
+
+    // Positive control: KeyframesOnly accepts valid pair with same tick.
+    assert!(matches!(
+        validate_s8_session_pair(
+            std::slice::from_ref(&valid_wan_kf),
+            std::slice::from_ref(&valid_leg),
+            &expect_kf
+        ),
+        S8ValidationStatus::Validated(ref pair)
+            if pair.wan_tick == 7 && pair.leg_tick == 7 && pair.same_tick
+    ));
+}
+
+#[test]
+fn test_b2_01_r2_02_alias_join_reordering_classifier_matrix() {
+    use loci2d::network::packets::{
+        ObstacleSyncChunk, Pong, ServerResponse, WorldState, WorldStateFragment,
+    };
+
+    let server_addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+    let wrong_addr: SocketAddr = "127.0.0.1:41999".parse().unwrap();
+    let t0 = Instant::now();
+
+    let new_alias_classifier = || {
+        SilentDropClassifier::new(
+            server_addr,
+            ExpectedPositiveControl::JoinSuccess {
+                expected_seq: 10,
+                expected_room_id: 7,
+                forbidden_seqs: vec![1],
+            },
+            None,
+            false,
+            false,
+            SilentDropWindow {
+                start: t0,
+                control_timeout: Duration::from_secs(2),
+                post_control_tail: Duration::from_millis(180),
+                hard_timeout: Duration::from_millis(2500),
+            },
+        )
+    };
+
+    let make_ws = |room_id: u64, epoch: u32, ack: u64, tick: u64| ServerPacket {
+        room_id,
+        session_epoch: epoch,
+        sequence_id: tick,
+        ack_movement_sequence_id: ack,
+        payload: Some(server_packet::Payload::WorldState(WorldState {
+            tick,
+            ..Default::default()
+        })),
+    };
+
+    let make_join = |room_id: u64, epoch: u32, entity_id: u64, token: &str| ServerPacket {
+        room_id,
+        session_epoch: epoch,
+        sequence_id: 10,
+        ack_movement_sequence_id: 0,
+        payload: Some(server_packet::Payload::Response(ServerResponse {
+            sequence_id: 10,
+            status: "joined".to_string(),
+            session_token: token.to_string(),
+            room_id,
+            session_epoch: epoch,
+            entity_id,
+        })),
+    };
+
+    let make_r1 = |room_id: u64, epoch: u32| ServerPacket {
+        room_id,
+        session_epoch: epoch,
+        sequence_id: 1,
+        ack_movement_sequence_id: 0,
+        payload: Some(server_packet::Payload::Response(ServerResponse {
+            sequence_id: 1,
+            status: "rejected".to_string(),
+            room_id,
+            session_epoch: epoch,
+            entity_id: 0,
+            ..Default::default()
+        })),
+    };
+
+    let synth_tok_a = "synthetic_alias_tok_a";
+    let synth_tok_b = "synthetic_alias_tok_b";
+
+    // Case 1: J(3) -> W(3) (normal order).
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3) accepted");
+        c.classify_datagram(t0 + Duration::from_millis(60), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3) after J(3) accepted");
+        assert_eq!(c.current_deadline(), t0 + Duration::from_millis(230));
+        let pkt = c.finish().expect("control present");
+        assert_eq!(pkt.session_epoch, 3);
+    }
+
+    // Case 2: W(3) -> J(3) (reordered snapshot before joined).
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        // Snapshot tick collides with seq=10 to verify type check precedes seq check.
+        c.classify_datagram(t0 + Duration::from_millis(40), server_addr, make_ws(7, 3, 0, 10))
+            .expect("pending W(3) accepted");
+        // Snapshot must not start post-control tail or satisfy control.
+        assert_eq!(c.current_deadline(), t0 + Duration::from_secs(2));
+        c.classify_datagram(t0 + Duration::from_millis(55), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3) matching provisional W(3) accepted");
+        assert_eq!(c.current_deadline(), t0 + Duration::from_millis(235));
+        let pkt = c.finish().expect("control present");
+        assert_eq!(pkt.room_id, 7);
+        assert_eq!(pkt.session_epoch, 3);
+    }
+
+    // Case 3: W(3) -> W(3) -> J(3) (constant storage, single provisional scope).
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(30), server_addr, make_ws(7, 3, 0, 1))
+            .expect("first W(3)");
+        c.classify_datagram(t0 + Duration::from_millis(35), server_addr, make_ws(7, 3, 0, 2))
+            .expect("second W(3)");
+        assert!(matches!(
+            c.alias_phase,
+            Some(AliasJoinPhase::AwaitingConfirmation {
+                provisional_scope: Some((7, 3)),
+                provisional_snapshot_count: 2,
+            })
+        ));
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3)");
+        assert!(c.finish().is_ok());
+    }
+
+    // Case 4: W(3) observed BEFORE valid join sent -> immediate error.
+    {
+        let mut c = new_alias_classifier();
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect_err("W(3) before send must fail");
+        assert!(err.contains("before valid join was sent"), "unexpected error: {err}");
+    }
+
+    // Case 5: Snapshot from another room (9 != 7) -> immediate error.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(9, 3, 0, 1))
+            .expect_err("wrong room snapshot must fail");
+        assert!(err.contains("invalid pending WorldState scope"), "unexpected error: {err}");
+    }
+
+    // Case 6: W(0) (zero epoch) -> immediate error.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 0, 0, 1))
+            .expect_err("epoch 0 snapshot must fail");
+        assert!(err.contains("positive epoch"), "unexpected error: {err}");
+    }
+
+    // Case 7: W(3) -> J(4) -> rejected before confirming control.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(20), server_addr, make_join(7, 4, 42, synth_tok_a))
+            .expect_err("J(4) conflicting with W(3) must fail");
+        assert!(err.contains("conflicts with provisional"), "unexpected error: {err}");
+        assert!(c.control_packet.is_none());
+    }
+
+    // Case 8: W(3) -> W(4) -> immediate divergence error.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(20), server_addr, make_ws(7, 4, 0, 2))
+            .expect_err("W(4) conflicting with W(3) must fail");
+        assert!(err.contains("divergent pending WorldState"), "unexpected error: {err}");
+    }
+
+    // Case 9: W(3) without confirmation -> finish() fails.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        let err = c.finish().expect_err("missing control must fail");
+        assert!(err.contains("missing required positive control"), "unexpected error: {err}");
+    }
+
+    // Case 10: W(3) -> R1 -> J(3) -> fails immediately upon observing R1.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(15), server_addr, make_r1(0, 0))
+            .expect_err("R1 before J(3) must fail");
+        assert!(err.contains("forbidden ServerResponse"), "unexpected error: {err}");
+    }
+
+    // Case 11: W(3) -> J(3) -> R1 -> fails during post-control tail.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        c.classify_datagram(t0 + Duration::from_millis(20), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(40), server_addr, make_r1(0, 0))
+            .expect_err("R1 after J(3) must fail");
+        assert!(err.contains("forbidden ServerResponse"), "unexpected error: {err}");
+    }
+
+    // Case 12: J(3) -> J(4) -> conflicting duplicate scope rejected.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(20), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(40), server_addr, make_join(7, 4, 42, synth_tok_a))
+            .expect_err("J(4) duplicate must fail");
+        assert!(err.contains("conflicting duplicate JoinSuccess scope"), "unexpected error: {err}");
+    }
+
+    // Case 13: Continuous snapshots without confirmation preserve original 2s deadline.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        for i in 1..=25u64 {
+            c.classify_datagram(
+                t0 + Duration::from_millis(i * 100),
+                server_addr,
+                make_ws(7, 3, 0, i),
+            )
+            .expect("pending W(3)");
+            assert_eq!(c.current_deadline(), t0 + Duration::from_secs(2));
+        }
+        assert!(c.finish().is_err());
+    }
+
+    // Complementary checks required by R2-02:
+    // (a) Identical duplicate J(3) preserves original confirmation deadline.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("first J(3)");
+        let first_dl = c.current_deadline();
+        c.classify_datagram(t0 + Duration::from_millis(120), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("identical duplicate J(3)");
+        assert_eq!(c.current_deadline(), first_dl);
+        assert_eq!(c.control_count, 2);
+    }
+
+    // (b) Divergent duplicate entity_id and session_token rejected without leaking token.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("first J(3)");
+        let err_eid = c
+            .classify_datagram(t0 + Duration::from_millis(60), server_addr, make_join(7, 3, 99, synth_tok_a))
+            .expect_err("duplicate entity_id mismatch must fail");
+        assert!(err_eid.contains("entity_id"), "unexpected error: {err_eid}");
+        let err_tok = c
+            .classify_datagram(t0 + Duration::from_millis(70), server_addr, make_join(7, 3, 42, synth_tok_b))
+            .expect_err("duplicate token mismatch must fail");
+        assert!(err_tok.contains("redacted"), "unexpected error: {err_tok}");
+        assert!(!err_tok.contains(synth_tok_a) && !err_tok.contains(synth_tok_b));
+    }
+
+    // (c) Divergent snapshot after confirmation fails.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(60), server_addr, make_ws(7, 4, 0, 2))
+            .expect_err("post-confirm divergent snapshot must fail");
+        assert!(err.contains("post-confirm WorldState"), "unexpected error: {err}");
+    }
+
+    // (d) Pending phase rejects non-zero ACK, wrong sender, fragments, ObstacleSync, Pong, missing payload.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        assert!(
+            c.classify_datagram(t0, server_addr, make_ws(7, 3, 1, 1))
+                .expect_err("non-zero ack")
+                .contains("non-zero ack_movement_sequence_id")
+        );
+        assert!(
+            c.classify_datagram(t0, wrong_addr, make_ws(7, 3, 0, 1))
+                .expect_err("wrong sender")
+                .contains("unexpected sender")
+        );
+        assert!(
+            c.classify_datagram(
+                t0,
+                server_addr,
+                ServerPacket {
+                    room_id: 7,
+                    session_epoch: 3,
+                    payload: Some(server_packet::Payload::WorldStateFragment(
+                        WorldStateFragment::default(),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .expect_err("fragment forbidden")
+            .contains("WorldStateFragment")
+        );
+        assert!(
+            c.classify_datagram(
+                t0,
+                server_addr,
+                ServerPacket {
+                    room_id: 7,
+                    session_epoch: 3,
+                    payload: Some(server_packet::Payload::ObstacleSync(
+                        ObstacleSyncChunk::default(),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .expect_err("obstacle sync forbidden")
+            .contains("ObstacleSync")
+        );
+        assert!(
+            c.classify_datagram(
+                t0,
+                server_addr,
+                ServerPacket {
+                    room_id: 7,
+                    session_epoch: 3,
+                    payload: Some(server_packet::Payload::Pong(Pong {
+                        client_sequence_id: 10,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err("pong forbidden")
+            .contains("Pong")
+        );
+        assert!(
+            c.classify_datagram(
+                t0,
+                server_addr,
+                ServerPacket {
+                    room_id: 7,
+                    session_epoch: 3,
+                    payload: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("missing payload")
+            .contains("missing payload")
+        );
+    }
+
+    // (e) Premature J(3) and R1 before valid join sent both fail immediately.
+    {
+        let mut c1 = new_alias_classifier();
+        assert!(
+            c1.classify_datagram(t0, server_addr, make_join(7, 3, 42, synth_tok_a))
+                .expect_err("premature J(3)")
+                .contains("before valid join was sent")
+        );
+        let mut c2 = new_alias_classifier();
+        assert!(
+            c2.classify_datagram(t0, server_addr, make_r1(0, 0))
+                .expect_err("R1 before send")
+                .contains("forbidden ServerResponse")
+        );
+    }
 }

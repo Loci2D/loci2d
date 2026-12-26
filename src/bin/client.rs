@@ -1718,6 +1718,7 @@ mod tests {
                 session_token: "evil_token".to_string(),
                 room_id: 0,
                 session_epoch: 0,
+                entity_id: 0,
             })),
         };
         let mut rogue_resp_buf = Vec::new();
@@ -1750,6 +1751,7 @@ mod tests {
                 session_token: "trusted_token".to_string(),
                 room_id: 1,
                 session_epoch: 7,
+                entity_id: 1,
             })),
         };
         let mut valid_resp_buf = Vec::new();
@@ -1812,6 +1814,7 @@ mod tests {
                 session_token: "tok_late".to_string(),
                 room_id: 1,
                 session_epoch: 1,
+                entity_id: 1,
             })),
         };
         let mut buf = Vec::new();
@@ -1851,6 +1854,7 @@ mod tests {
                 session_token: "tok_1".to_string(),
                 room_id: 1,
                 session_epoch: 10,
+                entity_id: 1,
             })),
         };
         let mut buf = Vec::new();
@@ -1875,6 +1879,7 @@ mod tests {
                 session_token: "tok_1".to_string(),
                 room_id: 1,
                 session_epoch: 11,
+                entity_id: 1,
             })),
         };
         buf.clear();
@@ -1911,6 +1916,7 @@ mod tests {
             session_token: "tok_1".to_string(),
             room_id: 3,
             session_epoch: 5,
+            entity_id: 7,
         });
         assert!(joined_msg.contains("New session JOINED"));
         assert!(joined_msg.contains("room_id=3"));
@@ -1922,6 +1928,7 @@ mod tests {
             session_token: "tok_1".to_string(),
             room_id: 0,
             session_epoch: 0,
+            entity_id: 0,
         });
         assert!(resumed_msg.contains("Session RESUMED"));
     }
@@ -2010,6 +2017,7 @@ mod tests {
                 session_token: "tok_r4".to_string(),
                 room_id: 1,
                 session_epoch: 1,
+                entity_id: 1,
             }));
         }
 
@@ -2323,6 +2331,7 @@ mod tests {
             session_token: "tok_leg".to_string(),
             room_id: 0,
             session_epoch: 0,
+            entity_id: 0,
         }));
         sess.latest_snapshot_obstacles_version = Some(3);
         assert!(sess
@@ -2337,6 +2346,7 @@ mod tests {
             session_token: "tok_v07".to_string(),
             room_id: 1,
             session_epoch: 5,
+            entity_id: 2,
         }));
         sess.latest_snapshot_obstacles_version = Some(4);
         let req1 = sess
@@ -2414,6 +2424,7 @@ mod tests {
                 session_token: "tok_a".to_string(),
                 room_id: 1,
                 session_epoch: 10,
+                entity_id: 1,
             })),
         };
         assert!(
@@ -2597,6 +2608,7 @@ mod tests {
                 session_token: "tok_b".to_string(),
                 room_id: 2,
                 session_epoch: 11,
+                entity_id: 1,
             })),
         };
         assert!(process_server_datagram(
@@ -2642,6 +2654,7 @@ mod tests {
             session_token: "tok_kf".to_string(),
             room_id: 1,
             session_epoch: 5,
+            entity_id: 1,
         }));
 
         let delta = WorldState {
@@ -2694,6 +2707,7 @@ mod tests {
                 session_token: "tok_1".to_string(),
                 room_id: 1,
                 session_epoch: 1,
+                entity_id: 1,
             })),
         };
         process_server_datagram(trusted_addr, trusted_addr, &join_pkt.encode_to_vec(), &session);
@@ -3195,5 +3209,76 @@ mod tests {
         assert_eq!(decoded_13.tick, 13);
         assert_eq!(sess.last_applied_snapshot_tick, Some(13));
         assert_eq!(sess.last_ack_movement_seq, 9);
+    }
+
+    #[test]
+    fn test_b2_01_s7_cli_reads_frozen_legacy_and_v071_server_responses() {
+        let trusted_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let session = Mutex::new(SessionState::default());
+
+        // 1. Frozen v0.6 wire bytes (fields 1-3 only, no room/epoch/entity_id).
+        let frozen_v06: &[u8] = &[
+            0x08, 0x01, // outer.seq=1
+            0x1a, 0x12, // payload.response len=18
+            0x08, 0x01, // resp.seq=1
+            0x12, 0x06, b'j', b'o', b'i', b'n', b'e', b'd', // status="joined"
+            0x1a, 0x06, b't', b'o', b'k', b'_', b'0', b'6', // token="tok_06"
+        ];
+        session
+            .lock()
+            .unwrap()
+            .begin_join("LegacyCli".to_string(), 1, "");
+        let (pkt_legacy, accepted_legacy, _) =
+            process_server_datagram(trusted_addr, trusted_addr, frozen_v06, &session)
+                .expect("CLI must decode legacy ServerResponse");
+        assert!(accepted_legacy);
+        assert!(session.lock().unwrap().legacy_server);
+        match pkt_legacy.payload {
+            Some(server_packet::Payload::Response(r)) => {
+                assert_eq!(r.status, "joined");
+                assert_eq!(r.room_id, 0);
+                assert_eq!(r.session_epoch, 0);
+                assert_eq!(r.entity_id, 0);
+            }
+            other => panic!("unexpected legacy payload: {other:?}"),
+        }
+
+        // 2. Modern v0.7.1 response carrying multibyte entity_id=512.
+        session
+            .lock()
+            .unwrap()
+            .begin_join("ModernCli".to_string(), 2, "");
+        let modern_pkt = ServerPacket {
+            sequence_id: 2,
+            ack_movement_sequence_id: 0,
+            room_id: 3,
+            session_epoch: 9,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 2,
+                status: "joined".to_string(),
+                session_token: "tok_v071".to_string(),
+                room_id: 3,
+                session_epoch: 9,
+                entity_id: 512,
+            })),
+        };
+        let (pkt_modern, accepted_modern, _) = process_server_datagram(
+            trusted_addr,
+            trusted_addr,
+            &modern_pkt.encode_to_vec(),
+            &session,
+        )
+        .expect("CLI must decode v0.7.1 ServerResponse");
+        assert!(accepted_modern);
+        assert!(!session.lock().unwrap().legacy_server);
+        assert_eq!(session.lock().unwrap().active_room_id, Some(3));
+        assert_eq!(session.lock().unwrap().active_session_epoch, Some(9));
+        match pkt_modern.payload {
+            Some(server_packet::Payload::Response(r)) => {
+                assert_eq!(r.status, "joined");
+                assert_eq!(r.entity_id, 512);
+            }
+            other => panic!("unexpected modern payload: {other:?}"),
+        }
     }
 }

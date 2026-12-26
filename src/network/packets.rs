@@ -319,6 +319,7 @@ mod tests {
                 session_token: "tok_abc123".to_string(),
                 room_id: 7,
                 session_epoch: 3,
+                entity_id: 42,
             })),
             ack_movement_sequence_id: 0,
             room_id: 7,
@@ -335,6 +336,7 @@ mod tests {
                 assert_eq!(r.session_token, "tok_abc123");
                 assert_eq!(r.room_id, 7);
                 assert_eq!(r.session_epoch, 3);
+                assert_eq!(r.entity_id, 42);
             }
             _ => panic!("Expected ServerResponse payload"),
         }
@@ -745,5 +747,279 @@ mod tests {
         assert!(is_u32_version_newer(1, u32::MAX));
         assert!(is_u32_version_newer(2, u32::MAX));
         assert!(!is_u32_version_newer(u32::MAX, 1));
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyV070ServerResponse {
+        #[prost(uint64, tag = "1")]
+        sequence_id: u64,
+        #[prost(string, tag = "2")]
+        status: String,
+        #[prost(string, tag = "3")]
+        session_token: String,
+        #[prost(uint64, tag = "4")]
+        room_id: u64,
+        #[prost(uint32, tag = "5")]
+        session_epoch: u32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyV070ServerPacket {
+        #[prost(uint64, tag = "1")]
+        sequence_id: u64,
+        #[prost(message, optional, tag = "3")]
+        response: Option<LegacyV070ServerResponse>,
+        #[prost(uint64, tag = "4")]
+        ack_movement_sequence_id: u64,
+        #[prost(uint64, tag = "8")]
+        room_id: u64,
+        #[prost(uint32, tag = "9")]
+        session_epoch: u32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyV06ServerResponse {
+        #[prost(uint64, tag = "1")]
+        sequence_id: u64,
+        #[prost(string, tag = "2")]
+        status: String,
+        #[prost(string, tag = "3")]
+        session_token: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyV06ServerPacket {
+        #[prost(uint64, tag = "1")]
+        sequence_id: u64,
+        #[prost(message, optional, tag = "3")]
+        response: Option<LegacyV06ServerResponse>,
+    }
+
+    fn validate_error_response(pkt: &ServerPacket) -> Result<(), &'static str> {
+        if pkt.ack_movement_sequence_id != 0 {
+            return Err("non-zero ack_movement_sequence_id on error response");
+        }
+        let Some(server_packet::Payload::Response(resp)) = pkt.payload.as_ref() else {
+            return Err("missing ServerResponse payload");
+        };
+        if pkt.sequence_id != resp.sequence_id {
+            return Err("envelope/response sequence_id mismatch");
+        }
+        if pkt.room_id != resp.room_id || pkt.session_epoch != resp.session_epoch {
+            return Err("envelope/response scope mismatch");
+        }
+        if resp.entity_id != 0 {
+            return Err("non-zero entity_id leaked on error response");
+        }
+        if !resp.session_token.is_empty() {
+            return Err("non-empty session_token leaked on error response");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_b2_01_s1_server_response_entity_id_roundtrip_multibyte_and_omitted_zero() {
+        let base_len_for_one = ServerPacket {
+            sequence_id: 11,
+            ack_movement_sequence_id: 0,
+            room_id: 3,
+            session_epoch: 5,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 11,
+                status: "joined".to_string(),
+                session_token: "synthetic_s1_tok".to_string(),
+                room_id: 3,
+                session_epoch: 5,
+                entity_id: 1,
+            })),
+        }
+        .encode_to_vec()
+        .len();
+
+        let ids = [1u64, 127, 128, 16_384, 1_000_003, (1u64 << 40) + 77, u64::MAX];
+        for status in ["joined", "resumed"] {
+            for entity_id in ids {
+                let pkt = ServerPacket {
+                    sequence_id: 11,
+                    ack_movement_sequence_id: 0,
+                    room_id: 3,
+                    session_epoch: 5,
+                    payload: Some(server_packet::Payload::Response(ServerResponse {
+                        sequence_id: 11,
+                        status: status.to_string(),
+                        session_token: "synthetic_s1_tok".to_string(),
+                        room_id: 3,
+                        session_epoch: 5,
+                        entity_id,
+                    })),
+                };
+                let wire = pkt.encode_to_vec();
+                if status == "joined" && entity_id >= 128 {
+                    assert!(
+                        wire.len() > base_len_for_one,
+                        "expected multibyte varint for entity_id={entity_id}"
+                    );
+                }
+                let decoded = ServerPacket::decode(&wire[..]).unwrap();
+                assert_eq!(decoded.sequence_id, 11);
+                assert_eq!(decoded.room_id, 3);
+                assert_eq!(decoded.session_epoch, 5);
+                assert_eq!(decoded.ack_movement_sequence_id, 0);
+                match decoded.payload {
+                    Some(server_packet::Payload::Response(r)) => {
+                        assert_eq!(r.sequence_id, 11);
+                        assert_eq!(r.status, status);
+                        assert_eq!(r.room_id, 3);
+                        assert_eq!(r.session_epoch, 5);
+                        assert_eq!(r.entity_id, entity_id);
+                    }
+                    other => panic!("unexpected payload: {other:?}"),
+                }
+            }
+        }
+
+        // Proto3 omits default zero entity_id on the wire and decodes omitted field as 0.
+        let err_with_zero = ServerPacket {
+            sequence_id: 9,
+            ack_movement_sequence_id: 0,
+            room_id: 0,
+            session_epoch: 0,
+            payload: Some(server_packet::Payload::Response(ServerResponse {
+                sequence_id: 9,
+                status: "rejected: invalid".to_string(),
+                session_token: String::new(),
+                room_id: 0,
+                session_epoch: 0,
+                entity_id: 0,
+            })),
+        };
+        let legacy_err = LegacyV070ServerPacket {
+            sequence_id: 9,
+            response: Some(LegacyV070ServerResponse {
+                sequence_id: 9,
+                status: "rejected: invalid".to_string(),
+                session_token: String::new(),
+                room_id: 0,
+                session_epoch: 0,
+            }),
+            ack_movement_sequence_id: 0,
+            room_id: 0,
+            session_epoch: 0,
+        };
+        let zero_wire = err_with_zero.encode_to_vec();
+        let legacy_wire = legacy_err.encode_to_vec();
+        assert_eq!(zero_wire, legacy_wire, "proto3 must omit zero entity_id");
+
+        let decoded_zero = ServerPacket::decode(&legacy_wire[..]).unwrap();
+        assert_eq!(validate_error_response(&decoded_zero), Ok(()));
+        match decoded_zero.payload.as_ref() {
+            Some(server_packet::Payload::Response(r)) => assert_eq!(r.entity_id, 0),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Negative control: leaked nonzero entity_id or token must fail validation.
+        let mut leaked_id = err_with_zero.clone();
+        if let Some(server_packet::Payload::Response(ref mut r)) = leaked_id.payload {
+            r.entity_id = 2;
+        }
+        assert!(validate_error_response(&leaked_id).is_err());
+
+        let mut leaked_tok = err_with_zero;
+        if let Some(server_packet::Payload::Response(ref mut r)) = leaked_tok.payload {
+            r.session_token = "synthetic_leaked".to_string();
+        }
+        assert!(validate_error_response(&leaked_tok).is_err());
+    }
+
+    #[test]
+    fn test_b2_01_s7_wire_compatibility_with_independent_legacy_decoders_and_frozen_bytes() {
+        // 1. New v0.7.1 joined & resumed (including multibyte entity_id) -> old independent decoders.
+        for (seq, status, entity_id) in [(1u64, "joined", 1u64), (2u64, "resumed", 300_007u64)] {
+            let new_pkt = ServerPacket {
+                sequence_id: seq,
+                ack_movement_sequence_id: 0,
+                room_id: 7,
+                session_epoch: 12,
+                payload: Some(server_packet::Payload::Response(ServerResponse {
+                    sequence_id: seq,
+                    status: status.to_string(),
+                    session_token: "synthetic_s7_tok".to_string(),
+                    room_id: 7,
+                    session_epoch: 12,
+                    entity_id,
+                })),
+            };
+            let wire = new_pkt.encode_to_vec();
+
+            let old_v070 = LegacyV070ServerPacket::decode(&wire[..]).unwrap();
+            assert_eq!(old_v070.sequence_id, seq);
+            assert_eq!(old_v070.ack_movement_sequence_id, 0);
+            assert_eq!(old_v070.room_id, 7);
+            assert_eq!(old_v070.session_epoch, 12);
+            let r70 = old_v070.response.expect("v0.7.0 decoded response");
+            assert_eq!(r70.sequence_id, seq);
+            assert_eq!(r70.status, status);
+            assert_eq!(r70.session_token, "synthetic_s7_tok");
+            assert_eq!(r70.room_id, 7);
+            assert_eq!(r70.session_epoch, 12);
+
+            let old_v06 = LegacyV06ServerPacket::decode(&wire[..]).unwrap();
+            assert_eq!(old_v06.sequence_id, seq);
+            let r6 = old_v06.response.expect("v0.6 decoded response");
+            assert_eq!(r6.sequence_id, seq);
+            assert_eq!(r6.status, status);
+            assert_eq!(r6.session_token, "synthetic_s7_tok");
+        }
+
+        // 2. Old independent encoders -> new decoder (entity_id defaults to 0).
+        let frozen_v070_bytes: &[u8] = &[
+            0x08, 0x05, // seq=5
+            0x1a, 0x16, // payload.response len=22
+            0x08, 0x05, // resp.seq=5
+            0x12, 0x06, b'j', b'o', b'i', b'n', b'e', b'd', // status="joined"
+            0x1a, 0x06, b't', b'o', b'k', b'_', b'7', b'0', // token="tok_70"
+            0x20, 0x09, // resp.room_id=9
+            0x28, 0x04, // resp.epoch=4
+            0x40, 0x09, // outer.room_id=9
+            0x48, 0x04, // outer.epoch=4
+        ];
+        let decoded_v070 = ServerPacket::decode(frozen_v070_bytes).unwrap();
+        assert_eq!(decoded_v070.sequence_id, 5);
+        assert_eq!(decoded_v070.room_id, 9);
+        assert_eq!(decoded_v070.session_epoch, 4);
+        match decoded_v070.payload {
+            Some(server_packet::Payload::Response(r)) => {
+                assert_eq!(r.sequence_id, 5);
+                assert_eq!(r.status, "joined");
+                assert_eq!(r.session_token, "tok_70");
+                assert_eq!(r.room_id, 9);
+                assert_eq!(r.session_epoch, 4);
+                assert_eq!(r.entity_id, 0);
+            }
+            other => panic!("unexpected v0.7.0 payload: {other:?}"),
+        }
+
+        let frozen_v06_bytes: &[u8] = &[
+            0x08, 0x03, // seq=3
+            0x1a, 0x13, // payload.response len=19
+            0x08, 0x03, // resp.seq=3
+            0x12, 0x07, b'r', b'e', b's', b'u', b'm', b'e', b'd', // status="resumed"
+            0x1a, 0x06, b't', b'o', b'k', b'_', b'0', b'6', // token="tok_06"
+        ];
+        let decoded_v06 = ServerPacket::decode(frozen_v06_bytes).unwrap();
+        assert_eq!(decoded_v06.sequence_id, 3);
+        assert_eq!(decoded_v06.room_id, 0);
+        assert_eq!(decoded_v06.session_epoch, 0);
+        match decoded_v06.payload {
+            Some(server_packet::Payload::Response(r)) => {
+                assert_eq!(r.sequence_id, 3);
+                assert_eq!(r.status, "resumed");
+                assert_eq!(r.session_token, "tok_06");
+                assert_eq!(r.room_id, 0);
+                assert_eq!(r.session_epoch, 0);
+                assert_eq!(r.entity_id, 0);
+            }
+            other => panic!("unexpected v0.6 payload: {other:?}"),
+        }
     }
 }

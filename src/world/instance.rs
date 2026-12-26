@@ -1090,6 +1090,7 @@ impl Instance {
                             session_token: res.session_token().to_string(),
                             room_id: self.id,
                             session_epoch: epoch,
+                            entity_id: res.entity_id(),
                         },
                     ));
                     if let Some(caps) = join_capabilities {
@@ -2754,6 +2755,12 @@ mod tests {
         assert_eq!(responses[0].0, addr1);
         assert_eq!(responses[0].2.sequence_id, 42);
         assert_eq!(responses[0].2.status, "joined");
+        assert!(responses[0].2.entity_id > 0);
+        let joined_entity_id = responses[0].2.entity_id;
+        assert_eq!(
+            joined_entity_id,
+            instance.get_session(&addr1).unwrap().entity_id
+        );
         let token = responses[0].2.session_token.clone();
         assert!(!token.is_empty());
 
@@ -2774,6 +2781,7 @@ mod tests {
         assert_eq!(resume_responses[0].0, addr2);
         assert_eq!(resume_responses[0].2.sequence_id, 99);
         assert_eq!(resume_responses[0].2.status, "resumed");
+        assert_eq!(resume_responses[0].2.entity_id, joined_entity_id);
     }
 
     fn make_join_pkt(
