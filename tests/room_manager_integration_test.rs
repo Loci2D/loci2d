@@ -10825,6 +10825,8 @@ fn test_b2_01_s8_room_manager_live_udp_both_capabilities_and_replay_verify() {
 fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
     use loci2d::network::packets::{CAP_DELTA_STATE, CAP_VERSIONED_OBSTACLES};
 
+    const POST_PAIR_TAIL: Duration = Duration::from_millis(250);
+
     // Control 1: remove ONLY CAP_DELTA_STATE from WAN join -> must positively deliver
     // post-movement WAN keyframes (full names, no delta during full tail) and legacy snapshots,
     // and then fail with MissingRequiredWanDelta when DeltaFrom(K) is reapplied.
@@ -10834,12 +10836,17 @@ fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
         expect_delta: false,
         window: S8ObservationWindow {
             hard_timeout: Duration::from_secs(2),
-            post_pair_tail: Some(Duration::from_millis(250)),
+            post_pair_tail: Some(POST_PAIR_TAIL),
         },
         verify_replay: false,
     })
     .expect("control 1 (no CAP_DELTA_STATE) must positively validate KeyframesOnly over full tail");
     assert_eq!(c1.validated.wan_policy, S8WanStatePolicy::KeyframesOnly);
+    assert!(
+        c1.tail_observed.is_some_and(|d| d >= POST_PAIR_TAIL),
+        "control 1 required at least {POST_PAIR_TAIL:?} after the pair, observed {:?}",
+        c1.tail_observed
+    );
     let mut c1_delta_expect = c1.expect.clone();
     c1_delta_expect.wan_policy = S8WanStatePolicy::DeltaFrom(c1.expect.k_observed);
     let c1_recheck =
@@ -10876,13 +10883,18 @@ fn test_b2_01_r02_s8_wan_delta_and_legacy_isolation_negative_controls() {
         expect_delta: false,
         window: S8ObservationWindow {
             hard_timeout: Duration::from_secs(2),
-            post_pair_tail: Some(Duration::from_millis(250)),
+            post_pair_tail: Some(POST_PAIR_TAIL),
         },
         verify_replay: false,
     })
     .expect("control 2 (ack_snapshot_tick=0) must positively validate KeyframesOnly over full tail");
     assert_eq!(c2.wan_ack_sent, 0);
     assert_eq!(c2.validated.wan_policy, S8WanStatePolicy::KeyframesOnly);
+    assert!(
+        c2.tail_observed.is_some_and(|d| d >= POST_PAIR_TAIL),
+        "control 2 required at least {POST_PAIR_TAIL:?} after the pair, observed {:?}",
+        c2.tail_observed
+    );
     let mut c2_delta_expect = c2.expect.clone();
     c2_delta_expect.wan_policy = S8WanStatePolicy::DeltaFrom(c2.expect.k_observed);
     let c2_recheck =
@@ -11161,12 +11173,17 @@ fn test_b2_01_r2_01_s8_validator_regression_matrix() {
         })
     ));
     // 8. Forbidden WAN delta AFTER same-tick valid pair in KeyframesOnly.
+    let mut validator = S8SessionPairValidator::new(expect_kf.clone());
+    validator.observe_wan(&valid_wan_kf);
+    validator.observe_legacy(&valid_leg);
     assert!(matches!(
-        validate_s8_session_pair(
-            &[valid_wan_kf.clone(), forbidden_delta_late],
-            std::slice::from_ref(&valid_leg),
-            &expect_kf
-        ),
+        validator.status(),
+        S8ValidationStatus::Validated(pair)
+            if pair.same_tick && pair.wan_tick == k + 2 && pair.leg_tick == k + 2
+    ));
+    validator.observe_wan(&forbidden_delta_late);
+    assert!(matches!(
+        validator.status(),
         S8ValidationStatus::Violation(S8ValidationViolation::ForbiddenWanDelta {
             tick: 8,
             baseline_tick: 5,
