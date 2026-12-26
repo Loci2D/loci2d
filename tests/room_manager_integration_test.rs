@@ -8435,10 +8435,25 @@ struct SilentDropWindow {
     hard_timeout: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasJoinPhase {
+    BeforeValidJoinSent,
+    AwaitingConfirmation {
+        provisional_scope: Option<(u64, u32)>,
+        provisional_snapshot_count: usize,
+    },
+    Confirmed {
+        room_id: u64,
+        session_epoch: u32,
+        entity_id: u64,
+    },
+}
+
 #[derive(Debug)]
 struct SilentDropClassifier {
     expected_server: SocketAddr,
     control: ExpectedPositiveControl,
+    alias_phase: Option<AliasJoinPhase>,
     allowed_session_scope: Option<(u64, u32)>,
     allow_obstacle_sync: bool,
     allow_fragments: bool,
@@ -8460,9 +8475,16 @@ impl SilentDropClassifier {
         allow_fragments: bool,
         window: SilentDropWindow,
     ) -> Self {
+        let alias_phase = match &control {
+            ExpectedPositiveControl::JoinSuccess { .. } => {
+                Some(AliasJoinPhase::BeforeValidJoinSent)
+            }
+            ExpectedPositiveControl::Pong { .. } => None,
+        };
         Self {
             expected_server,
             control,
+            alias_phase,
             allowed_session_scope,
             allow_obstacle_sync,
             allow_fragments,
@@ -8473,6 +8495,20 @@ impl SilentDropClassifier {
             control_deadline: window.start + window.control_timeout,
             post_control_tail: window.post_control_tail,
             hard_deadline: window.start + window.hard_timeout,
+        }
+    }
+
+    fn mark_valid_join_sent(&mut self) {
+        if let Some(AliasJoinPhase::BeforeValidJoinSent) = self.alias_phase {
+            self.alias_phase = Some(AliasJoinPhase::AwaitingConfirmation {
+                provisional_scope: None,
+                provisional_snapshot_count: 0,
+            });
+        } else {
+            panic!(
+                "mark_valid_join_sent called in invalid phase {:?}",
+                self.alias_phase
+            );
         }
     }
 
@@ -8499,16 +8535,77 @@ impl SilentDropClassifier {
             return Err("received ServerPacket with missing payload".to_string());
         };
         match payload {
-            server_packet::Payload::WorldState(_) => {
-                if self.allowed_session_scope != Some((pkt.room_id, pkt.session_epoch)) {
-                    return Err(format!(
-                        "unexpected WorldState scope ({}/{}) expected {:?}",
-                        pkt.room_id, pkt.session_epoch, self.allowed_session_scope
-                    ));
+            server_packet::Payload::WorldState(_) => match &mut self.alias_phase {
+                Some(AliasJoinPhase::BeforeValidJoinSent) => Err(format!(
+                    "unexpected WorldState ({}/{}) received before valid join was sent",
+                    pkt.room_id, pkt.session_epoch
+                )),
+                Some(AliasJoinPhase::AwaitingConfirmation {
+                    provisional_scope,
+                    provisional_snapshot_count,
+                }) => {
+                    let ExpectedPositiveControl::JoinSuccess {
+                        expected_room_id, ..
+                    } = &self.control
+                    else {
+                        unreachable!();
+                    };
+                    if pkt.room_id != *expected_room_id || pkt.session_epoch == 0 {
+                        return Err(format!(
+                            "invalid pending WorldState scope ({}/{}) expected room {expected_room_id} and positive epoch",
+                            pkt.room_id, pkt.session_epoch
+                        ));
+                    }
+                    if pkt.ack_movement_sequence_id != 0 {
+                        return Err(format!(
+                            "non-zero ack_movement_sequence_id ({}) on pending WorldState",
+                            pkt.ack_movement_sequence_id
+                        ));
+                    }
+                    let scope = (pkt.room_id, pkt.session_epoch);
+                    match provisional_scope {
+                        None => {
+                            *provisional_scope = Some(scope);
+                            *provisional_snapshot_count = 1;
+                        }
+                        Some(existing) if *existing == scope => {
+                            *provisional_snapshot_count += 1;
+                        }
+                        Some(existing) => {
+                            return Err(format!(
+                                "divergent pending WorldState scope ({}/{}) conflicts with provisional ({}/{})",
+                                scope.0, scope.1, existing.0, existing.1
+                            ));
+                        }
+                    }
+                    self.accepted_periodic_count += 1;
+                    Ok(())
                 }
-                self.accepted_periodic_count += 1;
-                Ok(())
-            }
+                Some(AliasJoinPhase::Confirmed {
+                    room_id,
+                    session_epoch,
+                    ..
+                }) => {
+                    if (pkt.room_id, pkt.session_epoch) != (*room_id, *session_epoch) {
+                        return Err(format!(
+                            "unexpected post-confirm WorldState scope ({}/{}) expected ({room_id}/{session_epoch})",
+                            pkt.room_id, pkt.session_epoch
+                        ));
+                    }
+                    self.accepted_periodic_count += 1;
+                    Ok(())
+                }
+                None => {
+                    if self.allowed_session_scope != Some((pkt.room_id, pkt.session_epoch)) {
+                        return Err(format!(
+                            "unexpected WorldState scope ({}/{}) expected {:?}",
+                            pkt.room_id, pkt.session_epoch, self.allowed_session_scope
+                        ));
+                    }
+                    self.accepted_periodic_count += 1;
+                    Ok(())
+                }
+            },
             server_packet::Payload::WorldStateFragment(_) => {
                 if !self.allow_fragments {
                     return Err(format!(
@@ -8621,6 +8718,12 @@ impl SilentDropClassifier {
                             pkt.sequence_id, resp.sequence_id, resp.status
                         ));
                     }
+                    if matches!(self.alias_phase, Some(AliasJoinPhase::BeforeValidJoinSent)) {
+                        return Err(format!(
+                            "premature ServerResponse (seq={}, status='{}') before valid join was sent",
+                            resp.sequence_id, resp.status
+                        ));
+                    }
                     if pkt.ack_movement_sequence_id != 0
                         || resp.status != "joined"
                         || pkt.room_id != *expected_room_id
@@ -8642,13 +8745,67 @@ impl SilentDropClassifier {
                             !resp.session_token.is_empty()
                         ));
                     }
-                    if self.first_control_at.is_none() {
-                        self.first_control_at = Some(now);
-                        self.allowed_session_scope = Some((resp.room_id, resp.session_epoch));
-                        self.control_packet = Some(pkt);
+                    match self.alias_phase {
+                        Some(AliasJoinPhase::AwaitingConfirmation {
+                            provisional_scope, ..
+                        }) => {
+                            if let Some(prov) = provisional_scope
+                                && prov != (resp.room_id, resp.session_epoch)
+                            {
+                                return Err(format!(
+                                    "JoinSuccess scope ({}/{}) conflicts with provisional WorldState scope ({}/{})",
+                                    resp.room_id, resp.session_epoch, prov.0, prov.1
+                                ));
+                            }
+                            self.alias_phase = Some(AliasJoinPhase::Confirmed {
+                                room_id: resp.room_id,
+                                session_epoch: resp.session_epoch,
+                                entity_id: resp.entity_id,
+                            });
+                            self.first_control_at = Some(now);
+                            self.allowed_session_scope = Some((resp.room_id, resp.session_epoch));
+                            self.control_packet = Some(pkt);
+                            self.control_count += 1;
+                            Ok(())
+                        }
+                        Some(AliasJoinPhase::Confirmed {
+                            room_id,
+                            session_epoch,
+                            entity_id,
+                        }) => {
+                            let orig_token_matches = self
+                                .control_packet
+                                .as_ref()
+                                .and_then(|p| match p.payload.as_ref() {
+                                    Some(server_packet::Payload::Response(orig)) => {
+                                        Some(orig.session_token == resp.session_token)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(false);
+                            if (resp.room_id, resp.session_epoch) != (room_id, session_epoch) {
+                                return Err(format!(
+                                    "conflicting duplicate JoinSuccess scope ({}/{}) expected ({room_id}/{session_epoch})",
+                                    resp.room_id, resp.session_epoch
+                                ));
+                            }
+                            if resp.entity_id != entity_id {
+                                return Err(format!(
+                                    "conflicting duplicate JoinSuccess entity_id ({}) expected ({entity_id})",
+                                    resp.entity_id
+                                ));
+                            }
+                            if !orig_token_matches {
+                                return Err(
+                                    "conflicting duplicate JoinSuccess session_token mismatch (redacted)"
+                                        .to_string(),
+                                );
+                            }
+                            self.control_count += 1;
+                            Ok(())
+                        }
+                        Some(AliasJoinPhase::BeforeValidJoinSent) | None => unreachable!(),
                     }
-                    self.control_count += 1;
-                    Ok(())
                 }
             },
         }
@@ -8862,6 +9019,7 @@ fn test_b2_01_s4_server_response_scope_matrix_and_silent_drops() {
         server_addr,
     )
     .unwrap();
+    alias_collector.mark_valid_join_sent();
     let r1_pkt = observe_udp_silent_drop(&c1, alias_collector)
         .expect("c1 join 10 positive control after silent alias 0 drop");
     let (eid1, ep1, tok1) = match r1_pkt.payload.as_ref().unwrap() {
@@ -11037,4 +11195,385 @@ fn test_b2_01_r2_01_s8_validator_regression_matrix() {
         S8ValidationStatus::Validated(ref pair)
             if pair.wan_tick == 7 && pair.leg_tick == 7 && pair.same_tick
     ));
+}
+
+#[test]
+fn test_b2_01_r2_02_alias_join_reordering_classifier_matrix() {
+    use loci2d::network::packets::{
+        ObstacleSyncChunk, Pong, ServerResponse, WorldState, WorldStateFragment,
+    };
+
+    let server_addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+    let wrong_addr: SocketAddr = "127.0.0.1:41999".parse().unwrap();
+    let t0 = Instant::now();
+
+    let new_alias_classifier = || {
+        SilentDropClassifier::new(
+            server_addr,
+            ExpectedPositiveControl::JoinSuccess {
+                expected_seq: 10,
+                expected_room_id: 7,
+                forbidden_seqs: vec![1],
+            },
+            None,
+            false,
+            false,
+            SilentDropWindow {
+                start: t0,
+                control_timeout: Duration::from_secs(2),
+                post_control_tail: Duration::from_millis(180),
+                hard_timeout: Duration::from_millis(2500),
+            },
+        )
+    };
+
+    let make_ws = |room_id: u64, epoch: u32, ack: u64, tick: u64| ServerPacket {
+        room_id,
+        session_epoch: epoch,
+        sequence_id: tick,
+        ack_movement_sequence_id: ack,
+        payload: Some(server_packet::Payload::WorldState(WorldState {
+            tick,
+            ..Default::default()
+        })),
+    };
+
+    let make_join = |room_id: u64, epoch: u32, entity_id: u64, token: &str| ServerPacket {
+        room_id,
+        session_epoch: epoch,
+        sequence_id: 10,
+        ack_movement_sequence_id: 0,
+        payload: Some(server_packet::Payload::Response(ServerResponse {
+            sequence_id: 10,
+            status: "joined".to_string(),
+            session_token: token.to_string(),
+            room_id,
+            session_epoch: epoch,
+            entity_id,
+        })),
+    };
+
+    let make_r1 = |room_id: u64, epoch: u32| ServerPacket {
+        room_id,
+        session_epoch: epoch,
+        sequence_id: 1,
+        ack_movement_sequence_id: 0,
+        payload: Some(server_packet::Payload::Response(ServerResponse {
+            sequence_id: 1,
+            status: "rejected".to_string(),
+            room_id,
+            session_epoch: epoch,
+            entity_id: 0,
+            ..Default::default()
+        })),
+    };
+
+    let synth_tok_a = "synthetic_alias_tok_a";
+    let synth_tok_b = "synthetic_alias_tok_b";
+
+    // Case 1: J(3) -> W(3) (normal order).
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3) accepted");
+        c.classify_datagram(t0 + Duration::from_millis(60), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3) after J(3) accepted");
+        assert_eq!(c.current_deadline(), t0 + Duration::from_millis(230));
+        let pkt = c.finish().expect("control present");
+        assert_eq!(pkt.session_epoch, 3);
+    }
+
+    // Case 2: W(3) -> J(3) (reordered snapshot before joined).
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        // Snapshot tick collides with seq=10 to verify type check precedes seq check.
+        c.classify_datagram(t0 + Duration::from_millis(40), server_addr, make_ws(7, 3, 0, 10))
+            .expect("pending W(3) accepted");
+        // Snapshot must not start post-control tail or satisfy control.
+        assert_eq!(c.current_deadline(), t0 + Duration::from_secs(2));
+        c.classify_datagram(t0 + Duration::from_millis(55), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3) matching provisional W(3) accepted");
+        assert_eq!(c.current_deadline(), t0 + Duration::from_millis(235));
+        let pkt = c.finish().expect("control present");
+        assert_eq!(pkt.room_id, 7);
+        assert_eq!(pkt.session_epoch, 3);
+    }
+
+    // Case 3: W(3) -> W(3) -> J(3) (constant storage, single provisional scope).
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(30), server_addr, make_ws(7, 3, 0, 1))
+            .expect("first W(3)");
+        c.classify_datagram(t0 + Duration::from_millis(35), server_addr, make_ws(7, 3, 0, 2))
+            .expect("second W(3)");
+        assert!(matches!(
+            c.alias_phase,
+            Some(AliasJoinPhase::AwaitingConfirmation {
+                provisional_scope: Some((7, 3)),
+                provisional_snapshot_count: 2,
+            })
+        ));
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3)");
+        assert!(c.finish().is_ok());
+    }
+
+    // Case 4: W(3) observed BEFORE valid join sent -> immediate error.
+    {
+        let mut c = new_alias_classifier();
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect_err("W(3) before send must fail");
+        assert!(err.contains("before valid join was sent"), "unexpected error: {err}");
+    }
+
+    // Case 5: Snapshot from another room (9 != 7) -> immediate error.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(9, 3, 0, 1))
+            .expect_err("wrong room snapshot must fail");
+        assert!(err.contains("invalid pending WorldState scope"), "unexpected error: {err}");
+    }
+
+    // Case 6: W(0) (zero epoch) -> immediate error.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 0, 0, 1))
+            .expect_err("epoch 0 snapshot must fail");
+        assert!(err.contains("positive epoch"), "unexpected error: {err}");
+    }
+
+    // Case 7: W(3) -> J(4) -> rejected before confirming control.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(20), server_addr, make_join(7, 4, 42, synth_tok_a))
+            .expect_err("J(4) conflicting with W(3) must fail");
+        assert!(err.contains("conflicts with provisional"), "unexpected error: {err}");
+        assert!(c.control_packet.is_none());
+    }
+
+    // Case 8: W(3) -> W(4) -> immediate divergence error.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(20), server_addr, make_ws(7, 4, 0, 2))
+            .expect_err("W(4) conflicting with W(3) must fail");
+        assert!(err.contains("divergent pending WorldState"), "unexpected error: {err}");
+    }
+
+    // Case 9: W(3) without confirmation -> finish() fails.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        let err = c.finish().expect_err("missing control must fail");
+        assert!(err.contains("missing required positive control"), "unexpected error: {err}");
+    }
+
+    // Case 10: W(3) -> R1 -> J(3) -> fails immediately upon observing R1.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(15), server_addr, make_r1(0, 0))
+            .expect_err("R1 before J(3) must fail");
+        assert!(err.contains("forbidden ServerResponse"), "unexpected error: {err}");
+    }
+
+    // Case 11: W(3) -> J(3) -> R1 -> fails during post-control tail.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(10), server_addr, make_ws(7, 3, 0, 1))
+            .expect("W(3)");
+        c.classify_datagram(t0 + Duration::from_millis(20), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(40), server_addr, make_r1(0, 0))
+            .expect_err("R1 after J(3) must fail");
+        assert!(err.contains("forbidden ServerResponse"), "unexpected error: {err}");
+    }
+
+    // Case 12: J(3) -> J(4) -> conflicting duplicate scope rejected.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(20), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(40), server_addr, make_join(7, 4, 42, synth_tok_a))
+            .expect_err("J(4) duplicate must fail");
+        assert!(err.contains("conflicting duplicate JoinSuccess scope"), "unexpected error: {err}");
+    }
+
+    // Case 13: Continuous snapshots without confirmation preserve original 2s deadline.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        for i in 1..=25u64 {
+            c.classify_datagram(
+                t0 + Duration::from_millis(i * 100),
+                server_addr,
+                make_ws(7, 3, 0, i),
+            )
+            .expect("pending W(3)");
+            assert_eq!(c.current_deadline(), t0 + Duration::from_secs(2));
+        }
+        assert!(c.finish().is_err());
+    }
+
+    // Complementary checks required by R2-02:
+    // (a) Identical duplicate J(3) preserves original confirmation deadline.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("first J(3)");
+        let first_dl = c.current_deadline();
+        c.classify_datagram(t0 + Duration::from_millis(120), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("identical duplicate J(3)");
+        assert_eq!(c.current_deadline(), first_dl);
+        assert_eq!(c.control_count, 2);
+    }
+
+    // (b) Divergent duplicate entity_id and session_token rejected without leaking token.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("first J(3)");
+        let err_eid = c
+            .classify_datagram(t0 + Duration::from_millis(60), server_addr, make_join(7, 3, 99, synth_tok_a))
+            .expect_err("duplicate entity_id mismatch must fail");
+        assert!(err_eid.contains("entity_id"), "unexpected error: {err_eid}");
+        let err_tok = c
+            .classify_datagram(t0 + Duration::from_millis(70), server_addr, make_join(7, 3, 42, synth_tok_b))
+            .expect_err("duplicate token mismatch must fail");
+        assert!(err_tok.contains("redacted"), "unexpected error: {err_tok}");
+        assert!(!err_tok.contains(synth_tok_a) && !err_tok.contains(synth_tok_b));
+    }
+
+    // (c) Divergent snapshot after confirmation fails.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        c.classify_datagram(t0 + Duration::from_millis(50), server_addr, make_join(7, 3, 42, synth_tok_a))
+            .expect("J(3)");
+        let err = c
+            .classify_datagram(t0 + Duration::from_millis(60), server_addr, make_ws(7, 4, 0, 2))
+            .expect_err("post-confirm divergent snapshot must fail");
+        assert!(err.contains("post-confirm WorldState"), "unexpected error: {err}");
+    }
+
+    // (d) Pending phase rejects non-zero ACK, wrong sender, fragments, ObstacleSync, Pong, missing payload.
+    {
+        let mut c = new_alias_classifier();
+        c.mark_valid_join_sent();
+        assert!(
+            c.classify_datagram(t0, server_addr, make_ws(7, 3, 1, 1))
+                .expect_err("non-zero ack")
+                .contains("non-zero ack_movement_sequence_id")
+        );
+        assert!(
+            c.classify_datagram(t0, wrong_addr, make_ws(7, 3, 0, 1))
+                .expect_err("wrong sender")
+                .contains("unexpected sender")
+        );
+        assert!(
+            c.classify_datagram(
+                t0,
+                server_addr,
+                ServerPacket {
+                    room_id: 7,
+                    session_epoch: 3,
+                    payload: Some(server_packet::Payload::WorldStateFragment(
+                        WorldStateFragment::default(),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .expect_err("fragment forbidden")
+            .contains("WorldStateFragment")
+        );
+        assert!(
+            c.classify_datagram(
+                t0,
+                server_addr,
+                ServerPacket {
+                    room_id: 7,
+                    session_epoch: 3,
+                    payload: Some(server_packet::Payload::ObstacleSync(
+                        ObstacleSyncChunk::default(),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .expect_err("obstacle sync forbidden")
+            .contains("ObstacleSync")
+        );
+        assert!(
+            c.classify_datagram(
+                t0,
+                server_addr,
+                ServerPacket {
+                    room_id: 7,
+                    session_epoch: 3,
+                    payload: Some(server_packet::Payload::Pong(Pong {
+                        client_sequence_id: 10,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err("pong forbidden")
+            .contains("Pong")
+        );
+        assert!(
+            c.classify_datagram(
+                t0,
+                server_addr,
+                ServerPacket {
+                    room_id: 7,
+                    session_epoch: 3,
+                    payload: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("missing payload")
+            .contains("missing payload")
+        );
+    }
+
+    // (e) Premature J(3) and R1 before valid join sent both fail immediately.
+    {
+        let mut c1 = new_alias_classifier();
+        assert!(
+            c1.classify_datagram(t0, server_addr, make_join(7, 3, 42, synth_tok_a))
+                .expect_err("premature J(3)")
+                .contains("before valid join was sent")
+        );
+        let mut c2 = new_alias_classifier();
+        assert!(
+            c2.classify_datagram(t0, server_addr, make_r1(0, 0))
+                .expect_err("R1 before send")
+                .contains("forbidden ServerResponse")
+        );
+    }
 }
