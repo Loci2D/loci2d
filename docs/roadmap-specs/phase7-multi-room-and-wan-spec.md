@@ -1,7 +1,7 @@
 # Phase 7 Specification: Multi-Instance Room Manager & WAN Playtest Readiness
 
 > **Status:** Accepted — Step 1 Protocol Contract Frozen via [ADR-0022](../adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md) & [ADR-0009 (2026-12-20 Amendment)](../adr/en/0009-simplified-authentication-and-auto-join-strategy.md)
-> **Target Versions:** `loci2d v0.7.0-alpha` · `sdk-love2d v0.7.0-alpha` · `loci-arena`
+> **Server baseline** — `loci2d v0.7.0` delivered Block 1. [PR #93](https://github.com/Loci2D/loci2d/pull/93) implements the [B2-01 amendment](../adr/en/0022-v07-unified-protocol-multi-room-and-wan-sync.md#b2-01) for server `v0.7.1`. The [correction plan](phase7-b2-01-authoritative-entity-id-plan.md) defines the SDK acceptance criteria for Block 2. Arena integration follows in Block 3.
 > **Prerequisite:** [Phase 6.5 Validation Report](../phase6.5-validation-report.md) (ADR-0015 pause lifted with documented caveats)
 > **Related Roadmap:** [roadmap.md](../roadmap.md#phase-7-multi-instance--room-management)
 
@@ -33,7 +33,7 @@ Frozen and formalized in **[ADR-0022](../adr/en/0022-v07-unified-protocol-multi-
 
 ### 2.2 Shared-Port Room Demultiplexing, Session Epoch Isolation & Credential Hygiene
 - `GamePacket`: `room_id = 4` (`0` = default/lobby alias), `session_epoch = 5` (`0` pre-join/legacy), `ack_snapshot_tick = 6` (highest applied snapshot tick in the current `session_epoch`; `0` indicates no valid confirmation and alone preserves an already-established server baseline — while the server baseline is `0`, it emits full keyframes), `request_keyframe = 7` (`true` explicitly resets an established baseline to `0` and advances `keyframe_floor_tick` so delayed pre-reset ACKs cannot re-establish stale delta baselines).
-- `ServerResponse`: `room_id = 4`, `session_epoch = 5` echoed on `"joined"` and `"resumed"` responses.
+- `ServerResponse` echoes `room_id = 4` and `session_epoch = 5` on `joined` and `resumed`. B2-01 adds `uint64 entity_id = 6;` on those successes in `v0.7.1`, with zero on all other responses. Fields 1–5, capabilities and `SCHEMA_VERSION = 1` remain stable.
 - `ServerPacket`: `room_id = 8`, `session_epoch = 9` on every outbound envelope (`WorldState`, `WorldStateFragment`, `ServerResponse`, `ObstacleSyncChunk`, `Pong`).
 - **Isolation & Hygiene Rules:**
   - A process-wide non-zero `u32` epoch allocator guarantees distinct epochs across fresh joins, grace-period resumes, active `SocketAddr` rebinds, and recycled `room_id` instances (same-address active rejoins preserve `session_epoch` and `last_movement_sequence_id` while resetting `last_acked_snapshot_tick` to `0`).
@@ -77,6 +77,7 @@ Empirical measurement on `loci-arena` 6-player Round 2 replays (`mata_mata` `681
 - **Block 1 Acceptance Criteria:** Multiple concurrent rooms run on one UDP port with proven cross-room/cross-epoch isolation (`A → B` socket reuse, recycled IDs), bounded queues under load, rate-limit/cap enforcement, authorized-only join tests, and bit-exact `.loci` verification per room.
 
 ### Block 2 — Days 6–10: `sdk-love2d` WAN Netcode over `v0.7`
+- **B2-01 · Local player identity.** Follow the [server correction plan](phase7-b2-01-authoritative-entity-id-plan.md) before enabling strict WAN mode. Correlate the successful handshake with the pending request, then bind the confirmed entity only when a complete state contains that player. Verify two clients with identical display names, reconnection and legacy behavior against the published server versions.
 - **Controlled Schema Sync:** Propagate `proto/game_packets.proto` via `tools/sync_sdk_proto.sh`, verify the loaded runtime Lua protobuf descriptor, and pin the `sdk-love2d` commit/tag consumed by `loci-arena`.
 - **WAN Sync & Reconciliation:** Implement `CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE`, `WorldStateFragment` atomic reassembly, delta property/global merge, `GamePacket.request_keyframe = true` missing-baseline recovery, periodic `ack_snapshot_tick` / `PingIntent` cadence (`<= 150–200 ms` even when idle), `(room_id, session_epoch)` filtering, `ack_movement_sequence_id` input reconciliation (`netcode/reconciler.lua`), jitter-adaptive `interpolation_delay` (`66–120 ms`), monotonic `ObstacleSyncChunk` recovery, and `Pong` (`server_hold_us` + `client_rtt_us`) RTT/loss/jitter CSV telemetry (`R8`).
 - **Block 2 Acceptance Criteria:** Headless SDK torture suite passes under simulated WAN (`80–120 ms` RTT, jitter, loss/reorder) with bounded reconciliation error, `Pong`-only RTT accuracy, and full obstacle/delta recovery after simulated packet drops.

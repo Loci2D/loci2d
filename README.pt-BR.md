@@ -21,7 +21,9 @@ Já engavetou uma ideia de jogo cooperativo ou PvP porque "a parte de rede é co
 
 O loci2d é agnóstico em relação à engine e flexível pra qualquer jogo 2D baseado em partidas — brawlers, arenas, protótipos cooperativos, party games.
 
-O servidor `v0.7.0` permite executar várias salas em uma única porta UDP com `--multi-room`. Cada sala executa sua própria simulação, tem uma fila de entrada separada e pode gravar seu próprio replay. O modo padrão continua sendo o de sala única.
+Desde a `v0.7.0`, o servidor permite executar várias salas em uma única porta UDP com `--multi-room`. Cada sala executa sua própria simulação, tem uma fila de entrada separada e pode gravar seu próprio replay. O modo padrão continua sendo o de sala única.
+
+A partir da `v0.7.1`, as respostas de sucesso `joined` e `resumed` incluem o campo `ServerResponse.entity_id`. Com esse ID, o cliente pode identificar seu jogador nos snapshots mesmo quando dois jogadores têm o mesmo nome. Se o campo estiver ausente ou valer zero, a resposta não informa a identidade do jogador.
 
 ---
 

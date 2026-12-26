@@ -175,6 +175,7 @@ message ServerResponse {
   string session_token = 3;
   uint64 room_id = 4; // Phase 7 (ADR-0022): resolved room/instance ID on join/resume
   uint32 session_epoch = 5; // Phase 7 (ADR-0022): assigned connection epoch on join/resume
+  uint64 entity_id = 6; // Phase 7 (ADR-0022 B2-01): authoritative bound entity ID on joined/resumed; 0 on errors, rejections, or legacy servers
 }
 
 // Top-level Outbound Server Packet Envelope

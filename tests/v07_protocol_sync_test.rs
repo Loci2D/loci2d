@@ -237,6 +237,11 @@ fn test_v06_legacy_wire_backwards_compatibility() {
     assert_eq!(resps.len(), 1);
     assert_eq!(resps[0].2.room_id, 5);
     assert!(resps[0].2.session_epoch > 0);
+    assert!(resps[0].2.entity_id > 0);
+    assert_eq!(
+        resps[0].2.entity_id,
+        instance.get_session(&addr).unwrap().entity_id
+    );
     assert!(instance.drain_pending_obstacle_chunks().is_empty());
 
     let ws = instance.create_snapshot(1);
@@ -286,6 +291,8 @@ fn test_per_session_ack_movement_sequence_id_over_live_udp() {
     let alice_resp = wait_for_response(&alice, Duration::from_secs(2)).expect("alice join");
     assert_eq!(alice_resp.status, "joined");
     assert_eq!(alice_resp.room_id, 9);
+    assert!(alice_resp.entity_id > 0);
+    let alice_eid = alice_resp.entity_id;
     let alice_epoch = alice_resp.session_epoch;
     let alice_token = alice_resp.session_token;
 
@@ -293,6 +300,8 @@ fn test_per_session_ack_movement_sequence_id_over_live_udp() {
     let bob_resp = wait_for_response(&bob, Duration::from_secs(2)).expect("bob join");
     assert_eq!(bob_resp.status, "joined");
     assert_eq!(bob_resp.room_id, 9);
+    assert!(bob_resp.entity_id > 0);
+    assert_ne!(bob_resp.entity_id, alice_eid);
     let bob_epoch = bob_resp.session_epoch;
 
     let (alice_ack0, _) = wait_for_world_state(&alice, Duration::from_secs(2), |_, _| true).unwrap();
@@ -320,6 +329,7 @@ fn test_per_session_ack_movement_sequence_id_over_live_udp() {
     let rejoin_resp = wait_for_response(&alice, Duration::from_secs(2)).expect("alice rejoin");
     assert_eq!(rejoin_resp.status, "resumed");
     assert_eq!(rejoin_resp.session_epoch, alice_epoch);
+    assert_eq!(rejoin_resp.entity_id, alice_eid);
     let (ack_after_same_addr, _) = wait_for_world_state(&alice, Duration::from_secs(2), |_, _| true).unwrap();
     assert_eq!(ack_after_same_addr, 12);
 
@@ -329,6 +339,7 @@ fn test_per_session_ack_movement_sequence_id_over_live_udp() {
     let rebound_resp = wait_for_response(&alice_rebound, Duration::from_secs(2)).expect("rebound ack");
     assert_eq!(rebound_resp.status, "resumed");
     assert_ne!(rebound_resp.session_epoch, alice_epoch);
+    assert_eq!(rebound_resp.entity_id, alice_eid);
     assert!(wait_for_world_state(&alice_rebound, Duration::from_secs(2), |ack, _| ack == 0).is_some());
 
     running.store(false, Ordering::Relaxed);
@@ -953,6 +964,7 @@ fn test_r2_room_and_session_epoch_isolation_and_recycled_ids() {
     let epoch_a = resp_a[0].2.session_epoch;
     assert_eq!(resp_a[0].2.room_id, 1);
     assert_ne!(epoch_a, 0);
+    assert!(resp_a[0].2.entity_id > 0);
 
     // Recycled room ID 1 (instance B) MUST allocate a strictly different session_epoch
     let mut room_b = Instance::new(1, 30, 60, 42);
@@ -960,6 +972,7 @@ fn test_r2_room_and_session_epoch_isolation_and_recycled_ids() {
     let resp_b = room_b.drain_pending_responses();
     let epoch_b = resp_b[0].2.session_epoch;
     assert_ne!(epoch_b, 0);
+    assert!(resp_b[0].2.entity_id > 0);
     assert_ne!(epoch_a, epoch_b, "recycled room ID must get a new session_epoch");
 
     // Stale GamePacket tagged with epoch_a MUST be ignored on room_b
@@ -1278,6 +1291,188 @@ fn test_p11_room_and_zero_epoch_validation_and_legacy_compatibility() {
             .last_movement_sequence_id,
         Some(2)
     );
+
+    assert_r01_deterministic_invalid_epoch_ping_invariance();
+}
+
+fn assert_r01_deterministic_invalid_epoch_ping_invariance() {
+    let addr_v07: std::net::SocketAddr = "127.0.0.1:41201".parse().unwrap();
+    let addr_legacy: std::net::SocketAddr = "127.0.0.1:41202".parse().unwrap();
+    let mut inst = Instance::new(7, 30, 60, 42);
+    let t0 = Instant::now();
+
+    // Admit modern session and drain all handshake residuals.
+    let join_res = inst.apply_inbound_packet_at(
+        InboundClientPacket {
+            addr: addr_v07,
+            sequence_id: 1,
+            timestamp: 10,
+            room_id: 7,
+            session_epoch: 0,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: t0,
+            intent: join_intent("ModernR01", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
+        },
+        t0,
+    );
+    assert!(matches!(join_res, ApplyIntentResult::Ok(Some(_))));
+    let epoch = inst.get_session(&addr_v07).unwrap().session_epoch;
+    assert!(epoch > 0);
+    let _ = inst.drain_pending_responses();
+    let _ = inst.drain_pending_obstacle_chunks();
+    let _ = inst.drain_pending_pongs();
+    let _ = inst.drain_pending_session_events();
+
+    for tick in 1..=10u64 {
+        inst.tick_without_timeouts(tick).unwrap();
+    }
+
+    // Establish non-zero baseline and RTT at t1.
+    let t1 = t0 + Duration::from_secs(1);
+    let ping_pkt = |addr, room_id, session_epoch, seq, ack_tick, req_kf, rtt_us, at| {
+        InboundClientPacket {
+            addr,
+            sequence_id: seq,
+            timestamp: seq * 10,
+            room_id,
+            session_epoch,
+            ack_snapshot_tick: ack_tick,
+            request_keyframe: req_kf,
+            received_at: at,
+            intent: ClientIntent {
+                intent: Some(client_intent::Intent::Ping(PingIntent {
+                    client_rtt_us: rtt_us,
+                })),
+            },
+        }
+    };
+    assert!(matches!(
+        inst.apply_inbound_packet_at(ping_pkt(addr_v07, 7, epoch, 100, 4, false, 11_111, t1), t1),
+        ApplyIntentResult::Ok(None)
+    ));
+    let base_pongs = inst.drain_pending_pongs();
+    assert_eq!(base_pongs.len(), 1);
+    assert_eq!(base_pongs[0].pong.client_sequence_id, 100);
+    let _ = inst.drain_pending_session_events();
+    let _ = inst.drain_pending_responses();
+    let _ = inst.drain_pending_obstacle_chunks();
+
+    let s = inst.get_session(&addr_v07).unwrap();
+    assert_eq!(s.last_seen, t1);
+    assert_eq!(s.last_acked_snapshot_tick, 4);
+    assert_eq!(s.keyframe_floor_tick, 0);
+    assert_eq!(s.last_reported_rtt_us, Some(11_111));
+
+    // Invalid pings carrying state-mutating RTT, ACK, request_keyframe, and later timestamps.
+    let stale_epoch = if epoch == u32::MAX { 1 } else { epoch + 1 };
+    let t2 = t0 + Duration::from_secs(5);
+    let t3 = t0 + Duration::from_secs(7);
+    for (seq, rid, ep, ack, req_kf, rtt, at) in [
+        (310u64, 7u64, stale_epoch, 8u64, false, 22_222u32, t2),
+        (311u64, 7u64, 0u32, 9u64, true, 33_333u32, t3),
+        (319u64, 999u64, epoch, 9u64, true, 39_999u32, t3),
+    ] {
+        let res = inst.apply_inbound_packet_at(
+            ping_pkt(addr_v07, rid, ep, seq, ack, req_kf, rtt, at),
+            at,
+        );
+        assert!(matches!(res, ApplyIntentResult::Ok(None)), "invalid ping {seq} must be dropped");
+        assert!(inst.drain_pending_pongs().is_empty(), "invalid ping {seq} must queue no Pong");
+        assert!(
+            inst.drain_pending_responses().is_empty(),
+            "invalid ping {seq} must queue no ServerResponse"
+        );
+        assert!(
+            inst.drain_pending_session_events().is_empty(),
+            "invalid ping {seq} must emit no telemetry event"
+        );
+        assert!(
+            inst.drain_pending_obstacle_chunks().is_empty(),
+            "invalid ping {seq} must queue no obstacle chunk"
+        );
+        let sess = inst.get_session(&addr_v07).unwrap();
+        assert_eq!(sess.last_seen, t1, "invalid ping {seq} must not refresh last_seen");
+        assert_eq!(
+            sess.last_acked_snapshot_tick, 4,
+            "invalid ping {seq} must not mutate last_acked_snapshot_tick"
+        );
+        assert_eq!(
+            sess.keyframe_floor_tick, 0,
+            "invalid ping {seq} must not mutate keyframe_floor_tick"
+        );
+        assert_eq!(
+            sess.last_reported_rtt_us,
+            Some(11_111),
+            "invalid ping {seq} must not mutate last_reported_rtt_us"
+        );
+    }
+
+    // Valid control ping 312 produces exactly one Pong and mutates state as expected.
+    let t4 = t0 + Duration::from_secs(9);
+    assert!(matches!(
+        inst.apply_inbound_packet_at(ping_pkt(addr_v07, 7, epoch, 312, 8, false, 44_444, t4), t4),
+        ApplyIntentResult::Ok(None)
+    ));
+    let valid_pongs = inst.drain_pending_pongs();
+    assert_eq!(valid_pongs.len(), 1);
+    assert_eq!(valid_pongs[0].pong.client_sequence_id, 312);
+    assert_eq!(valid_pongs[0].session_epoch, epoch);
+    assert!(inst.drain_pending_responses().is_empty());
+    assert!(!inst.drain_pending_session_events().is_empty());
+    let sess_after = inst.get_session(&addr_v07).unwrap();
+    assert_eq!(sess_after.last_seen, t4);
+    assert_eq!(sess_after.last_acked_snapshot_tick, 8);
+    assert_eq!(sess_after.keyframe_floor_tick, 0);
+    assert_eq!(sess_after.last_reported_rtt_us, Some(44_444));
+
+    // Confirm valid request_keyframe=true mutates both baseline and floor (proving 311 would have).
+    assert!(matches!(
+        inst.apply_inbound_packet_at(ping_pkt(addr_v07, 7, epoch, 313, 0, true, 44_444, t4), t4),
+        ApplyIntentResult::Ok(None)
+    ));
+    let _ = inst.drain_pending_pongs();
+    let _ = inst.drain_pending_session_events();
+    let sess_kf = inst.get_session(&addr_v07).unwrap();
+    assert_eq!(sess_kf.last_acked_snapshot_tick, 0);
+    assert_eq!(sess_kf.keyframe_floor_tick, 11);
+
+    // Legacy zero-epoch path remains allowed for client_capabilities == 0 before seen_nonzero_epoch.
+    assert!(matches!(
+        inst.apply_inbound_packet_at(
+            InboundClientPacket {
+                addr: addr_legacy,
+                sequence_id: 1,
+                timestamp: 10,
+                room_id: 0,
+                session_epoch: 0,
+                ack_snapshot_tick: 0,
+                request_keyframe: false,
+                received_at: t0,
+                intent: join_intent("LegacyR01", "", 0, ""),
+            },
+            t0,
+        ),
+        ApplyIntentResult::Ok(Some(_))
+    ));
+    let _ = inst.drain_pending_responses();
+    let _ = inst.drain_pending_session_events();
+    let t5 = t0 + Duration::from_secs(2);
+    assert!(matches!(
+        inst.apply_inbound_packet_at(ping_pkt(addr_legacy, 0, 0, 400, 0, false, 7_777, t5), t5),
+        ApplyIntentResult::Ok(None)
+    ));
+    let leg_pongs = inst.drain_pending_pongs();
+    assert_eq!(leg_pongs.len(), 1);
+    assert_eq!(leg_pongs[0].pong.client_sequence_id, 400);
+    let leg_sess = inst.get_session(&addr_legacy).unwrap();
+    assert_eq!(leg_sess.last_seen, t5);
+    assert_eq!(leg_sess.last_reported_rtt_us, Some(7_777));
+}
+
+#[test]
+fn test_b2_01_r01_invalid_epoch_pings_preserve_session_state_and_queues() {
+    assert_r01_deterministic_invalid_epoch_ping_invariance();
 }
 
 #[test]
@@ -1587,4 +1782,873 @@ fn test_p22_and_p23_pong_server_hold_client_rtt_and_empty_token_rejection() {
 
     running.store(false, Ordering::Relaxed);
     loop_handle.join().unwrap();
+}
+
+// ============================================================================
+// Phase 7 · B2-01 Authoritative Local Player Identity (S1, S2, S7, S8)
+// ============================================================================
+
+fn assert_envelope_matches_response(pkt: &ServerPacket) -> &ServerResponse {
+    assert_eq!(
+        pkt.ack_movement_sequence_id, 0,
+        "ServerResponse envelope must have ack_movement_sequence_id == 0"
+    );
+    let Some(server_packet::Payload::Response(resp)) = pkt.payload.as_ref() else {
+        panic!("expected ServerResponse payload");
+    };
+    assert_eq!(
+        pkt.sequence_id, resp.sequence_id,
+        "envelope/response sequence_id mismatch"
+    );
+    assert_eq!(
+        pkt.room_id, resp.room_id,
+        "envelope/response room_id mismatch"
+    );
+    assert_eq!(
+        pkt.session_epoch, resp.session_epoch,
+        "envelope/response session_epoch mismatch"
+    );
+    resp
+}
+
+fn validate_b2_01_error_packet(
+    pkt: &ServerPacket,
+    expected_seq: u64,
+    expected_room_id: u64,
+    expected_epoch: u32,
+    expected_prefix: &str,
+) -> Result<(), String> {
+    if pkt.ack_movement_sequence_id != 0 {
+        return Err("ack_movement_sequence_id must be 0".to_string());
+    }
+    let Some(server_packet::Payload::Response(resp)) = pkt.payload.as_ref() else {
+        return Err("missing ServerResponse payload".to_string());
+    };
+    if pkt.sequence_id != resp.sequence_id || resp.sequence_id != expected_seq {
+        return Err("sequence_id mismatch".to_string());
+    }
+    if pkt.room_id != resp.room_id || resp.room_id != expected_room_id {
+        return Err("room_id mismatch".to_string());
+    }
+    if pkt.session_epoch != resp.session_epoch || resp.session_epoch != expected_epoch {
+        return Err("session_epoch mismatch".to_string());
+    }
+    if resp.entity_id != 0 {
+        return Err("error response leaked non-zero entity_id".to_string());
+    }
+    if !resp.session_token.is_empty() {
+        return Err("error response leaked non-empty session_token".to_string());
+    }
+    if !resp.status.starts_with(expected_prefix) {
+        return Err(format!(
+            "status '{}' does not start with '{}'",
+            resp.status, expected_prefix
+        ));
+    }
+    Ok(())
+}
+
+fn wait_for_response_packet(sock: &UdpSocket, timeout: Duration) -> Option<ServerPacket> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Some((pkt, _)) = recv_server_packet(sock, Duration::from_millis(50))
+            && matches!(pkt.payload, Some(server_packet::Payload::Response(_)))
+        {
+            return Some(pkt);
+        }
+    }
+    None
+}
+
+fn inbound_for_udp(
+    sock: &UdpSocket,
+    seq: u64,
+    room_id: u64,
+    session_epoch: u32,
+    now: Instant,
+    intent: ClientIntent,
+) -> InboundClientPacket {
+    InboundClientPacket {
+        addr: sock.local_addr().unwrap(),
+        sequence_id: seq,
+        timestamp: seq * 10,
+        room_id,
+        session_epoch,
+        ack_snapshot_tick: 0,
+        request_keyframe: false,
+        received_at: now,
+        intent,
+    }
+}
+
+#[test]
+fn test_b2_01_s1_error_and_rejection_paths_emit_zero_entity_id_and_empty_token() {
+    let script = r#"
+        function on_player_join(entity_id)
+            if Loci.get_entity_name(entity_id) == "BlockedLua" then
+                return false, "lua_join_denied"
+            end
+            return true
+        end
+        function on_move_intent(entity_id, dx, dy)
+            if Loci.get_global("deny_move") == "true" then
+                return false, "stunned"
+            end
+            Loci.Commands.set_velocity(entity_id, { x = dx, y = dy })
+            return true
+        end
+        function on_action(entity_id, ability_id, dx, dy)
+            if ability_id == 99 then
+                Loci.Commands.set_global("huge_blob", string.rep("x", 75000))
+                return true
+            end
+            return false, "action_denied"
+        end
+        function on_tick(t)
+            if Loci.get_global("boom_now") == "true" then
+                error("synthetic_fatal_tick")
+            end
+        end
+    "#;
+
+    let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut game_loop = GameLoop::new(30);
+    let mut inst = Instance::new(5, 30, 10, 42)
+        .with_grace_period_secs(30)
+        .try_with_access_token("synthetic_s1_invite")
+        .unwrap()
+        .try_with_max_players(2)
+        .unwrap();
+    inst.load_script(script).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let mut out_buf = Vec::new();
+    let mut t = Instant::now();
+    let mut tick = 0u64;
+
+    let sock_bad = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_c = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    // 1. Schema mismatch -> Unbound (0/0), entity_id=0, empty token.
+    let mut bad_schema = join_intent("BadVer", "", 0, "synthetic_s1_invite");
+    if let Some(client_intent::Intent::Join(ref mut j)) = bad_schema.intent {
+        j.schema_version = 999;
+    }
+    tx.send(inbound_for_udp(&sock_bad, 10, 5, 0, t, bad_schema))
+        .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let schema_rej = wait_for_response_packet(&sock_bad, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(&schema_rej, 10, 0, 0, "rejected:"),
+        Ok(())
+    );
+
+    // 2. Invalid / missing invite -> Unbound (0/0), entity_id=0, empty token.
+    tx.send(inbound_for_udp(
+        &sock_bad,
+        11,
+        5,
+        0,
+        t,
+        join_intent("Intruder", "", 0, "wrong_invite"),
+    ))
+    .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let invite_rej = wait_for_response_packet(&sock_bad, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(&invite_rej, 11, 0, 0, "rejected:"),
+        Ok(())
+    );
+
+    // 3. Lua join rejection (room still has capacity) -> Unbound (0/0), entity_id=0, empty token.
+    tx.send(inbound_for_udp(
+        &sock_bad,
+        12,
+        5,
+        0,
+        t,
+        join_intent("BlockedLua", "", 0, "synthetic_s1_invite"),
+    ))
+    .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let lua_join_rej = wait_for_response_packet(&sock_bad, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(&lua_join_rej, 12, 0, 0, "rejected:"),
+        Ok(())
+    );
+
+    // 4. Admit Alice (caps=0) and Bob (CAP_DELTA_STATE).
+    tx.send(inbound_for_udp(
+        &sock_a,
+        1,
+        5,
+        0,
+        t,
+        join_intent("Alice", "", 0, "synthetic_s1_invite"),
+    ))
+    .unwrap();
+    tx.send(inbound_for_udp(
+        &sock_b,
+        2,
+        5,
+        0,
+        t,
+        join_intent("Bob", "", CAP_DELTA_STATE, "synthetic_s1_invite"),
+    ))
+    .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let pkt_a = wait_for_response_packet(&sock_a, Duration::from_secs(1)).unwrap();
+    let resp_a = assert_envelope_matches_response(&pkt_a);
+    assert_eq!(resp_a.status, "joined");
+    assert!(resp_a.entity_id > 0);
+    let eid_a = resp_a.entity_id;
+    let tok_a = resp_a.session_token.clone();
+
+    let pkt_b = wait_for_response_packet(&sock_b, Duration::from_secs(1)).unwrap();
+    let resp_b = assert_envelope_matches_response(&pkt_b);
+    assert_eq!(resp_b.status, "joined");
+    assert!(resp_b.entity_id > 0);
+    assert_ne!(resp_b.entity_id, eid_a);
+    let eid_b = resp_b.entity_id;
+    let epoch_b = resp_b.session_epoch;
+
+    // 5. Full room rejection -> Unbound (0/0), entity_id=0, empty token.
+    tx.send(inbound_for_udp(
+        &sock_c,
+        13,
+        5,
+        0,
+        t,
+        join_intent("Carol", "", 0, "synthetic_s1_invite"),
+    ))
+    .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let full_rej = wait_for_response_packet(&sock_c, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(&full_rej, 13, 0, 0, "rejected:"),
+        Ok(())
+    );
+
+    // 6. Occupied address rebind (active Alice -> Bob's socket) -> Unbound (0/0), entity_id=0, empty token.
+    tx.send(inbound_for_udp(
+        &sock_b,
+        14,
+        5,
+        0,
+        t,
+        join_intent("Alice", &tok_a, 0, ""),
+    ))
+    .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let occ_rej = wait_for_response_packet(&sock_b, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(&occ_rej, 14, 0, 0, "rejected:"),
+        Ok(())
+    );
+
+    // 7. Occupied address resume during Alice's grace period -> Unbound (0/0), entity_id=0, empty token.
+    inst.sessions.get_mut(&sock_b.local_addr().unwrap()).unwrap().last_seen =
+        t + Duration::from_secs(6);
+    t += Duration::from_secs(11);
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    assert!(inst.disconnected_sessions.contains_key(&eid_a));
+    tx.send(inbound_for_udp(
+        &sock_b,
+        15,
+        5,
+        0,
+        t,
+        join_intent("Alice", &tok_a, 0, ""),
+    ))
+    .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let grace_occ_rej = wait_for_response_packet(&sock_b, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(&grace_occ_rej, 15, 0, 0, "rejected:"),
+        Ok(())
+    );
+
+    // 8. Session-bound Lua rejection -> SessionBound (room_id=5, epoch_b), entity_id=0, empty token.
+    inst.globals.insert("deny_move".to_string(), "true".to_string());
+    tx.send(inbound_for_udp(
+        &sock_b,
+        16,
+        5,
+        epoch_b,
+        t,
+        move_intent(1.0, 0.0),
+    ))
+    .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let lua_move_rej = wait_for_response_packet(&sock_b, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(&lua_move_rej, 16, 5, epoch_b, "rejected:"),
+        Ok(())
+    );
+
+    // 9. Oversized WorldState error (> 64 fragments) -> SessionBound (room_id=5, epoch_b, seq=tick), entity_id=0, empty token.
+    let oversized_tick = tick;
+    tx.send(inbound_for_udp(
+        &sock_b,
+        17,
+        5,
+        epoch_b,
+        t,
+        action_intent(99, 1.0, 0.0),
+    ))
+    .unwrap();
+    game_loop
+        .step_single_tick_at(&mut inst, &rx, &server_sock, oversized_tick, t, t, &mut out_buf)
+        .unwrap();
+    tick += 1;
+    let oversized_err = wait_for_response_packet(&sock_b, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(&oversized_err, oversized_tick, 5, epoch_b, "error:"),
+        Ok(())
+    );
+
+    // 10. Fatal simulation tick disconnect -> SessionBound (room_id=5, epoch_b, seq=failed_tick), entity_id=0, empty token.
+    let fatal_tick = tick;
+    inst.globals.insert("boom_now".to_string(), "true".to_string());
+    let fatal_res =
+        game_loop.step_single_tick_at(&mut inst, &rx, &server_sock, fatal_tick, t, t, &mut out_buf);
+    assert!(fatal_res.is_err());
+    let fatal_err = wait_for_response_packet(&sock_b, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        validate_b2_01_error_packet(
+            &fatal_err,
+            fatal_tick,
+            5,
+            epoch_b,
+            "Disconnect: Server Error",
+        ),
+        Ok(())
+    );
+
+    // Negative control: mutating any error response to carry occupant entity_id MUST fail validation.
+    for (sample, seq, rid, ep, prefix) in [
+        (&schema_rej, 10, 0, 0, "rejected:"),
+        (&invite_rej, 11, 0, 0, "rejected:"),
+        (&lua_join_rej, 12, 0, 0, "rejected:"),
+        (&full_rej, 13, 0, 0, "rejected:"),
+        (&occ_rej, 14, 0, 0, "rejected:"),
+        (&lua_move_rej, 16, 5, epoch_b, "rejected:"),
+        (&oversized_err, oversized_tick, 5, epoch_b, "error:"),
+        (&fatal_err, fatal_tick, 5, epoch_b, "Disconnect: Server Error"),
+    ] {
+        let mut tampered = sample.clone();
+        if let Some(server_packet::Payload::Response(ref mut r)) = tampered.payload {
+            r.entity_id = eid_b;
+        }
+        assert!(
+            validate_b2_01_error_packet(&tampered, seq, rid, ep, prefix).is_err(),
+            "negative control failed to detect leaked entity_id on {prefix}"
+        );
+    }
+}
+
+#[test]
+fn test_b2_01_s2_duplicate_names_live_udp_movement_oracle_and_nameless_delta() {
+    let script = r#"
+        local spawn_idx = 0
+        function on_player_join(entity_id)
+            spawn_idx = spawn_idx + 1
+            Loci.Commands.set_position(entity_id, { x = spawn_idx * 25.0, y = 0.0 })
+            return true
+        end
+        function on_move_intent(entity_id, dx, dy)
+            Loci.Commands.set_velocity(entity_id, { x = dx * 4.0, y = dy * 4.0 })
+            return true
+        end
+        function on_action(entity_id, ability_id, dx, dy)
+            Loci.Commands.set_property(entity_id, "stance", "cast_" .. tostring(ability_id))
+            return true
+        end
+    "#;
+
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = socket.local_addr().unwrap();
+    let (intent_tx, intent_rx) = mpsc::channel();
+    let net_socket = Arc::clone(&socket);
+    thread::spawn(move || run_server(net_socket, intent_tx));
+
+    let mut game_loop = GameLoop::new(60);
+    let running = game_loop.running_handle();
+    let loop_socket = Arc::clone(&socket);
+    let loop_handle = thread::spawn(move || {
+        let mut instance = Instance::new(3, 60, 10, 42);
+        instance.load_script(script).unwrap();
+        game_loop.start(instance, intent_rx, loop_socket);
+    });
+
+    let sock_a1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_a2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    // Two clients share "player_A" and a third control client uses "player_B".
+    send_packet(&sock_a1, server_addr, 1, 0, 0, 0, join_intent("player_A", "", 0, ""));
+    let pkt_a1 = wait_for_response_packet(&sock_a1, Duration::from_secs(2)).expect("a1 join");
+    let resp_a1 = assert_envelope_matches_response(&pkt_a1);
+    let eid_a1 = resp_a1.entity_id;
+    let ep_a1 = resp_a1.session_epoch;
+
+    send_packet(
+        &sock_a2,
+        server_addr,
+        2,
+        0,
+        0,
+        0,
+        join_intent("player_A", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
+    );
+    let pkt_a2 = wait_for_response_packet(&sock_a2, Duration::from_secs(2)).expect("a2 join");
+    let resp_a2 = assert_envelope_matches_response(&pkt_a2);
+    let eid_a2 = resp_a2.entity_id;
+    let ep_a2 = resp_a2.session_epoch;
+
+    send_packet(&sock_b, server_addr, 3, 0, 0, 0, join_intent("player_B", "", 0, ""));
+    let pkt_b = wait_for_response_packet(&sock_b, Duration::from_secs(2)).expect("b join");
+    let resp_b = assert_envelope_matches_response(&pkt_b);
+    let eid_b = resp_b.entity_id;
+    let ep_b = resp_b.session_epoch;
+
+    assert!(eid_a1 > 0 && eid_a2 > 0 && eid_b > 0);
+    assert_ne!(eid_a1, eid_a2);
+    assert_ne!(eid_a1, eid_b);
+    assert_ne!(eid_a2, eid_b);
+
+    // Wait until full WorldState contains all three players and record baseline positions.
+    let (_, base_ws) = wait_for_world_state(&sock_a1, Duration::from_secs(2), |_, ws| {
+        ws.entities.len() == 3 && !ws.is_delta
+    })
+    .expect("initial 3-player snapshot");
+    assert_eq!(
+        base_ws.entities.iter().filter(|e| e.name == "player_A").count(),
+        2
+    );
+    let mut prev_pos: BTreeMap<u64, (i32, i32)> = base_ws
+        .entities
+        .iter()
+        .map(|e| {
+            let p = e.position.as_ref().unwrap();
+            (e.id, (p.x_bits, p.y_bits))
+        })
+        .collect();
+
+    let wait_sole_mover = |observer: &UdpSocket,
+                           baseline: &BTreeMap<u64, (i32, i32)>,
+                           axis_check: fn((i32, i32), (i32, i32)) -> bool|
+     -> (u64, WorldState) {
+        let (_, ws) = wait_for_world_state(observer, Duration::from_secs(2), |_, ws| {
+            !ws.is_delta
+                && ws.entities.len() == 3
+                && ws.entities.iter().any(|e| {
+                    let p = e.position.as_ref().unwrap();
+                    let cur = (p.x_bits, p.y_bits);
+                    axis_check(baseline[&e.id], cur)
+                })
+        })
+        .expect("observed controlled movement");
+        let moved: Vec<u64> = ws
+            .entities
+            .iter()
+            .filter_map(|e| {
+                let p = e.position.as_ref().unwrap();
+                let cur = (p.x_bits, p.y_bits);
+                if cur != baseline[&e.id] {
+                    Some(e.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(moved.len(), 1, "exactly one entity should have moved");
+        (moved[0], ws)
+    };
+
+    // Move ONLY sock_a2 (+X), independently identifying its entity from physics displacement.
+    send_packet(&sock_a2, server_addr, 10, 3, ep_a2, 0, move_intent(1.0, 0.0));
+    let (oracle_a2, ws_after_a2) = wait_sole_mover(&sock_a1, &prev_pos, |b, c| c.0 > b.0 && c.1 == b.1);
+    send_packet(&sock_a2, server_addr, 11, 3, ep_a2, 0, move_intent(0.0, 0.0));
+    let (_, ws_stopped_a2) = wait_for_world_state(&sock_a1, Duration::from_secs(2), |_, ws| {
+        !ws.is_delta
+            && ws
+                .entities
+                .iter()
+                .find(|e| e.id == oracle_a2)
+                .is_some_and(|e| e.velocity.as_ref().unwrap().x_bits == 0)
+    })
+    .unwrap();
+    let _ = ws_after_a2;
+    prev_pos = ws_stopped_a2
+        .entities
+        .iter()
+        .map(|e| {
+            let p = e.position.as_ref().unwrap();
+            (e.id, (p.x_bits, p.y_bits))
+        })
+        .collect();
+
+    // Move ONLY sock_a1 (+Y).
+    send_packet(&sock_a1, server_addr, 10, 3, ep_a1, 0, move_intent(0.0, 1.0));
+    let (oracle_a1, _) = wait_sole_mover(&sock_a1, &prev_pos, |b, c| c.1 > b.1 && c.0 == b.0);
+    send_packet(&sock_a1, server_addr, 11, 3, ep_a1, 0, move_intent(0.0, 0.0));
+    let (_, ws_stopped_a1) = wait_for_world_state(&sock_a1, Duration::from_secs(2), |_, ws| {
+        !ws.is_delta
+            && ws
+                .entities
+                .iter()
+                .find(|e| e.id == oracle_a1)
+                .is_some_and(|e| e.velocity.as_ref().unwrap().y_bits == 0)
+    })
+    .unwrap();
+    prev_pos = ws_stopped_a1
+        .entities
+        .iter()
+        .map(|e| {
+            let p = e.position.as_ref().unwrap();
+            (e.id, (p.x_bits, p.y_bits))
+        })
+        .collect();
+
+    // Move ONLY sock_b (-X).
+    send_packet(&sock_b, server_addr, 10, 3, ep_b, 0, move_intent(-1.0, 0.0));
+    let (oracle_b, _) = wait_sole_mover(&sock_a1, &prev_pos, |b, c| c.0 < b.0 && c.1 == b.1);
+
+    // Compare handshake IDs strictly against the independent movement oracle.
+    let verify_oracle = |pairs: &[(u64, u64)]| -> Result<(), &'static str> {
+        for &(reported, observed) in pairs {
+            if reported != observed {
+                return Err("reported entity_id does not match movement oracle");
+            }
+        }
+        Ok(())
+    };
+    assert_eq!(
+        verify_oracle(&[(eid_a1, oracle_a1), (eid_a2, oracle_a2), (eid_b, oracle_b)]),
+        Ok(())
+    );
+    // Negative control: swapping the two namesakes MUST fail verification.
+    assert!(
+        verify_oracle(&[(eid_a2, oracle_a1), (eid_a1, oracle_a2), (eid_b, oracle_b)]).is_err()
+    );
+
+    // Nameless delta check on sock_a2: ACK a full keyframe, trigger property change, observe empty name.
+    let (_, a2_kf) =
+        wait_for_world_state(&sock_a2, Duration::from_secs(2), |_, ws| !ws.is_delta && ws.entities.len() == 3)
+            .expect("sock_a2 keyframe");
+    send_packet(
+        &sock_a2,
+        server_addr,
+        20,
+        3,
+        ep_a2,
+        a2_kf.tick,
+        action_intent(7, 1.0, 0.0),
+    );
+    let (_, a2_delta) = wait_for_world_state(&sock_a2, Duration::from_secs(2), |_, ws| {
+        ws.is_delta
+            && ws.entities.iter().any(|e| {
+                e.id == oracle_a2
+                    && e.properties
+                        .iter()
+                        .any(|p| p.key == "stance" && p.value == "cast_7")
+            })
+    })
+    .expect("nameless delta for sock_a2");
+    let delta_ent = a2_delta.entities.iter().find(|e| e.id == oracle_a2).unwrap();
+    assert!(
+        delta_ent.name.is_empty(),
+        "delta snapshot must omit unchanged player name"
+    );
+
+    running.store(false, Ordering::Relaxed);
+    loop_handle.join().unwrap();
+}
+
+#[test]
+fn test_b2_01_s7_live_server_responses_decode_with_independent_legacy_shapes() {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FrozenV070Response {
+        #[prost(uint64, tag = "1")]
+        sequence_id: u64,
+        #[prost(string, tag = "2")]
+        status: String,
+        #[prost(string, tag = "3")]
+        session_token: String,
+        #[prost(uint64, tag = "4")]
+        room_id: u64,
+        #[prost(uint32, tag = "5")]
+        session_epoch: u32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FrozenV070Packet {
+        #[prost(uint64, tag = "1")]
+        sequence_id: u64,
+        #[prost(message, optional, tag = "3")]
+        response: Option<FrozenV070Response>,
+        #[prost(uint64, tag = "4")]
+        ack_movement_sequence_id: u64,
+        #[prost(uint64, tag = "8")]
+        room_id: u64,
+        #[prost(uint32, tag = "9")]
+        session_epoch: u32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FrozenV06Response {
+        #[prost(uint64, tag = "1")]
+        sequence_id: u64,
+        #[prost(string, tag = "2")]
+        status: String,
+        #[prost(string, tag = "3")]
+        session_token: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FrozenV06Packet {
+        #[prost(uint64, tag = "1")]
+        sequence_id: u64,
+        #[prost(message, optional, tag = "3")]
+        response: Option<FrozenV06Response>,
+    }
+
+    let recv_raw_response = |sock: &UdpSocket| -> Vec<u8> {
+        let orig = sock.read_timeout().ok().flatten();
+        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buf = [0u8; 65535];
+        let result = loop {
+            assert!(Instant::now() < deadline, "timed out waiting for raw ServerResponse");
+            if let Ok((n, _)) = sock.recv_from(&mut buf)
+                && let Ok(pkt) = ServerPacket::decode(&buf[..n])
+                && matches!(pkt.payload, Some(server_packet::Payload::Response(_)))
+            {
+                break buf[..n].to_vec();
+            }
+        };
+        let _ = sock.set_read_timeout(orig);
+        result
+    };
+
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = socket.local_addr().unwrap();
+    let (intent_tx, intent_rx) = mpsc::channel();
+    let net_socket = Arc::clone(&socket);
+    thread::spawn(move || run_server(net_socket, intent_tx));
+
+    let mut game_loop = GameLoop::new(60);
+    let running = game_loop.running_handle();
+    let loop_socket = Arc::clone(&socket);
+    let loop_handle = thread::spawn(move || {
+        let instance = Instance::new(4, 60, 10, 42);
+        game_loop.start(instance, intent_rx, loop_socket);
+    });
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    send_packet(&sock, server_addr, 7, 0, 0, 0, join_intent("WireCompat", "", 0, ""));
+    let join_bytes = recv_raw_response(&sock);
+
+    let join_new = ServerPacket::decode(&join_bytes[..]).unwrap();
+    let join_r_new = assert_envelope_matches_response(&join_new);
+    assert_eq!(join_r_new.status, "joined");
+    assert!(join_r_new.entity_id > 0);
+    let tok = join_r_new.session_token.clone();
+    let eid = join_r_new.entity_id;
+    let ep = join_r_new.session_epoch;
+
+    let join_v070 = FrozenV070Packet::decode(&join_bytes[..]).unwrap();
+    let jr70 = join_v070.response.unwrap();
+    assert_eq!(jr70.sequence_id, 7);
+    assert_eq!(jr70.status, "joined");
+    assert_eq!(jr70.room_id, 4);
+    assert_eq!(jr70.session_epoch, ep);
+    assert_eq!(join_v070.room_id, 4);
+    assert_eq!(join_v070.session_epoch, ep);
+    assert_eq!(join_v070.ack_movement_sequence_id, 0);
+
+    let join_v06 = FrozenV06Packet::decode(&join_bytes[..]).unwrap();
+    let jr6 = join_v06.response.unwrap();
+    assert_eq!(jr6.sequence_id, 7);
+    assert_eq!(jr6.status, "joined");
+    assert!(jr6.session_token == tok, "legacy v0.6 token mismatch");
+
+    // Rejoin to capture raw "resumed" bytes and decode with both old shapes.
+    send_packet(&sock, server_addr, 8, 4, ep, 0, join_intent("WireCompat", &tok, 0, ""));
+    let resumed_bytes = recv_raw_response(&sock);
+    let res_new = ServerPacket::decode(&resumed_bytes[..]).unwrap();
+    let res_r_new = assert_envelope_matches_response(&res_new);
+    assert_eq!(res_r_new.status, "resumed");
+    assert_eq!(res_r_new.entity_id, eid);
+
+    let res_v070 = FrozenV070Packet::decode(&resumed_bytes[..]).unwrap();
+    let rr70 = res_v070.response.unwrap();
+    assert_eq!(rr70.sequence_id, 8);
+    assert_eq!(rr70.status, "resumed");
+    assert_eq!(rr70.room_id, 4);
+    assert_eq!(rr70.session_epoch, ep);
+
+    let res_v06 = FrozenV06Packet::decode(&resumed_bytes[..]).unwrap();
+    let rr6 = res_v06.response.unwrap();
+    assert_eq!(rr6.sequence_id, 8);
+    assert_eq!(rr6.status, "resumed");
+    assert!(rr6.session_token == tok, "legacy v0.6 resume token mismatch");
+
+    running.store(false, Ordering::Relaxed);
+    loop_handle.join().unwrap();
+}
+
+#[test]
+fn test_b2_01_s8_single_room_live_udp_both_capabilities_and_hash_parity() {
+    use loci2d::replay::compute_canonical_state_hash;
+
+    let template_main =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/lua-template/main.lua");
+
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let server_addr = socket.local_addr().unwrap();
+    let (intent_tx, intent_rx) = mpsc::channel();
+    let net_socket = Arc::clone(&socket);
+    thread::spawn(move || run_server(net_socket, intent_tx));
+
+    let mut game_loop = GameLoop::new(60);
+    let running = game_loop.running_handle();
+    let loop_socket = Arc::clone(&socket);
+    let loop_template = template_main.clone();
+    let loop_handle = thread::spawn(move || {
+        let mut instance = Instance::new(1, 60, 10, 42);
+        instance.load_script_from_file(&loop_template).unwrap();
+        game_loop.start(instance, intent_rx, loop_socket);
+    });
+
+    let legacy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wan = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    send_packet(&legacy, server_addr, 1, 0, 0, 0, join_intent("LegacyCap", "", 0, ""));
+    let legacy_pkt = wait_for_response_packet(&legacy, Duration::from_secs(2)).unwrap();
+    let legacy_resp = assert_envelope_matches_response(&legacy_pkt);
+    assert_eq!(legacy_resp.status, "joined");
+    assert!(legacy_resp.entity_id > 0);
+    let legacy_eid = legacy_resp.entity_id;
+    let legacy_ep = legacy_resp.session_epoch;
+    let legacy_tok = legacy_resp.session_token.clone();
+
+    send_packet(
+        &wan,
+        server_addr,
+        2,
+        0,
+        0,
+        0,
+        join_intent("WanCap", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
+    );
+    let wan_pkt = wait_for_response_packet(&wan, Duration::from_secs(2)).unwrap();
+    let wan_resp = assert_envelope_matches_response(&wan_pkt);
+    assert_eq!(wan_resp.status, "joined");
+    assert!(wan_resp.entity_id > 0);
+    assert_ne!(wan_resp.entity_id, legacy_eid);
+    let wan_eid = wan_resp.entity_id;
+    let wan_ep = wan_resp.session_epoch;
+
+    let (_, legacy_ws) = wait_for_world_state(&legacy, Duration::from_secs(2), |_, ws| {
+        !ws.is_delta && !ws.obstacles.is_empty() && ws.entities.len() == 2
+    })
+    .unwrap();
+    assert_eq!(legacy_ws.obstacles.len(), 2);
+
+    let (_, wan_kf) = wait_for_world_state(&wan, Duration::from_secs(2), |_, ws| {
+        !ws.is_delta && ws.obstacles.is_empty() && ws.entities.len() == 2
+    })
+    .unwrap();
+    send_packet(&wan, server_addr, 3, 1, wan_ep, wan_kf.tick, obstacle_sync_intent(0, vec![]));
+    let (_, assembled) =
+        collect_obstacle_chunks(&wan, legacy_ws.obstacles_version, Duration::from_secs(2));
+    assert_eq!(assembled.len(), 2);
+
+    // Same-address rejoin for legacy preserves entity_id and epoch.
+    send_packet(&legacy, server_addr, 4, 1, legacy_ep, 0, join_intent("LegacyCap", &legacy_tok, 0, ""));
+    let rejoin_pkt = wait_for_response_packet(&legacy, Duration::from_secs(2)).unwrap();
+    let rejoin_resp = assert_envelope_matches_response(&rejoin_pkt);
+    assert_eq!(rejoin_resp.status, "resumed");
+    assert_eq!(rejoin_resp.entity_id, legacy_eid);
+    assert_eq!(rejoin_resp.session_epoch, legacy_ep);
+
+    // Confirm WAN delta arrives after ACK.
+    send_packet(&wan, server_addr, 5, 1, wan_ep, wan_kf.tick, move_intent(1.0, 0.0));
+    let (_, wan_delta) = wait_for_world_state(&wan, Duration::from_secs(2), |ack, ws| {
+        ws.is_delta && ack == 5 && ws.entities.iter().any(|e| e.id == wan_eid)
+    })
+    .expect("WAN delta snapshot");
+    assert!(wan_delta.obstacles.is_empty());
+
+    running.store(false, Ordering::Relaxed);
+    loop_handle.join().unwrap();
+
+    // Deterministic canonical hash parity across both capability settings (caps=0 vs both enabled).
+    let mut inst_leg = Instance::new(1, 30, 60, 42);
+    let mut inst_wan = Instance::new(1, 30, 60, 42);
+    inst_leg.load_script(SYNC_SCRIPT).unwrap();
+    inst_wan.load_script(SYNC_SCRIPT).unwrap();
+    let addr: std::net::SocketAddr = "127.0.0.1:41990".parse().unwrap();
+    inst_leg.apply_intent_with_seq(addr, 1, join_intent("DetUser", "", 0, ""));
+    inst_wan.apply_intent_with_seq(
+        addr,
+        1,
+        join_intent("DetUser", "", CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE, ""),
+    );
+    assert_eq!(
+        inst_leg.drain_pending_responses()[0].2.entity_id,
+        inst_wan.drain_pending_responses()[0].2.entity_id
+    );
+    let ep_wan = inst_wan.get_session(&addr).unwrap().session_epoch;
+    for t in 1..=15u64 {
+        if t == 3 {
+            inst_leg.apply_intent_with_seq(addr, 10, move_intent(1.0, 0.0));
+            inst_wan.apply_inbound_packet(InboundClientPacket {
+                addr,
+                sequence_id: 10,
+                timestamp: 100,
+                room_id: 1,
+                session_epoch: ep_wan,
+                ack_snapshot_tick: t - 1,
+                request_keyframe: false,
+                received_at: Instant::now(),
+                intent: move_intent(1.0, 0.0),
+            });
+        }
+        inst_leg.tick(t).unwrap();
+        inst_wan.tick(t).unwrap();
+        assert_eq!(
+            compute_canonical_state_hash(&inst_leg, t),
+            compute_canonical_state_hash(&inst_wan, t),
+            "canonical hash diverged at tick {t}"
+        );
+    }
 }
