@@ -110,7 +110,7 @@ Este documento descreve as fases de desenvolvimento, metas e marcos técnicos pa
 ### Fase 7: Gerenciador de Múltiplas Instâncias e Salas
 > **Spec:** [phase7-multi-room-and-wan-spec.md](roadmap-specs/phase7-multi-room-and-wan-spec.md) *(plano de 10–14 dias para MVP multi-salas + prontidão para playtest WAN)* · [ADR-0022](adr/pt/0022-protocolo-unificado-v07-multi-sala-e-sincronizacao-wan.md) · [ADR-0023](adr/pt/0023-demultiplexacao-porta-compartilhada-filas-limitadas-e-room-manager.md) · [Plano de implementação do RoomManager](roadmap-specs/phase7-step2-room-manager-plan.md)
 
-O servidor `v0.7.0` entrega o Bloco 1. Após a publicação, o Bloco 2 atualiza o `sdk-love2d` e o Bloco 3 integra o `loci-arena`, executa a Rodada 3 de QA e realiza o playtest WAN.
+O servidor `v0.7.0` entregou o Bloco 1. Na `v0.7.1`, o servidor retorna o ID da entidade do jogador ao entrar na sala ou retomar a sessão, conforme o [B2-01](roadmap-specs/phase7-b2-01-authoritative-entity-id-plan.md). O Bloco 2 continua no `sdk-love2d` com a identificação do jogador e a sincronização WAN. O Bloco 3 integra o `loci-arena`, executa a Rodada 3 de QA e realiza o playtest WAN.
 
 * [x] **Ciclo de Vida Dinâmico de Salas**:
   - Alocar, configurar (mapa, scripts, tick rate, limite de jogadores) e destruir salas de jogo dinamicamente.
