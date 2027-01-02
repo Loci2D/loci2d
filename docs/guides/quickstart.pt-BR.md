@@ -2,7 +2,7 @@
 
 > 🌐 *Read in [English](quickstart.md)*
 >
-> 📖 *Referência da API: [API de Scripting Lua do Servidor](lua-scripting-api.pt-BR.md)*
+> 📖 *Referência da API: [API de Scripting Lua do Servidor](lua-scripting-api.pt-BR.md) · Construindo um cliente customizado sem SDK? Veja o [Guia de Protocolo para Clientes Customizados](custom-client-protocol.pt-BR.md)*
 
 Em 15 minutos você vai:
 1. Subir um servidor autoritativo `loci2d` e conectar dois jogadores (usando **Docker** sem instalar Rust, ou **Cargo** localmente).

@@ -55,6 +55,7 @@ sequenceDiagram
 - **Índice da Documentação**: Veja [docs/README.md](docs/README.md) para os guias de uso separados das especificações de engenharia e roadmaps.
 - **Registros de Decisão de Arquitetura (ADRs)**: Veja a [ADR 0005: Serialização Binária Multilinguagem](docs/adr/pt/0005-serializacao-binaria-multilinguagem.md) e [ADR 0006: Separação Duas Threads Rede/GameLoop](docs/adr/pt/0006-separacao-duas-threads-rede-gameloop.md) para a justificativa do design.
 - **API de Scripting Lua do Servidor**: Veja [docs/guides/lua-scripting-api.pt-BR.md](docs/guides/lua-scripting-api.pt-BR.md) para a referência autoritativa de `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*` e callbacks de ciclo de vida.
+- **Protocolo para Clientes Customizados (Sem SDK)**: Veja [docs/guides/custom-client-protocol.pt-BR.md](docs/guides/custom-client-protocol.pt-BR.md) para a escada progressiva de 3 níveis começando pelo Nível 1 Full Snapshot (`client_capabilities = 0`).
 - **Roadmap do Projeto**: Veja [docs/roadmap.pt-BR.md](docs/roadmap.pt-BR.md) para os marcos planejados e etapas de desenvolvimento.
 
 ---

@@ -1887,7 +1887,8 @@ impl Instance {
         self.tick_actions.clear();
     }
 
-    /// Generates a full WorldState snapshot including all static obstacles (legacy `v0.6` format).
+    /// Generates a Level 1 full `WorldState` snapshot including all static obstacles
+    /// (`client_capabilities = 0`; also compatible with `v0.6` clients).
     pub fn create_snapshot(&self, tick: u64) -> WorldState {
         self.create_snapshot_internal(tick, true, None)
     }
@@ -3018,5 +3019,145 @@ mod tests {
                 .unwrap();
             assert_eq!(joins, 0, "on_player_join must not run on conflicts or resume");
         }
+    }
+
+    #[test]
+    fn test_full_snapshot_level1_coexists_with_wan_delta_client() {
+        let mut inst = Instance::new(1, 30, 10, 42);
+        inst.load_script("function on_move_intent(id, dx, dy) return true end")
+            .unwrap();
+        inst.set_global("mode".into(), "coexist".into());
+        assert!(
+            inst.try_add_static_obstacle(StaticObstacle::solid_wall(
+                1,
+                ColliderShape::AABB(
+                    crate::world::physics::DeterministicAABB::from_center_half_extents(
+                        DeterministicVector2::from_f32(0.0, 0.0),
+                        DeterministicVector2::from_f32(2.0, 2.0),
+                    ),
+                ),
+            ))
+            .is_ok()
+        );
+
+        let full_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let wan_addr: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let t0 = Instant::now();
+
+        // Client A joins at Level 1 (client_capabilities = 0: Full Snapshot)
+        let res_full = inst.apply_inbound_packet_at(
+            make_join_pkt(full_addr, 1, "FullClient", SCHEMA_VERSION, "", "", 0),
+            t0,
+        );
+        let full_eid = match res_full {
+            ApplyIntentResult::Ok(Some(r)) => r.entity_id,
+            other => panic!("expected full client join ok, got {:?}", other),
+        };
+        assert!(full_eid > 0);
+        let full_epoch = inst.get_session(&full_addr).unwrap().session_epoch;
+        assert!(full_epoch > 0);
+
+        // Client B joins at Level 3 (CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE)
+        let wan_caps = crate::network::CAP_VERSIONED_OBSTACLES | crate::network::CAP_DELTA_STATE;
+        let res_wan = inst.apply_inbound_packet_at(
+            make_join_pkt(wan_addr, 1, "WanClient", SCHEMA_VERSION, "", "", wan_caps),
+            t0,
+        );
+        let wan_eid = match res_wan {
+            ApplyIntentResult::Ok(Some(r)) => r.entity_id,
+            other => panic!("expected wan client join ok, got {:?}", other),
+        };
+        assert!(wan_eid > 0 && wan_eid != full_eid);
+        let wan_epoch = inst.get_session(&wan_addr).unwrap().session_epoch;
+
+        // Tick 1 establishes initial baseline; mutate a property at tick 2
+        inst.active_tick = 1;
+        inst.set_entity_property(full_eid, "hp".into(), "100".into());
+
+        // Client A echoes room_id + session_epoch on a sequenced MoveIntent
+        let move_pkt = InboundClientPacket {
+            addr: full_addr,
+            sequence_id: 7,
+            timestamp: 100,
+            room_id: inst.id,
+            session_epoch: full_epoch,
+            ack_snapshot_tick: 0,
+            request_keyframe: false,
+            received_at: t0,
+            intent: ClientIntent {
+                intent: Some(crate::network::packets::client_intent::Intent::Move(
+                    crate::network::packets::MoveIntent {
+                        direction: Some(DeterministicVector2::from_f32(1.0, 0.0).to_proto()),
+                    },
+                )),
+            },
+        };
+        match inst.apply_inbound_packet_at(move_pkt, t0) {
+            ApplyIntentResult::Ok(Some(_)) => {}
+            other => panic!("expected move ok(Some(_)), got {:?}", other),
+        }
+        assert!(inst.get_session(&full_addr).unwrap().seen_nonzero_epoch);
+
+        // Advance to tick 2 so tick 1 is a valid acknowledged baseline
+        inst.last_simulated_tick = Some(1);
+        inst.active_tick = 2;
+        inst.set_entity_property(full_eid, "status".into(), "ready".into());
+
+        // Client B acknowledges snapshot tick 1 to establish a delta baseline
+        let ack_pkt = InboundClientPacket {
+            addr: wan_addr,
+            sequence_id: 2,
+            timestamp: 100,
+            room_id: inst.id,
+            session_epoch: wan_epoch,
+            ack_snapshot_tick: 1,
+            request_keyframe: false,
+            received_at: t0,
+            intent: ClientIntent {
+                intent: Some(crate::network::packets::client_intent::Intent::Ping(
+                    crate::network::packets::PingIntent::default(),
+                )),
+            },
+        };
+        assert!(matches!(
+            inst.apply_inbound_packet_at(ack_pkt, t0),
+            ApplyIntentResult::Ok(None)
+        ));
+
+        let targets = inst.get_broadcast_targets();
+        let target_full = targets.iter().find(|t| t.addr == full_addr).unwrap();
+        let target_wan = targets.iter().find(|t| t.addr == wan_addr).unwrap();
+
+        assert!(!target_full.versioned_obstacles);
+        assert!(!target_full.delta_state);
+        assert_eq!(target_full.session_epoch, full_epoch);
+        assert_eq!(target_full.ack_movement_sequence_id, 7);
+
+        assert!(target_wan.versioned_obstacles);
+        assert!(target_wan.delta_state);
+        assert_eq!(target_wan.session_epoch, wan_epoch);
+        assert_eq!(target_wan.last_acked_snapshot_tick, 1);
+
+        // Full client receives full unfragmented snapshot with obstacles and all properties
+        let ws_full = inst.create_delta_snapshot(2, 0, !target_full.versioned_obstacles);
+        assert!(!ws_full.is_delta);
+        assert_eq!(ws_full.baseline_tick, 0);
+        assert_eq!(ws_full.obstacles.len(), 1);
+        let full_ent = ws_full.entities.iter().find(|e| e.id == full_eid).unwrap();
+        assert!(full_ent.properties.iter().any(|p| p.key == "hp" && p.value == "100"));
+        assert!(full_ent.properties.iter().any(|p| p.key == "status" && p.value == "ready"));
+
+        // WAN client receives compact delta without obstacles and with changed properties only
+        let ws_wan = inst.create_delta_snapshot(
+            2,
+            target_wan.last_acked_snapshot_tick,
+            !target_wan.versioned_obstacles,
+        );
+        assert!(ws_wan.is_delta);
+        assert_eq!(ws_wan.baseline_tick, 1);
+        assert!(ws_wan.obstacles.is_empty());
+        let wan_ent = ws_wan.entities.iter().find(|e| e.id == full_eid).unwrap();
+        assert!(!wan_ent.properties.iter().any(|p| p.key == "hp"));
+        assert!(wan_ent.properties.iter().any(|p| p.key == "status" && p.value == "ready"));
     }
 }

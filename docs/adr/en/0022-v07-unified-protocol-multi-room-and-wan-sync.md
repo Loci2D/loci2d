@@ -127,3 +127,6 @@ See the [B2-01 correction plan](../../roadmap-specs/phase7-b2-01-authoritative-e
 - **Per-Variant Snapshot Encoding:** When clients have different `(include_obstacles, baseline_tick)` states, the server encodes one `WorldState` buffer per distinct active variant in that tick.
 - **Client Reassembly & Cache State:** Clients opting into `CAP_VERSIONED_OBSTACLES | CAP_DELTA_STATE` must maintain cached entity/global maps, bounded `WorldStateFragment` buffers, and monotonic `ObstacleSyncChunk` reassembly with throttled retries.
 - **Deferred Multi-Room Execution:** Concurrent `RoomManager` execution, automatic per-room `.loci` recording, and VPS UDP edge rate-limiting remain in Phase 7 Step 2.
+
+## Amendment — Level 1 Full Snapshot as a First-Class Mode (`#103`)
+`JoinIntent.client_capabilities = 0` is officially supported as **Level 1 (Full Snapshot)** in the 3-level progressive synchronization ladder (`0`: Full Snapshot, `1`: Versioned Obstacles, `3`: Full WAN Delta + Fragmentation) — not merely legacy `v0.6` compatibility. Level 1 clients retain full `v0.7` session guarantees (`room_id`, `session_epoch`, authoritative `entity_id`, `ack_movement_sequence_id`, and `Pong` RTT) and can coexist in the same room with Level 3 WAN clients. See [`docs/guides/custom-client-protocol.md`](../../guides/custom-client-protocol.md).
