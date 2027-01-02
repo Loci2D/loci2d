@@ -55,6 +55,7 @@ sequenceDiagram
 - **Documentation Index**: See [docs/README.md](docs/README.md) for user guides separated from engineering specs and roadmaps.
 - **Architectural Decision Records**: See [ADR 0005: Cross-Language Binary Serialization](docs/adr/en/0005-cross-language-binary-serialization.md) and [ADR 0006: Two-Thread Network/Game-Loop Separation](docs/adr/en/0006-two-thread-network-gameloop-separation.md) for full design rationale.
 - **Server Lua Scripting API**: See [docs/guides/lua-scripting-api.md](docs/guides/lua-scripting-api.md) for the authoritative `Loci.*`, `Loci.Commands.*`, `Loci.Physics.*`, and lifecycle callback reference.
+- **Custom Client Protocol (No SDK)**: See [docs/guides/custom-client-protocol.md](docs/guides/custom-client-protocol.md) for the 3-level progressive sync ladder starting with Level 1 Full Snapshot (`client_capabilities = 0`).
 - **Project Roadmap**: See [docs/roadmap.md](docs/roadmap.md) for planned milestones and development stages.
 
 ---

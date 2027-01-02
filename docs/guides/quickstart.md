@@ -2,7 +2,7 @@
 
 > 🌐 *Leia em [Português (Brasil)](quickstart.pt-BR.md)*
 >
-> 📖 *API Reference: [Server Lua Scripting API](lua-scripting-api.md)*
+> 📖 *API Reference: [Server Lua Scripting API](lua-scripting-api.md) · Building a custom client without an SDK? See [Custom Client Protocol Guide](custom-client-protocol.md)*
 
 In 15 minutes you will:
 1. Boot an authoritative `loci2d` server and connect two players (using **Docker** with zero Rust installation, or **Cargo** locally).
